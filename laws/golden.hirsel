@@ -1,0 +1,195 @@
+/// The rows that a fixture has under `-- title`, split at `|`.
+fn answer_rows(text: String, title: String) -> List[List[String]] {
+    let mut out: List[List[String]] = list.new()
+    let mut inside = false
+    let mut start = 0u64
+    let raw = string.as_bytes(text)
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] != 10 {
+            continue
+        }
+        let line = string.slice(text, start, i)
+        start = i + 1
+        if string.byte_len(line) > 3 && string.slice(line, 0, 3) == "-- " {
+            inside = string.slice(line, 3, string.byte_len(line)) == title
+        } else if inside {
+            let mut row: List[String] = list.new()
+            let mut from = 0u64
+            let cells = string.as_bytes(line)
+            for k in 0u64 .. list.len(cells) {
+                if cells[k] == 124 {
+                    list.push(mut row, string.from(string.slice(line, from, k)))
+                    from = k + 1
+                }
+            }
+            list.push(mut row, string.from(string.slice(line, from, list.len(cells))))
+            list.push(mut out, take row)
+        }
+    }
+    take out
+}
+
+fn golden_cell(s: String) -> parquet.Cell {
+    let n = string.byte_len(s)
+    if s == "NULL" {
+        Missing
+    } else if s == "nan" {
+        Real(0.0 / 0.0)
+    } else if s == "inf" {
+        Real(1.0 / 0.0)
+    } else if s == "-inf" {
+        Real(-1.0 / 0.0)
+    } else if n > 1 && string.slice(s, 0, 1) == "'" {
+        Chars(string.from(string.slice(s, 1, n - 1)))
+    } else {
+        let whole: Result[i64, ParseError] = int.parse(s)
+        match whole {
+            Ok(x) => Signed(x),
+            Error(_) => Real(result.unwrap(std.float.parse64(s))),
+        }
+    }
+}
+
+/// The rows of `answer_rows` as cells.
+fn golden_rows(text: String, title: String) -> List[Row] {
+    let mut out: List[Row] = list.new()
+    for line in answer_rows(text, title) {
+        let mut row: Row = list.new()
+        for s in line {
+            list.push(mut row, golden_cell(s))
+        }
+        list.push(mut out, take row)
+    }
+    take out
+}
+
+fn golden_ints(rows: List[Row], c: u64) -> (List[i64], NullMask) {
+    let mut xs: List[i64] = list.new()
+    let mut valid: Bytes = list.new()
+    for row in rows {
+        if let Signed(x) = row[c] {
+            list.push(mut xs, x)
+            list.push(mut valid, 1)
+        } else {
+            list.push(mut xs, 0)
+            list.push(mut valid, 0)
+        }
+    }
+    (take xs, mask_from_byte_flags(valid))
+}
+
+fn load_fixture(fixtures: Dir, name: String) -> String waits {
+    let mut text = string.new()
+    result.unwrap(std.file.read_string(fixtures, mut text, name))
+    take text
+}
+
+fn float_frame(rows: List[Row], how: u64) -> Frame {
+    let (take ids, _) = golden_ints(rows, 0)
+    let (take groups, _) = golden_ints(rows, 1)
+    let mut xs: List[f64] = list.new()
+    let mut valid: Bytes = list.new()
+    for row in rows {
+        if let Real(x) = row[2] {
+            list.push(mut xs, x)
+            list.push(mut valid, 1)
+        } else {
+            list.push(mut xs, 7.0)
+            list.push(mut valid, 0)
+        }
+    }
+    let mut spelled: List[Row] = list.new()
+    for row in rows {
+        let third: Row = [Missing, Missing, clone(row[3])]
+        list.push(mut spelled, take third)
+    }
+    let s = plain_column("s", spelled, 2)
+    let x = result.unwrap(col_f64("x", take xs, Some(mask_from_byte_flags(valid))))
+    let cols: List[
+        Column,
+    ] = [
+        result.unwrap(col_i64("id", take ids, None)),
+        result.unwrap(col_i64("g", take groups, None)),
+        encoded(take x, how),
+        encoded(take s, how),
+    ]
+    result.unwrap(frame_new(take cols))
+}
+
+fn by_cells(f: Frame, names: List[String], want: List[Row]) -> Result[(), String] {
+    if frame_rows(f) != list.len(want) {
+        return Error("\(frame_rows(f)) rows, not \(list.len(want))")
+    }
+    for c in 0u64 .. list.len(names) {
+        let col = result.unwrap(frame_column(f, names[c]))
+        for i in 0u64 .. list.len(want) {
+            if cell_order(col_cell(col, i), want[i][c]) != Equal {
+                return Error("column \(names[c]) differs at row \(i)")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Catches a group or an order that depends on a zero's sign, splits NaNs, misplaces NaN,
+/// infinity or null, reverses ties, or loses a null group. The answers are DuckDB's and Polars
+/// gives the same ones.
+@test
+fn floats_group_and_sort_as_duckdb_does(fixtures: Dir) -> Result[(), String] waits {
+    let text = load_fixture(fixtures, "floats.txt")
+    let rows = golden_rows(text, "rows")
+    assert(list.len(rows) == 60)
+    for how in 0u64 .. 4 {
+        let f = float_frame(rows, how)
+        let keys: List[String] = ["x"]
+        let aggs: List[
+            (String, Agg),
+        ] = [
+            ("all", Count("x")),
+            ("valid", CountValid("x")),
+            ("first", Min("id")),
+            ("last", Max("id")),
+        ]
+        let names: List[String] = ["x", "all", "valid", "first", "last"]
+        by_cells(result.unwrap(frame_group_by(f, keys, aggs)), names, golden_rows(text, "groups"))?
+        let keys: List[String] = ["g"]
+        let aggs: List[
+            (String, Agg),
+        ] = [("valid", CountValid("x")), ("least", Min("x")), ("most", Max("x"))]
+        let names: List[String] = ["g", "valid", "least", "most"]
+        by_cells(
+            result.unwrap(frame_group_by(f, keys, aggs)),
+            names,
+            golden_rows(text, "extremes"),
+        )?
+        let ids: List[String] = ["id"]
+        let spelled: List[
+            (String, bool, NullOrder),
+        ] = [("s", true, NullsFirst), ("x", false, NullsLast)]
+        by_cells(result.unwrap(frame_sort(f, spelled)), ids, golden_rows(text, "text"))?
+        for k in 0u64 .. 4 {
+            let descending = k >= 2
+            let (nulls, place) = if k % 2 == 0 {
+                (NullsFirst, "first")
+            } else {
+                (NullsLast, "last")
+            }
+            let way = if descending {
+                "desc"
+            } else {
+                "asc"
+            }
+            let one: List[(String, bool, NullOrder)] = [("x", descending, nulls)]
+            by_cells(result.unwrap(frame_sort(f, one)), ids, golden_rows(text, "\(way) \(place)"))?
+            let two: List[
+                (String, bool, NullOrder),
+            ] = [("g", true, NullsLast), ("x", descending, nulls)]
+            by_cells(
+                result.unwrap(frame_sort(f, two)),
+                ids,
+                golden_rows(text, "pair \(way) \(place)"),
+            )?
+        }
+    }
+    Ok(())
+}

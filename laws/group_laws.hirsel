@@ -1,0 +1,292 @@
+type GroupCase {
+    sample: Sample,
+    keys: List[u64],
+    /// The kind of aggregate and its column.
+    aggs: List[(u64, u64)],
+    keep_small: bool,
+}
+
+fn agg_of(kind: u64, name: String) -> Agg {
+    let name = string.from(name)
+    if kind == 0 {
+        Count(take name)
+    } else if kind == 1 {
+        CountValid(take name)
+    } else if kind == 2 {
+        Min(take name)
+    } else if kind == 3 {
+        Max(take name)
+    } else if kind == 4 {
+        Sum(take name)
+    } else {
+        Mean(take name)
+    }
+}
+
+fn group_gen() -> std.prop.Gen[GroupCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> GroupCase {
+            let sample = std.prop.draw(mut s, sample_gen())
+            let mut keys: List[u64] = list.new()
+            for c in 0u64 .. 4 {
+                if std.prop.weighted(mut s, 2, 5) {
+                    list.push(mut keys, c)
+                }
+            }
+            let mut aggs: List[(u64, u64)] = list.new()
+            for _ in 0u64 .. 1 + std.prop.below(mut s, 4) {
+                let kind = std.prop.below(mut s, 6)
+                let c = std.prop.below(mut s, 4)
+                list.push(
+                    mut aggs,
+                    (
+                        kind,
+                        if kind > 3 && c == 2 {
+                            1
+                        } else {
+                            c
+                        },
+                    ),
+                )
+            }
+            GroupCase(
+                sample: take sample,
+                keys: take keys,
+                aggs: take aggs,
+                keep_small: std.prop.weighted(mut s, 1, 2),
+            )
+        },
+        fn(c: GroupCase, mut out: String) {
+            let g = sample_gen()
+            g.show(c.sample, mut out)
+            string.push(mut out, " filtered \(c.keep_small) keys")
+            for k in c.keys {
+                string.push(mut out, " \(k)")
+            }
+            string.push(mut out, " aggregates")
+            for i in 0u64 .. list.len(c.aggs) {
+                string.push(mut out, " \(c.aggs[i].0) of \(c.aggs[i].1)")
+            }
+        },
+    )
+}
+
+/// The exact total of `xs`, or `None` if it leaves `i64`. Adding a value of the opposite sign
+/// to the running total cannot overflow, so only a true overflow is seen.
+fn exact_total(xs: List[i64]) -> Option[i64] {
+    let mut up: List[i64] = list.new()
+    let mut down: List[i64] = list.new()
+    for x in xs {
+        if x < 0 {
+            list.push(mut down, x)
+        } else {
+            list.push(mut up, x)
+        }
+    }
+    let mut total = 0i64
+    while !list.is_empty(up) || !list.is_empty(down) {
+        let x = if list.is_empty(up) || (total >= 0 && !list.is_empty(down)) {
+            option.unwrap(list.pop(mut down))
+        } else {
+            option.unwrap(list.pop(mut up))
+        }
+        total = match int.checked_add(total, x) {
+            Some(t) => t,
+            None => return None,
+        }
+    }
+    Some(total)
+}
+
+/// One aggregate over the cells of one group. `None` is an overflowing sum.
+fn expected_agg(kind: u64, cells: List[parquet.Cell]) -> Option[parquet.Cell] {
+    let mut ints: List[i64] = list.new()
+    let mut real = 0.0f64
+    let mut seen = 0i64
+    let mut least: parquet.Cell = Missing
+    let mut most: parquet.Cell = Missing
+    for c in cells {
+        if same_cell(c, Missing) {
+            continue
+        }
+        seen += 1
+        if same_cell(least, Missing) || cell_order(c, least) == Less {
+            least = clone(c)
+        }
+        if same_cell(most, Missing) || cell_order(c, most) == Greater {
+            most = clone(c)
+        }
+        if let Signed(x) = c {
+            list.push(mut ints, x)
+            real += float.from_int(x)
+        }
+        if let Real(x) = c {
+            real += x
+        }
+    }
+    if kind == 0 {
+        return Some(Signed(int.narrow(list.len(cells))))
+    }
+    if kind == 1 {
+        return Some(Signed(seen))
+    }
+    if seen == 0 {
+        return Some(Missing)
+    }
+    if kind == 2 {
+        return Some(take least)
+    }
+    if kind == 3 {
+        return Some(take most)
+    }
+    let count: f64 = float.from_int(seen)
+    if list.is_empty(ints) {
+        return Some(Real(
+            if kind == 4 {
+                real
+            } else {
+                real / count
+            },
+        ))
+    }
+    match exact_total(ints) {
+        Some(t) => Some(
+            if kind == 4 {
+                Signed(t)
+            } else {
+                let total: f64 = float.from_int(t)
+                Real(total / count)
+            },
+        ),
+        None => if kind == 4 {
+            None
+        } else {
+            Some(Real(real / count))
+        },
+    }
+}
+
+/// Equal, or floats within rounding of each other.
+fn near_cell(a: parquet.Cell, b: parquet.Cell) -> bool {
+    if let (Real(x), Real(y)) = (a, b) {
+        if cell_order(a, b) == Equal {
+            return true
+        }
+        return float.le(float.abs(x - y), float.abs(y) * 1e-9)
+    }
+    cell_order(a, b) == Equal
+}
+
+/// Catches groups that split or merge because of an encoding, a null, a zero's sign or a hash
+/// collision, an aggregate that counts nulls or misses the last block, a total that wraps, and
+/// an overflow reported when only a partial sum left the type.
+@test
+fn groups_agree_with_rows_under_every_encoding() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 500
+    cfg.case_bytes = 67108864
+    cfg.case_steps = 1000000000
+    result_of(std.prop.check(
+        cfg,
+        group_gen(),
+        fn(c: GroupCase) -> Result[(), String] {
+            let mut rows = sample_rows(c.sample)
+            let mut f = sample_frame(rows, c.sample.encodings)
+            if c.keep_small {
+                let mut kept: List[Row] = list.new()
+                for row in rows {
+                    if let Signed(x) = row[1] {
+                        if x < 9 {
+                            list.push(mut kept, clone(row))
+                        }
+                    }
+                }
+                rows = take kept
+                f = result.unwrap(frame_filter(f, Lt(box.new(Col("m")), box.new(LitI64(9)))))
+            }
+            let mut groups: List[List[Row]] = list.new()
+            for row in rows {
+                let mut found: Option[u64] = None
+                for g in 0u64 .. list.len(groups) {
+                    let mut equal = true
+                    for k in c.keys {
+                        equal = equal && cell_order(groups[g][0][k], row[k]) == Equal
+                    }
+                    if equal {
+                        found = Some(g)
+                        break
+                    }
+                }
+                match found {
+                    Some(g) => list.push(mut groups[g], clone(row)),
+                    None => {
+                        let first: List[Row] = [clone(row)]
+                        list.push(mut groups, take first)
+                    },
+                }
+            }
+            if list.is_empty(c.keys) && list.is_empty(groups) {
+                list.push(mut groups, list.new())
+            }
+            let mut keys: List[String] = list.new()
+            for k in c.keys {
+                list.push(mut keys, column_name(k))
+            }
+            let mut aggs: List[(String, Agg)] = list.new()
+            let mut overflow: Option[String] = None
+            let mut wanted: List[List[parquet.Cell]] = list.new()
+            for i in 0u64 .. list.len(c.aggs) {
+                let (kind, col) = c.aggs[i]
+                list.push(mut aggs, ("a\(i)", agg_of(kind, column_name(col))))
+                let mut out: List[parquet.Cell] = list.new()
+                for g in groups {
+                    let mut cells: List[parquet.Cell] = list.new()
+                    for row in g {
+                        list.push(mut cells, clone(row[col]))
+                    }
+                    match expected_agg(kind, cells) {
+                        Some(take x) => list.push(mut out, take x),
+                        None => if option.is_none(overflow) {
+                            overflow = Some(column_name(col))
+                        },
+                    }
+                }
+                list.push(mut wanted, take out)
+            }
+            let got = match frame_group_by(f, keys, aggs) {
+                Ok(take g) => take g,
+                Error(fault) => {
+                    if let (SumOverflow(name), Some(want)) = (fault, overflow) {
+                        if name == want {
+                            return Ok(())
+                        }
+                    }
+                    return Error("refused")
+                },
+            }
+            if option.is_some(overflow) {
+                return Error("an overflow was not reported")
+            }
+            if frame_rows(got) != list.len(groups) {
+                return Error("\(frame_rows(got)) groups, not \(list.len(groups))")
+            }
+            for k in c.keys {
+                let col = result.unwrap(frame_column(got, column_name(k)))
+                for g in 0u64 .. list.len(groups) {
+                    if cell_order(col_cell(col, g), groups[g][0][k]) != Equal {
+                        return Error("key \(k) of group \(g)")
+                    }
+                }
+            }
+            for i in 0u64 .. list.len(wanted) {
+                let col = result.unwrap(frame_column(got, "a\(i)"))
+                for g in 0u64 .. list.len(groups) {
+                    if !near_cell(col_cell(col, g), wanted[i][g]) {
+                        return Error("aggregate \(i) of group \(g)")
+                    }
+                }
+            }
+            Ok(())
+        },
+    ))
+}

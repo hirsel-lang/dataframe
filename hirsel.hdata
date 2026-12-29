@@ -5,7 +5,15 @@ pkg_v1.Package(
     description: Some("In-memory columnar frames with filter, join, group-by, sort and Parquet."),
     topics: Some(["dataframe", "columnar", "analytics", "parquet"]),
     charge: ChargeV1,
-    sources: [("mask.hirsel", "dataframe"), ("column.hirsel", "dataframe"), ("keys.hirsel", "dataframe"), ("frame.hirsel", "dataframe"), ("filter.hirsel", "dataframe")],
+    sources: [
+        ("mask.hirsel", "dataframe"),
+        ("column.hirsel", "dataframe"),
+        ("keys.hirsel", "dataframe"),
+        ("frame.hirsel", "dataframe"),
+        ("filter.hirsel", "dataframe"),
+        ("group.hirsel", "dataframe"),
+        ("sort.hirsel", "dataframe"),
+    ],
     dependencies: [
         (
             "parquet",
@@ -27,9 +35,11 @@ pkg_v1.Package(
             ("laws/reference.hirsel", "dataframe"),
             ("laws/mask_laws.hirsel", "dataframe"),
             ("laws/filter_laws.hirsel", "dataframe"),
+            ("laws/group_laws.hirsel", "dataframe"),
+            ("laws/golden.hirsel", "dataframe"),
         ],
         root_limit: Some(268435456),
-        grants: [],
+        grants: [ReadOnlyDir("laws/fixtures")],
         runs: [],
     )),
 )

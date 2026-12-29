@@ -1,0 +1,169 @@
+pub type NullOrder: key = NullsFirst | NullsLast
+
+type Placed: plain {
+    word: u64,
+    row: u32,
+}
+
+/// Orders the rows by the keys `(column, descending, nulls)`, most significant first. Rows with
+/// equal keys keep their order. Strings order by bytes, both float zeros are equal, and NaN
+/// follows infinity. `descending` does not move the nulls.
+pub fn frame_sort(f: Frame, keys: List[(String, bool, NullOrder)]) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let mut at: List[u64] = list.new()
+            for i in 0u64 .. list.len(keys) {
+                list.push(mut at, column_index(f, keys[i].0)?)
+            }
+            let mut rows = valid_rows(f.live)
+            let mut k = list.len(keys)
+            while k > 0 {
+                k -= 1
+                rows = sort_by(f.cols[at[k]].body, take rows, keys[k].1, keys[k].2)
+            }
+            Ok(gather_frame(f, Listed(take rows)))
+        },
+    ))
+}
+
+/// A stable sort of `rows` by one column.
+fn sort_by(b: Shared[Body], take rows: List[u32], descending: bool, nulls: NullOrder) -> List[u32] {
+    let n = list.len(rows)
+    let flip = if descending {
+        int.U64_MAX
+    } else {
+        0
+    }
+    let visited = Listed(take rows)
+    let mut items: List[Placed] = list.with_capacity(n)
+    let mut absent: List[u32] = list.new()
+    if family(b.dtype) == Chars {
+        let ranks = string_ranks(b, visited)
+        for i in 0u64 .. n {
+            let row: u32 = int.narrow(row_at(visited, i))
+            if ranks[i] == NONE {
+                list.push(mut absent, row)
+            } else {
+                list.push(mut items, Placed(word: int.widen(ranks[i]) ^ flip, row))
+            }
+        }
+    } else {
+        let mut w: List[u64] = list.with_capacity(BLOCK)
+        let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+        let mut lo = 0u64
+        while lo < n {
+            let hi = order.min(lo + BLOCK, n)
+            load(b, visited, lo, hi, mut w, mut known)
+            order_words(family(b.dtype), mut w)
+            for i in 0u64 .. hi - lo {
+                let row: u32 = int.narrow(row_at(visited, lo + i))
+                if is_known(known, i) {
+                    list.push(mut items, Placed(word: w[i] ^ flip, row))
+                } else {
+                    list.push(mut absent, row)
+                }
+            }
+            lo = hi
+        }
+    }
+    let items = radix_sort(take items)
+    let mut out: List[u32] = list.with_capacity(n)
+    if nulls == NullsFirst {
+        list.append(mut out, absent)
+    }
+    for x in items {
+        list.push(mut out, x.row)
+    }
+    if nulls == NullsLast {
+        list.append(mut out, absent)
+    }
+    take out
+}
+
+/// Least significant byte first, skipping bytes that are the same in every word.
+fn radix_sort(take items: List[Placed]) -> List[Placed] {
+    let n = list.len(items)
+    if n < 2 {
+        return take items
+    }
+    let mut tallies: List[u64] = list.filled(8 * 256, 0u64)
+    for x in items {
+        for d in 0u64 .. 8 {
+            let at = d * 256 + ((x.word >> (d * 8)) & 255)
+            tallies[at] = tallies[at] + 1
+        }
+    }
+    let mut from = take items
+    let mut to: List[Placed] = list.new()
+    for d in 0u64 .. 8 {
+        if tallies[d * 256 + ((from[0].word >> (d * 8)) & 255)] == n {
+            continue
+        }
+        if list.is_empty(to) {
+            to = list.filled(n, Placed(word: 0, row: 0))
+        }
+        let mut next = 0u64
+        for v in 0u64 .. 256 {
+            let size = tallies[d * 256 + v]
+            tallies[d * 256 + v] = next
+            next += size
+        }
+        for x in from {
+            let at = d * 256 + ((x.word >> (d * 8)) & 255)
+            to[tallies[at]] = x
+            tallies[at] = tallies[at] + 1
+        }
+        let sorted = take to
+        to = take from
+        from = take sorted
+    }
+    take from
+}
+
+type Spelling: plain {
+    prefix: u64,
+    row: u32,
+    id: u32,
+}
+
+/// The rank of each visited string among the distinct ones, `NONE` for a null.
+fn string_ranks(b: Shared[Body], rows: Rows) -> List[u32] {
+    let found = factorize(b, rows, Keyed, false)
+    let mut distinct: List[Spelling] = list.with_capacity(found.index.count)
+    for i in 0u64 .. list.len(found.firsts) {
+        let row = row_at(rows, int.widen(found.firsts[i]))
+        if let Some(s) = stored_at(b, row) {
+            list.push(
+                mut distinct,
+                Spelling(prefix: prefix(s), row: int.narrow(row), id: int.narrow(i)),
+            )
+        }
+    }
+    list.sort_stable(
+        mut distinct,
+        scoped fn(x: Spelling, y: Spelling) -> Order {
+            if x.prefix != y.prefix {
+                return order.compare(x.prefix, y.prefix)
+            }
+            if let (
+                Some(s),
+                Some(t),
+            ) = (stored_at(b, int.widen(x.row)), stored_at(b, int.widen(y.row))) {
+                list.compare_bytes(s, t)
+            } else {
+                Equal
+            }
+        },
+    )
+    let mut ranks: List[u32] = list.filled(list.len(distinct), 0u32)
+    for i in 0u64 .. list.len(distinct) {
+        ranks[int.widen(distinct[i].id)] = int.narrow(i)
+    }
+    let Keys(ids: take mut ids, ..) = take found
+    for i in 0u64 .. list.len(ids) {
+        if ids[i] != NONE {
+            ids[i] = ranks[int.widen(ids[i])]
+        }
+    }
+    take ids
+}
