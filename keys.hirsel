@@ -1,0 +1,757 @@
+/// The rows an operation visits, in order.
+type Rows = All(u64) | Listed(List[u32])
+
+fn row_total(rows: Rows) -> u64 noalloc {
+    match rows {
+        All(n) => n,
+        Listed(rs) => list.len(rs),
+    }
+}
+
+fn row_at(rows: Rows, at: u64) -> u64 noalloc {
+    match rows {
+        All(_) => at,
+        Listed(rs) => int.widen(rs[at]),
+    }
+}
+
+/// Fixed-width values are read this many at a time as 64-bit words. A multiple of 64.
+const BLOCK: u64 = 1024
+
+fn bits_of(x: i64) -> u64 noalloc {
+    int.truncate(x)
+}
+
+fn signed_of(w: u64) -> i64 noalloc {
+    int.truncate(w)
+}
+
+fn word_u8(x: u8) -> u64 noalloc {
+    int.widen(x)
+}
+
+fn word_i32(x: i32) -> u64 noalloc {
+    bits_of(int.widen(x))
+}
+
+fn word_u32(x: u32) -> u64 noalloc {
+    int.widen(x)
+}
+
+fn word_u64(x: u64) -> u64 noalloc {
+    x
+}
+
+fn word_f32(x: f32) -> u64 noalloc {
+    float.to_bits64(float.widen(x))
+}
+
+fn word_f64(x: f64) -> u64 noalloc {
+    float.to_bits64(x)
+}
+
+fn put_span[T: plain](xs: View[List[T]], mut w: List[u64], word: fn(T) -> u64 noalloc) {
+    for x in xs {
+        list.push(mut w, word(x))
+    }
+}
+
+fn put_rows[T: plain](
+    xs: List[T],
+    rows: View[List[u32]],
+    mut w: List[u64],
+    word: fn(T) -> u64 noalloc,
+) {
+    for r in rows {
+        list.push(
+            mut w,
+            if r == NONE {
+                0
+            } else {
+                word(xs[int.widen(r)])
+            },
+        )
+    }
+}
+
+/// Words of plain rows `lo .. hi`, where `lo` is a multiple of 64.
+fn load_span(b: Body, lo: u64, hi: u64, mut w: List[u64], mut known: List[u64]) {
+    match b.data {
+        Flags(xs) => put_span(list.slice(xs, lo, hi), mut w, word_u8),
+        I32s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_i32),
+        I64s(xs) => put_span(list.slice(xs, lo, hi), mut w, bits_of),
+        U32s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_u32),
+        U64s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_u64),
+        F32s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_f32),
+        F64s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_f64),
+        Vars(..) | Coded(..) | Runs(..) => fail("load_span: not a fixed-width column"),
+    }
+    for i in 0u64 .. word_count(hi - lo) {
+        list.push(mut known, mask_word(b.nulls, lo / 64 + i) & live_bits(hi - lo, i))
+    }
+}
+
+/// Words of the plain rows named by `rows`.
+fn load_rows(b: Body, rows: View[List[u32]], mut w: List[u64], mut known: List[u64]) {
+    match b.data {
+        Flags(xs) => put_rows(xs, rows, mut w, word_u8),
+        I32s(xs) => put_rows(xs, rows, mut w, word_i32),
+        I64s(xs) => put_rows(xs, rows, mut w, bits_of),
+        U32s(xs) => put_rows(xs, rows, mut w, word_u32),
+        U64s(xs) => put_rows(xs, rows, mut w, word_u64),
+        F32s(xs) => put_rows(xs, rows, mut w, word_f32),
+        F64s(xs) => put_rows(xs, rows, mut w, word_f64),
+        Vars(..) | Coded(..) | Runs(..) => fail("load_rows: not a fixed-width column"),
+    }
+    put_known(b.nulls, rows, mut known)
+}
+
+fn put_known(m: NullMask, rows: View[List[u32]], mut known: List[u64]) {
+    let n = list.len(rows)
+    for i in 0u64 .. word_count(n) {
+        let mut word = 0u64
+        for k in i * 64 .. order.min(i * 64 + 64, n) {
+            let r = rows[k]
+            if r != NONE && mask_is_valid(m, int.widen(r)) {
+                word |= 1 << (k % 64)
+            }
+        }
+        list.push(mut known, word)
+    }
+}
+
+/// For each visited row in `lo .. hi`, its row in the dictionary or the run values.
+fn inner_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
+    let mut at: List[u32] = list.with_capacity(hi - lo)
+    match b.data {
+        Coded(codes, _, _) => match rows {
+            All(_) => list.append(mut at, list.slice(codes, lo, hi)),
+            Listed(rs) => for r in list.slice(rs, lo, hi) {
+                list.push(mut at, codes[int.widen(r)])
+            },
+        },
+        Runs(ends, _) => {
+            let mut run = 0u64
+            let mut last = 0u64
+            for i in lo .. hi {
+                let row = row_at(rows, i)
+                if i == lo || row < last {
+                    run = run_of(ends, row)
+                } else {
+                    while ends[run] <= row {
+                        run += 1
+                    }
+                }
+                last = row
+                list.push(mut at, int.narrow(run))
+            }
+        },
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => fail("inner_rows: a plain column"),
+    }
+    take at
+}
+
+/// Replaces `w` and `known` with visited rows `lo .. hi`: integers and floats by their 64 bits,
+/// booleans as 0 or 1. A null's word means nothing.
+fn load(b: Body, rows: Rows, lo: u64, hi: u64, mut w: List[u64], mut known: List[u64]) {
+    list.clear(mut w)
+    list.clear(mut known)
+    match b.data {
+        Coded(_, inner, _)
+            | Runs(_, inner) => load_rows(inner, inner_rows(b, rows, lo, hi), mut w, mut known),
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => match rows {
+            All(_) => load_span(b, lo, hi, mut w, mut known),
+            Listed(rs) => load_rows(b, list.slice(rs, lo, hi), mut w, mut known),
+        },
+    }
+}
+
+/// Columns of one family can be compared and joined.
+type Family: key = Truth | Signed | Unsigned64 | Real | Chars
+
+fn family(t: DType) -> Family noalloc {
+    match t {
+        Bool => Truth,
+        I32 | I64 | U32 | Micros => Signed,
+        U64 => Unsigned64,
+        F32 | F64 => Real,
+        Bytes | Text => Chars,
+    }
+}
+
+const SIGN: u64 = 0x8000000000000000
+
+/// Maps a float's bits so that unsigned order is numeric order, both zeros are one value, and
+/// NaN equals itself and follows infinity.
+fn float_key(w: u64) -> u64 noalloc {
+    if w & SIGN == 0 {
+        w | SIGN
+    } else if w == SIGN {
+        SIGN
+    } else {
+        w ^ int.U64_MAX
+    }
+}
+
+/// Turns loaded words into words whose unsigned order and equality are those of the values.
+fn order_words(f: Family, mut w: List[u64]) {
+    match f {
+        Signed => for i in 0u64 .. list.len(w) {
+            w[i] = w[i] ^ SIGN
+        },
+        Real => for i in 0u64 .. list.len(w) {
+            w[i] = float_key(w[i])
+        },
+        Truth | Unsigned64 | Chars => {},
+    }
+}
+
+/// `Exact` keeps the two float zeros apart, as an encoding must. `Keyed` makes them equal, as a
+/// group or join key must.
+type Equality: key = Exact | Keyed
+
+type Source = Values(Shared[Body], Equality) | Pairs(List[u32], List[u32], u64)
+
+fn load_source(src: Source, rows: Rows, lo: u64, hi: u64, mut w: List[u64], mut known: List[u64]) {
+    match src {
+        Values(b, eq) => {
+            load(b, rows, lo, hi, mut w, mut known)
+            let f = family(b.dtype)
+            if eq == Keyed || f != Real {
+                order_words(f, mut w)
+            }
+        },
+        Pairs(firsts, seconds, count) => {
+            list.clear(mut w)
+            list.clear(mut known)
+            let mut bits = 0u64
+            for i in lo .. hi {
+                let (a, b) = (firsts[i], seconds[i])
+                if a != NONE && b != NONE {
+                    bits |= 1 << ((i - lo) % 64)
+                    list.push(mut w, int.widen(a) * count + int.widen(b))
+                } else {
+                    list.push(mut w, 0u64)
+                }
+                if (i - lo) % 64 == 63 || i + 1 == hi {
+                    list.push(mut known, bits)
+                    bits = 0
+                }
+            }
+        },
+    }
+}
+
+type Slot: plain {
+    word: u64,
+    id: u32,
+    row: u32,
+}
+
+const EMPTY: Slot = Slot(word: 0, id: NONE, row: 0)
+
+/// Finds a dense id from a value. `Direct(low, ids)` is indexed by the value's distance from
+/// `low`. `Hashed` slots hold the value. `Strings` slots hold its hash and one row of the body
+/// that has it. `Inner(index, ids)` looks a value up among distinct entries first.
+type Table =
+    Direct(u64, List[u32])
+    | Hashed(List[Slot])
+    | Strings(List[Slot], Shared[Body])
+    | Inner(Box[Index], List[u32])
+
+type Index {
+    table: Table,
+    count: u64,
+    /// The id of null, or `NONE` where null equals nothing.
+    null_id: u32,
+}
+
+/// `firsts[id]` is the position among the visited rows where the id first appeared, so ids
+/// ascend in order of first appearance.
+type Keys {
+    index: Index,
+    ids: List[u32],
+    firsts: List[u32],
+}
+
+fn mix(w: u64) -> u64 noalloc {
+    let (hi, lo) = int.mul_wide(w ^ 0x9e3779b97f4a7c15, 0xd6e8feb86659fd93)
+    hi ^ lo
+}
+
+fn hash_bytes(b: View[Bytes]) -> u64 noalloc {
+    let n = list.len(b)
+    let mut h = mix(n)
+    let mut at = 0u64
+    while n - at >= 8 {
+        let w: u64 = list.word_le(b, at)
+        h = mix(h ^ w)
+        at += 8
+    }
+    if at < n {
+        let tail: u64 = if n >= 8 {
+            list.word_le(b, n - 8)
+        } else {
+            let mut t = 0u64
+            for i in at .. n {
+                t = (t << 8) | int.widen(b[i])
+            }
+            t
+        }
+        h = mix(h ^ tail)
+    }
+    h
+}
+
+fn is_known(known: List[u64], i: u64) -> bool noalloc {
+    (known[i / 64] >> (i % 64)) & 1 == 1
+}
+
+fn grown(slots: List[Slot], strings: bool) -> List[Slot] {
+    let mut next: List[Slot] = list.filled(list.len(slots) * 4, EMPTY)
+    let mask = list.len(next) - 1
+    for s in slots {
+        if s.id != NONE {
+            let mut at = if strings {
+                s.word
+            } else {
+                mix(s.word)
+            }
+                & mask
+            while next[at].id != NONE {
+                at = (at + 1) & mask
+            }
+            next[at] = s
+        }
+    }
+    take next
+}
+
+/// The direct table that covers every known word, if one is not much larger than the input.
+fn direct_table(src: Source, rows: Rows) -> Option[Table] {
+    let n = row_total(rows)
+    let (low, high) = match src {
+        Pairs(firsts, _, count) => {
+            let mut most = 0u64
+            for a in firsts {
+                if a != NONE {
+                    most = order.max(most, int.widen(a))
+                }
+            }
+            (0u64, (most + 1) * count)
+        },
+        Values(b, eq) => {
+            if family(b.dtype) == Real {
+                return None
+            }
+            let mut low = int.U64_MAX
+            let mut high = 0u64
+            let mut w: List[u64] = list.with_capacity(BLOCK)
+            let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+            let mut lo = 0u64
+            while lo < n {
+                let hi = order.min(lo + BLOCK, n)
+                load_source(src, rows, lo, hi, mut w, mut known)
+                for i in 0u64 .. hi - lo {
+                    if is_known(known, i) {
+                        low = order.min(low, w[i])
+                        high = order.max(high, w[i])
+                    }
+                }
+                if high >= low && high - low > n * 4 + BLOCK {
+                    return None
+                }
+                lo = hi
+            }
+            if low > high {
+                (0u64, 0u64)
+            } else {
+                (low, high)
+            }
+        },
+    }
+    if high - low > n * 4 + BLOCK {
+        return None
+    }
+    Some(Direct(low, list.filled(high - low + 1, NONE)))
+}
+
+/// Gives every visited row the id of its value. Null rows share one id if `group_nulls`, and
+/// get `NONE` otherwise.
+fn factorize(b: Shared[Body], rows: Rows, eq: Equality, group_nulls: bool) -> Keys {
+    match b.data {
+        Coded(_, inner, _) | Runs(_, inner) => {
+            let entries = factorize(inner, All(inner.len), eq, group_nulls)
+            through_entries(b, rows, take entries, group_nulls)
+        },
+        Vars(..) => factorize_strings(b, rows, group_nulls),
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..) => factorize_words(Values(shared.share(b), eq), rows, group_nulls),
+    }
+}
+
+fn through_entries(b: Body, rows: Rows, take entries: Keys, group_nulls: bool) -> Keys {
+    let n = row_total(rows)
+    let mut renamed: List[u32] = list.filled(entries.index.count, NONE)
+    let mut null_id = NONE
+    let mut count = 0u32
+    let mut ids: List[u32] = list.with_capacity(n)
+    let mut firsts: List[u32] = list.new()
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        let inner = inner_rows(b, rows, lo, hi)
+        for i in 0u64 .. hi - lo {
+            let r = inner[i]
+            let entry = if r == NONE {
+                NONE
+            } else {
+                entries.ids[int.widen(r)]
+            }
+            let null = entry == NONE || entry == entries.index.null_id
+            if null && !group_nulls {
+                list.push(mut ids, NONE)
+                continue
+            }
+            let mut id = if null {
+                null_id
+            } else {
+                renamed[int.widen(entry)]
+            }
+            if id == NONE {
+                id = count
+                count += 1
+                list.push(mut firsts, int.narrow(lo + i))
+                if null {
+                    null_id = id
+                } else {
+                    renamed[int.widen(entry)] = id
+                }
+            }
+            list.push(mut ids, id)
+        }
+        lo = hi
+    }
+    let Keys(index: take inner, ..) = take entries
+    Keys(
+        index: Index(
+            table: Inner(box.new(take inner), take renamed),
+            count: int.widen(count),
+            null_id,
+        ),
+        ids: take ids,
+        firsts: take firsts,
+    )
+}
+
+fn factorize_words(src: Source, rows: Rows, group_nulls: bool) -> Keys {
+    let n = row_total(rows)
+    let mut table = match direct_table(src, rows) {
+        Some(take t) => take t,
+        None => Hashed(list.filled(BLOCK, EMPTY)),
+    }
+    let mut null_id = NONE
+    let mut ids: List[u32] = list.with_capacity(n)
+    let mut firsts: List[u32] = list.new()
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        load_source(src, rows, lo, hi, mut w, mut known)
+        match table {
+            Direct(low, mut by_value) => for i in 0u64 .. hi - lo {
+                if !is_known(known, i) {
+                    list.push(mut ids, null_row(group_nulls, lo + i, mut null_id, mut firsts))
+                    continue
+                }
+                let at = w[i] - low
+                let mut id = by_value[at]
+                if id == NONE {
+                    id = int.narrow(list.len(firsts))
+                    by_value[at] = id
+                    list.push(mut firsts, int.narrow(lo + i))
+                }
+                list.push(mut ids, id)
+            },
+            Hashed(mut slots) => {
+                while (list.len(firsts) + (hi - lo)) * 2 > list.len(slots) {
+                    slots = grown(slots, false)
+                }
+                let mask = list.len(slots) - 1
+                if list.len(slots) > BLOCK * 16 {
+                    for x in w {
+                        list.prefetch(slots, mix(x) & mask)
+                    }
+                }
+                for i in 0u64 .. hi - lo {
+                    if !is_known(known, i) {
+                        list.push(mut ids, null_row(group_nulls, lo + i, mut null_id, mut firsts))
+                        continue
+                    }
+                    let word = w[i]
+                    let mut at = mix(word) & mask
+                    while slots[at].id != NONE && slots[at].word != word {
+                        at = (at + 1) & mask
+                    }
+                    let mut id = slots[at].id
+                    if id == NONE {
+                        id = int.narrow(list.len(firsts))
+                        slots[at] = Slot(word, id, row: 0)
+                        list.push(mut firsts, int.narrow(lo + i))
+                    }
+                    list.push(mut ids, id)
+                }
+            },
+            Strings(..) | Inner(..) => fail("factorize_words: wrong table"),
+        }
+        lo = hi
+    }
+    Keys(
+        index: Index(table: take table, count: list.len(firsts), null_id),
+        ids: take ids,
+        firsts: take firsts,
+    )
+}
+
+fn null_row(group_nulls: bool, at: u64, mut null_id: u32, mut firsts: List[u32]) -> u32 {
+    if group_nulls && null_id == NONE {
+        null_id = int.narrow(list.len(firsts))
+        list.push(mut firsts, int.narrow(at))
+    }
+    null_id
+}
+
+fn string_at(b: Body, row: u64) -> View[Bytes] in b noalloc {
+    match b.data {
+        Vars(offsets, chars) => list.slice(chars, offsets[row], offsets[row + 1]),
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Coded(..)
+            | Runs(..) => fail("string_at: not a plain string column"),
+    }
+}
+
+/// The slot of `s` or the empty slot where it belongs.
+fn string_slot(slots: List[Slot], owner: Body, hash: u64, s: View[Bytes]) -> u64 noalloc {
+    let mask = list.len(slots) - 1
+    let mut at = hash & mask
+    while true {
+        let slot = slots[at]
+        if slot.id == NONE || (slot.word == hash && string_at(owner, int.widen(slot.row)) == s) {
+            break
+        }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+/// Hashes of the visited strings `lo .. hi`, zero for a null.
+fn string_hashes(b: Body, rows: Rows, lo: u64, hi: u64, mut w: List[u64]) {
+    list.clear(mut w)
+    for i in lo .. hi {
+        let row = row_at(rows, i)
+        list.push(
+            mut w,
+            if mask_is_valid(b.nulls, row) {
+                hash_bytes(string_at(b, row))
+            } else {
+                0
+            },
+        )
+    }
+}
+
+fn factorize_strings(b: Shared[Body], rows: Rows, group_nulls: bool) -> Keys {
+    let n = row_total(rows)
+    let mut slots: List[Slot] = list.filled(BLOCK, EMPTY)
+    let mut null_id = NONE
+    let mut ids: List[u32] = list.with_capacity(n)
+    let mut firsts: List[u32] = list.new()
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        string_hashes(b, rows, lo, hi, mut w)
+        while (list.len(firsts) + (hi - lo)) * 2 > list.len(slots) {
+            slots = grown(slots, true)
+        }
+        let mask = list.len(slots) - 1
+        if list.len(slots) > BLOCK * 16 {
+            for hash in w {
+                list.prefetch(slots, hash & mask)
+            }
+        }
+        for i in 0u64 .. hi - lo {
+            let row = row_at(rows, lo + i)
+            if !mask_is_valid(b.nulls, row) {
+                list.push(mut ids, null_row(group_nulls, lo + i, mut null_id, mut firsts))
+                continue
+            }
+            let hash = w[i]
+            let at = string_slot(slots, b, hash, string_at(b, row))
+            let mut id = slots[at].id
+            if id == NONE {
+                id = int.narrow(list.len(firsts))
+                slots[at] = Slot(word: hash, id, row: int.narrow(row))
+                list.push(mut firsts, int.narrow(lo + i))
+            }
+            list.push(mut ids, id)
+        }
+        lo = hi
+    }
+    Keys(
+        index: Index(table: Strings(take slots, shared.share(b)), count: list.len(firsts), null_id),
+        ids: take ids,
+        firsts: take firsts,
+    )
+}
+
+/// The id of each visited value in an existing index, `NONE` where it is null or absent.
+fn find_values(index: Index, b: Shared[Body], rows: Rows) -> List[u32] {
+    match b.data {
+        Coded(_, inner, _) | Runs(_, inner) => {
+            let entries = find_values(index, inner, All(inner.len))
+            let n = row_total(rows)
+            let mut ids: List[u32] = list.with_capacity(n)
+            let mut lo = 0u64
+            while lo < n {
+                let hi = order.min(lo + BLOCK, n)
+                for r in inner_rows(b, rows, lo, hi) {
+                    list.push(
+                        mut ids,
+                        if r == NONE {
+                            NONE
+                        } else {
+                            entries[int.widen(r)]
+                        },
+                    )
+                }
+                lo = hi
+            }
+            return take ids
+        },
+        Vars(..)
+            | Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..) => {},
+    }
+    match index.table {
+        Inner(inner, renamed) => {
+            let mut ids = find_values(inner, b, rows)
+            for i in 0u64 .. list.len(ids) {
+                if ids[i] != NONE {
+                    ids[i] = renamed[int.widen(ids[i])]
+                }
+            }
+            take ids
+        },
+        Strings(slots, owner) => {
+            let n = row_total(rows)
+            let mut ids: List[u32] = list.with_capacity(n)
+            let mut w: List[u64] = list.with_capacity(BLOCK)
+            let mut lo = 0u64
+            while lo < n {
+                let hi = order.min(lo + BLOCK, n)
+                string_hashes(b, rows, lo, hi, mut w)
+                for hash in w {
+                    list.prefetch(slots, hash & (list.len(slots) - 1))
+                }
+                for i in 0u64 .. hi - lo {
+                    let row = row_at(rows, lo + i)
+                    list.push(
+                        mut ids,
+                        if mask_is_valid(b.nulls, row) {
+                            slots[string_slot(slots, owner, w[i], string_at(b, row))].id
+                        } else {
+                            NONE
+                        },
+                    )
+                }
+                lo = hi
+            }
+            take ids
+        },
+        Direct(..) | Hashed(..) => find_words(index.table, Values(shared.share(b), Keyed), rows),
+    }
+}
+
+fn find_words(table: Table, src: Source, rows: Rows) -> List[u32] {
+    let n = row_total(rows)
+    let mut ids: List[u32] = list.with_capacity(n)
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        load_source(src, rows, lo, hi, mut w, mut known)
+        match table {
+            Direct(low, by_value) => {
+                let size = list.len(by_value)
+                for i in 0u64 .. hi - lo {
+                    let at = int.wrapping_sub(w[i], low)
+                    list.push(
+                        mut ids,
+                        if at < size && is_known(known, i) {
+                            by_value[at]
+                        } else {
+                            NONE
+                        },
+                    )
+                }
+            },
+            Hashed(slots) => {
+                let mask = list.len(slots) - 1
+                for x in w {
+                    list.prefetch(slots, mix(x) & mask)
+                }
+                for i in 0u64 .. hi - lo {
+                    let word = w[i]
+                    let mut at = mix(word) & mask
+                    while slots[at].id != NONE && slots[at].word != word {
+                        at = (at + 1) & mask
+                    }
+                    list.push(
+                        mut ids,
+                        if is_known(known, i) {
+                            slots[at].id
+                        } else {
+                            NONE
+                        },
+                    )
+                }
+            },
+            Strings(..) | Inner(..) => fail("find_words: wrong table"),
+        }
+        lo = hi
+    }
+    take ids
+}

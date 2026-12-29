@@ -1,0 +1,106 @@
+/// Columns of equal length and the rows that are left of them. Copies share the columns.
+pub opaque type Frame: shareable + send {
+    cols: List[Column],
+    /// A set bit is a row that remains.
+    live: Shared[NullMask],
+}
+
+/// Fails with `LengthMismatch` or `DuplicateName`.
+pub fn frame_new(take cols: List[Column]) -> Result[Frame, Fault] {
+    let len = if list.is_empty(cols) {
+        0
+    } else {
+        cols[0].body.len
+    }
+    let mut seen: Map[String, ()] = map.new()
+    for c in cols {
+        if c.body.len != len {
+            return Error(LengthMismatch(len, c.body.len))
+        }
+        if option.is_some(map.get(seen, c.name)) {
+            return Error(DuplicateName(clone(c.name)))
+        }
+        map.insert(mut seen, clone(c.name), ())
+    }
+    Ok(Frame(cols: take cols, live: shared.new(mask_all_valid(len))))
+}
+
+pub fn frame_rows(f: Frame) -> u64 noalloc {
+    f.live.len - f.live.nulls
+}
+
+pub fn frame_names(f: Frame) -> List[String] {
+    let mut names: List[String] = list.new()
+    for c in f.cols {
+        list.push(mut names, clone(c.name))
+    }
+    take names
+}
+
+fn column_index(f: Frame, name: String) -> Result[u64, Fault] {
+    for i in 0u64 .. list.len(f.cols) {
+        if f.cols[i].name == name {
+            return Ok(i)
+        }
+    }
+    Error(BadColumn(string.from(name)))
+}
+
+fn live_rows(f: Frame) -> Rows {
+    if f.live.nulls == 0 {
+        All(f.live.len)
+    } else {
+        Listed(valid_rows(f.live))
+    }
+}
+
+fn gather_column(c: Column, rows: Rows) -> Column {
+    match rows {
+        All(_) => share_column(c),
+        Listed(rs) => Column(name: clone(c.name), body: shared.new(gather(c.body, rs))),
+    }
+}
+
+/// One column with only the frame's remaining rows.
+pub fn frame_column(f: Frame, name: String) -> Result[Column, Fault] {
+    let i = column_index(f, name)?
+    Ok(gather_column(f.cols[i], live_rows(f)))
+}
+
+/// The named columns in the order given. Copies no values.
+pub fn frame_select(f: Frame, names: List[String]) -> Result[Frame, Fault] {
+    let mut cols: List[Column] = list.new()
+    let mut seen: Map[String, ()] = map.new()
+    for name in names {
+        let i = column_index(f, name)?
+        if option.is_some(map.get(seen, name)) {
+            return Error(DuplicateName(clone(name)))
+        }
+        map.insert(mut seen, clone(name), ())
+        list.push(mut cols, share_column(f.cols[i]))
+    }
+    Ok(Frame(cols: take cols, live: shared.share(f.live)))
+}
+
+/// The same rows without the ones that filters removed, so later operations read them in
+/// order. Dictionaries stay shared.
+pub fn frame_materialize(f: Frame) -> Frame {
+    gather_frame(f, live_rows(f))
+}
+
+fn gather_frame(f: Frame, rows: Rows) -> Frame {
+    let mut cols: List[Column] = list.new()
+    for c in f.cols {
+        list.push(mut cols, gather_column(c, rows))
+    }
+    Frame(cols: take cols, live: shared.new(mask_all_valid(row_total(rows))))
+}
+
+/// Unwraps what `isolate` returns.
+fn settle[T](take done: Result[Result[Result[T, Fault], Causes], Capacity]) -> Result[T, Fault] {
+    match take done {
+        Ok(Ok(take r)) => take r,
+        Ok(Error(take causes)) => Error(refused(take causes)),
+        Error(cap) => Error(Capacity(cap)),
+    }
+}

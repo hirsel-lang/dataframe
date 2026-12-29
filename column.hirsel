@@ -1,0 +1,496 @@
+pub type DType: key + shareable + cross =
+    Bool
+    | I32
+    | I64
+    | U32
+    | U64
+    | F32
+    | F64
+    | Bytes
+    | Text
+    | Micros
+
+pub type Encoding: key = Plain | Dict | Rle
+
+/// What an operation refuses. `SumOverflow` names the column whose total, or whose arithmetic
+/// in an expression, left its integer type.
+pub type Fault =
+    BadColumn(String)
+    | TypeMismatch(DType, DType)
+    | LengthMismatch(u64, u64)
+    | DuplicateName(String)
+    | InvalidBitmap
+    | InvalidDictCode(u32)
+    | RunOverflow
+    | SumOverflow(String)
+    | Parquet(parquet.Fault)
+    | Io(IoError)
+    | Capacity(Capacity)
+
+/// Marks a null in dictionary codes and an absent row in row lists.
+const NONE: u32 = 0xffffffff
+
+/// Row numbers are 32 bits wide and `NONE` is reserved.
+const MAX_ROWS: u64 = 0xfffffffe
+
+/// `Vars(offsets, bytes)` has one offset more than it has rows. `Coded(codes, entries, distinct)`
+/// has only plain, non-null entries. `distinct` records that no two are equal. `Runs(ends, values)`
+/// has strictly ascending ends, and its nulls are those of its plain values.
+type Data: shareable + cross =
+    Flags(List[u8])
+    | I32s(List[i32])
+    | I64s(List[i64])
+    | U32s(List[u32])
+    | U64s(List[u64])
+    | F32s(List[f32])
+    | F64s(List[f64])
+    | Vars(List[u64], List[u8])
+    | Coded(List[u32], Shared[Body], bool)
+    | Runs(List[u64], Shared[Body])
+
+type Body: shareable + cross {
+    dtype: DType,
+    len: u64,
+    nulls: NullMask,
+    data: Data,
+}
+
+/// An immutable named column. Copies share its values.
+pub opaque type Column: shareable + cross {
+    name: String,
+    body: Shared[Body],
+}
+
+fn share_column(c: Column) -> Column {
+    Column(name: clone(c.name), body: shared.share(c.body))
+}
+
+fn renamed(take name: String, c: Column) -> Column {
+    Column(name: take name, body: shared.share(c.body))
+}
+
+fn checked_nulls(len: u64, take nulls: Option[NullMask]) -> Result[NullMask, Fault] {
+    if len > MAX_ROWS {
+        return Error(LengthMismatch(len, MAX_ROWS))
+    }
+    match take nulls {
+        None => Ok(mask_all_valid(len)),
+        Some(take m) => if m.len == len {
+            Ok(take m)
+        } else {
+            Error(LengthMismatch(len, m.len))
+        },
+    }
+}
+
+fn column(take name: String, take body: Body) -> Column {
+    Column(name: take name, body: shared.new(take body))
+}
+
+pub fn col_i64(
+    take name: String,
+    take data: List[i64],
+    take nulls: Option[NullMask],
+) -> Result[Column, Fault] {
+    let len = list.len(data)
+    let nulls = checked_nulls(len, take nulls)?
+    Ok(column(take name, Body(dtype: I64, len, nulls: take nulls, data: I64s(take data))))
+}
+
+pub fn col_f64(
+    take name: String,
+    take data: List[f64],
+    take nulls: Option[NullMask],
+) -> Result[Column, Fault] {
+    let len = list.len(data)
+    let nulls = checked_nulls(len, take nulls)?
+    Ok(column(take name, Body(dtype: F64, len, nulls: take nulls, data: F64s(take data))))
+}
+
+/// Row `r` is `data[offsets[r] .. offsets[r + 1]]`. Fails with `LengthMismatch` if the offsets
+/// descend or pass the end, and with `TypeMismatch(Text, Bytes)` if a row is not UTF-8.
+pub fn col_text(
+    take name: String,
+    take offsets: List[u64],
+    take data: List[u8],
+    take nulls: Option[NullMask],
+) -> Result[Column, Fault] {
+    let size = list.len(data)
+    if list.is_empty(offsets) {
+        return Error(LengthMismatch(0, 1))
+    }
+    let mut last = offsets[0]
+    for at in offsets {
+        if at < last || at > size {
+            return Error(LengthMismatch(at, size))
+        }
+        if at < size && (data[at] & 0xc0) == 0x80 {
+            return Error(TypeMismatch(Text, Bytes))
+        }
+        last = at
+    }
+    if !string.is_utf8(list.slice(data, offsets[0], last)) {
+        return Error(TypeMismatch(Text, Bytes))
+    }
+    let len = list.len(offsets) - 1
+    let nulls = checked_nulls(len, take nulls)?
+    Ok(column(
+        take name,
+        Body(dtype: Text, len, nulls: take nulls, data: Vars(take offsets, take data)),
+    ))
+}
+
+/// Codes index `dict`, whose own name is dropped. A row is null if `nulls` says so or if its
+/// code names a null entry. The code of a row that `nulls` marks is not checked.
+pub fn col_dict(
+    take name: String,
+    take codes: List[u32],
+    take dict: Column,
+    take nulls: Option[NullMask],
+) -> Result[Column, Fault] {
+    let len = list.len(codes)
+    let nulls = checked_nulls(len, take nulls)?
+    let mut codes = take codes
+    let entries = decoded(dict.body)
+    for i in 0u64 .. len {
+        let code = codes[i]
+        if !mask_is_valid(nulls, i) {
+            codes[i] = NONE
+        } else if int.widen(code) >= entries.len {
+            return Error(InvalidDictCode(code))
+        } else if !mask_is_valid(entries.nulls, int.widen(code)) {
+            codes[i] = NONE
+        }
+    }
+    Ok(column(take name, coded(take codes, take entries, false)))
+}
+
+fn mask_from_codes(codes: List[u32]) -> NullMask {
+    let n = list.len(codes)
+    let mut words: List[u64] = list.with_capacity(word_count(n))
+    let none: Simd[u32, 8] = simd.splat(NONE)
+    let mut at = 0u64
+    while n - at >= 64 {
+        let mut null = 0u64
+        for k in 0u64 .. 8 {
+            let v: Simd[u32, 8] = list.lanes(codes, at + k * 8)
+            null |= simd.bitmask(simd.eq(v, none)) << (k * 8)
+        }
+        list.push(mut words, null ^ int.U64_MAX)
+        at += 64
+    }
+    if at < n {
+        let mut word = 0u64
+        for i in at .. n {
+            if codes[i] != NONE {
+                word |= 1 << (i - at)
+            }
+        }
+        list.push(mut words, word)
+    }
+    mask_from_words(take words, n)
+}
+
+fn coded(take codes: List[u32], take entries: Shared[Body], distinct: bool) -> Body {
+    Body(
+        dtype: entries.dtype,
+        len: list.len(codes),
+        nulls: mask_from_codes(codes),
+        data: Coded(take codes, take entries, distinct),
+    )
+}
+
+/// Run `r` covers the rows from `run_ends[r - 1]`, or zero, up to `run_ends[r]`. Fails with
+/// `RunOverflow` if an end does not pass the one before it.
+pub fn col_rle(
+    take name: String,
+    take run_ends: List[u64],
+    take values: Column,
+) -> Result[Column, Fault] {
+    let runs = list.len(run_ends)
+    if runs != values.body.len {
+        return Error(LengthMismatch(runs, values.body.len))
+    }
+    let mut last = 0u64
+    for end in run_ends {
+        if end <= last {
+            return Error(RunOverflow)
+        }
+        last = end
+    }
+    if last > MAX_ROWS {
+        return Error(LengthMismatch(last, MAX_ROWS))
+    }
+    Ok(column(take name, run_body(take run_ends, decoded(values.body))))
+}
+
+fn run_body(take ends: List[u64], take values: Shared[Body]) -> Body {
+    let len = option.unwrap_or(option.copied(list.last(ends)), 0u64)
+    Body(dtype: values.dtype, len, nulls: mask_all_valid(len), data: Runs(take ends, take values))
+}
+
+pub fn col_len(c: Column) -> u64 noalloc {
+    c.body.len
+}
+
+pub fn col_name(c: Column) -> View[String] in c noalloc {
+    view c.name
+}
+
+pub fn col_dtype(c: Column) -> DType noalloc {
+    c.body.dtype
+}
+
+pub fn col_encoding(c: Column) -> Encoding noalloc {
+    match c.body.data {
+        Coded(..) => Dict,
+        Runs(..) => Rle,
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => Plain,
+    }
+}
+
+/// The run that covers `row`.
+fn run_of(ends: List[u64], row: u64) -> u64 noalloc {
+    list.partition_point(
+        ends,
+        row,
+        fn(end: u64, row: u64) -> bool noalloc {
+            end <= row
+        },
+    )
+}
+
+/// One value, `Missing` for a null. Fails with `Bounds` past the last row.
+pub fn col_cell(c: Column, row: u64) -> parquet.Cell {
+    body_cell(c.body, row)
+}
+
+fn body_cell(b: Body, row: u64) -> parquet.Cell {
+    if row < b.len && !mask_is_valid(b.nulls, row) {
+        return Missing
+    }
+    match b.data {
+        Flags(xs) => Flag(xs[row] != 0),
+        I32s(xs) => Signed(int.widen(xs[row])),
+        I64s(xs) => Signed(xs[row]),
+        U32s(xs) => Unsigned(int.widen(xs[row])),
+        U64s(xs) => Unsigned(xs[row]),
+        F32s(xs) => Real(float.widen(xs[row])),
+        F64s(xs) => Real(xs[row]),
+        Vars(offsets, chars) => {
+            let raw = list.slice(chars, offsets[row], offsets[row + 1])
+            match string.view_utf8(raw) {
+                Some(s) if b.dtype == Text => Chars(string.from(s)),
+                None | Some(_) => Octets(clone(raw)),
+            }
+        },
+        Coded(codes, entries, _) => body_cell(entries, int.widen(codes[row])),
+        Runs(ends, values) => body_cell(values, run_of(ends, row)),
+    }
+}
+
+/// The same values under another encoding. Encoding keeps the sign of zero.
+pub fn col_encode(c: Column, enc: Encoding) -> Result[Column, Fault] {
+    if col_encoding(c) == enc {
+        return Ok(share_column(c))
+    }
+    settle(isolate(
+        fn() -> Result[Column, Fault] {
+            let plain = decoded(c.body)
+            let body = match enc {
+                Plain => take plain,
+                Dict => shared.new(dictionary(take plain)),
+                Rle => shared.new(run_lengths(take plain)),
+            }
+            Ok(Column(name: clone(c.name), body: take body))
+        },
+    ))
+}
+
+/// The refused allocation that ended an operation. Any other failure continues.
+fn refused(take causes: Causes) -> Fault {
+    for cause in causes {
+        match cause.kind {
+            Capacity(cap) => return Capacity(cap),
+            Overflow
+                | Bounds
+                | Division
+                | Unwrap
+                | Fail(..)
+                | Cancelled
+                | OutOfTime(..)
+                | Stack => break,
+        }
+    }
+    fail_causes(take causes)
+}
+
+fn dictionary(take plain: Shared[Body]) -> Body {
+    let found = factorize(plain, All(plain.len), Exact, false)
+    let entries = gather(plain, found.firsts)
+    let Keys(ids: take ids, ..) = take found
+    coded(take ids, shared.new(take entries), true)
+}
+
+fn run_lengths(take plain: Shared[Body]) -> Body {
+    let found = factorize(plain, All(plain.len), Exact, true)
+    let mut ends: List[u64] = list.new()
+    let mut starts: List[u32] = list.new()
+    for i in 0u64 .. plain.len {
+        if i == 0 || found.ids[i] != found.ids[i - 1] {
+            if i != 0 {
+                list.push(mut ends, i)
+            }
+            list.push(mut starts, int.narrow(i))
+        }
+    }
+    if plain.len != 0 {
+        list.push(mut ends, plain.len)
+    }
+    run_body(take ends, shared.new(gather(plain, starts)))
+}
+
+/// `b` itself when it is plain, otherwise a plain copy.
+fn decoded(b: Shared[Body]) -> Shared[Body] {
+    match b.data {
+        Coded(codes, entries, _) => shared.new(gather(entries, codes)),
+        Runs(ends, values) => {
+            let mut runs: List[u32] = list.with_capacity(b.len)
+            let mut lo = 0u64
+            for r in 0u64 .. list.len(ends) {
+                list.fill(mut runs, ends[r] - lo, int.narrow(r))
+                lo = ends[r]
+            }
+            shared.new(gather(values, runs))
+        },
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => shared.share(b),
+    }
+}
+
+fn pick[T: plain](xs: List[T], rows: List[u32], absent: T) -> List[T] {
+    let mut out: List[T] = list.with_capacity(list.len(rows))
+    for r in rows {
+        list.push(
+            mut out,
+            if r == NONE {
+                absent
+            } else {
+                xs[int.widen(r)]
+            },
+        )
+    }
+    take out
+}
+
+fn pick_mask(m: NullMask, rows: List[u32]) -> NullMask {
+    let n = list.len(rows)
+    let mut words: List[u64] = list.with_capacity(word_count(n))
+    let mut at = 0u64
+    while at < n {
+        let end = order.min(at + 64, n)
+        let mut word = 0u64
+        for i in at .. end {
+            let r = rows[i]
+            if r != NONE && mask_is_valid(m, int.widen(r)) {
+                word |= 1 << (i - at)
+            }
+        }
+        list.push(mut words, word)
+        at = end
+    }
+    mask_from_words(take words, n)
+}
+
+/// The values at `rows`, where `NONE` gives a null. A dictionary is shared, and runs picked in
+/// ascending order stay runs.
+fn gather(b: Body, rows: List[u32]) -> Body {
+    let len = list.len(rows)
+    let data = match b.data {
+        Flags(xs) => Flags(pick(xs, rows, 0u8)),
+        I32s(xs) => I32s(pick(xs, rows, 0i32)),
+        I64s(xs) => I64s(pick(xs, rows, 0i64)),
+        U32s(xs) => U32s(pick(xs, rows, 0u32)),
+        U64s(xs) => U64s(pick(xs, rows, 0u64)),
+        F32s(xs) => F32s(pick(xs, rows, 0.0f32)),
+        F64s(xs) => F64s(pick(xs, rows, 0.0f64)),
+        Vars(offsets, chars) => {
+            let mut ends: List[u64] = list.with_capacity(len + 1)
+            list.push(mut ends, 0u64)
+            let mut size = 0u64
+            for r in rows {
+                if r != NONE {
+                    let r: u64 = int.widen(r)
+                    size += offsets[r + 1] - offsets[r]
+                }
+                list.push(mut ends, size)
+            }
+            let mut out: List[u8] = list.with_capacity(size)
+            for r in rows {
+                if r != NONE {
+                    let r: u64 = int.widen(r)
+                    list.append(mut out, list.slice(chars, offsets[r], offsets[r + 1]))
+                }
+            }
+            Vars(take ends, take out)
+        },
+        Coded(
+            codes,
+            entries,
+            distinct,
+        ) => return coded(pick(codes, rows, NONE), shared.share(entries), distinct),
+        Runs(ends, values) => return gather_runs(ends, values, rows),
+    }
+    Body(dtype: b.dtype, len, nulls: pick_mask(b.nulls, rows), data: take data)
+}
+
+fn gather_runs(ends: List[u64], values: Body, rows: List[u32]) -> Body {
+    let mut runs: List[u32] = list.with_capacity(list.len(rows))
+    let mut ascending = true
+    let mut run = 0u64
+    let mut last = 0u32
+    for r in rows {
+        if r == NONE {
+            ascending = false
+            list.push(mut runs, NONE)
+            continue
+        }
+        let row: u64 = int.widen(r)
+        if r < last {
+            ascending = false
+            run = run_of(ends, row)
+        } else {
+            while ends[run] <= row {
+                run += 1
+            }
+        }
+        last = r
+        list.push(mut runs, int.narrow(run))
+    }
+    if !ascending {
+        return gather(values, runs)
+    }
+    let mut kept: List[u32] = list.new()
+    let mut kept_ends: List[u64] = list.new()
+    let n = list.len(runs)
+    for i in 0u64 .. n {
+        if i + 1 == n || runs[i + 1] != runs[i] {
+            list.push(mut kept, runs[i])
+            list.push(mut kept_ends, i + 1)
+        }
+    }
+    run_body(take kept_ends, shared.new(gather(values, kept)))
+}

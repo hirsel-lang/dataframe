@@ -1,0 +1,233 @@
+//! A second evaluator that the laws compare against. It holds rows as lists of cells and visits
+//! them one at a time, and shares no code with the library.
+
+type Row = List[parquet.Cell]
+
+type Sample {
+    seed: u64,
+    rows: u64,
+    /// One of the four encodings below for each column.
+    encodings: List[u64],
+}
+
+fn column_name(c: u64) -> String {
+    let names: List[String] = ["n", "m", "s", "x"]
+    clone(names[c])
+}
+
+fn next(mut seed: u64) -> u64 {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    seed >> 33
+}
+
+/// Rows with nulls, extremes, both zeros, NaN, empty strings, repeats and runs.
+fn sample_rows(s: Sample) -> List[Row] {
+    let ints: List[i64] = [int.I64_MIN, int.I64_MAX, 0, -1, 1, 7, 7, 4611686018427387904]
+    let texts: List[String] = ["", "a", "ab", "b", "eight by", "nine byte", "nine bytf", "é"]
+    let reals: List[f64] = [0.0, -0.0, 1.5, -1.5, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 1e300]
+    let mut seed = s.seed
+    let mut rows: List[Row] = list.new()
+    for i in 0u64 .. s.rows {
+        let mut row: Row = list.new()
+        for c in 0u64 .. 4 {
+            if i > 0 && next(mut seed) % 3 == 0 {
+                list.push(mut row, clone(rows[i - 1][c]))
+                continue
+            }
+            let k = next(mut seed) % 9
+            list.push(
+                mut row,
+                if k == 8 {
+                    Missing
+                } else if c == 0 {
+                    Signed(ints[k])
+                } else if c == 1 {
+                    Signed(int.narrow(next(mut seed) % 40))
+                } else if c == 2 {
+                    Chars(clone(texts[k]))
+                } else {
+                    Real(reals[k])
+                },
+            )
+        }
+        list.push(mut rows, take row)
+    }
+    take rows
+}
+
+fn plain_column(name: String, rows: List[Row], c: u64) -> Column {
+    let mut valid: Bytes = list.new()
+    let mut ints: List[i64] = list.new()
+    let mut reals: List[f64] = list.new()
+    let mut offsets: List[u64] = [0]
+    let mut chars: Bytes = list.new()
+    for row in rows {
+        list.push(
+            mut valid,
+            match row[c] {
+                Missing => 0,
+                Flag(_) | Signed(_) | Unsigned(_) | Real(_) | Chars(_) | Octets(_) => 1,
+            },
+        )
+        list.push(
+            mut ints,
+            match row[c] {
+                Signed(x) => x,
+                Missing | Flag(_) | Unsigned(_) | Real(_) | Chars(_) | Octets(_) => 99,
+            },
+        )
+        list.push(
+            mut reals,
+            match row[c] {
+                Real(x) => x,
+                Missing | Flag(_) | Signed(_) | Unsigned(_) | Chars(_) | Octets(_) => 99.0,
+            },
+        )
+        if let Chars(t) = row[c] {
+            list.append(mut chars, string.as_bytes(t))
+        }
+        list.push(mut offsets, list.len(chars))
+    }
+    let nulls = Some(mask_from_byte_flags(valid))
+    let name = string.from(name)
+    result.unwrap(
+        if c < 2 {
+            col_i64(take name, take ints, take nulls)
+        } else if c == 2 {
+            col_text(take name, take offsets, take chars, take nulls)
+        } else {
+            col_f64(take name, take reals, take nulls)
+        },
+    )
+}
+
+/// Plain, dictionary, run-length, or a dictionary that repeats its entries and holds nulls.
+fn encoded(take c: Column, how: u64) -> Column {
+    if how == 0 {
+        return take c
+    }
+    if how < 3 {
+        return result.unwrap(col_encode(
+            c,
+            if how == 1 {
+                Dict
+            } else {
+                Rle
+            },
+        ))
+    }
+    let mut codes: List[u32] = list.new()
+    for i in 0u64 .. col_len(c) {
+        list.push(mut codes, int.narrow(i))
+    }
+    let name = string.from(col_name(c))
+    result.unwrap(col_dict(take name, take codes, take c, None))
+}
+
+fn sample_frame(rows: List[Row], encodings: List[u64]) -> Frame {
+    let mut cols: List[Column] = list.new()
+    for c in 0u64 .. 4 {
+        list.push(mut cols, encoded(plain_column(column_name(c), rows, c), encodings[c]))
+    }
+    result.unwrap(frame_new(take cols))
+}
+
+fn sample_gen() -> std.prop.Gen[Sample] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> Sample {
+            let rows = if std.prop.weighted(mut s, 1, 4) {
+                1000 + std.prop.below(mut s, 100)
+            } else {
+                std.prop.below(mut s, 140)
+            }
+            let mut encodings: List[u64] = list.new()
+            for _ in 0u64 .. 4 {
+                list.push(mut encodings, std.prop.below(mut s, 4))
+            }
+            Sample(seed: std.prop.word(mut s), rows, encodings: take encodings)
+        },
+        fn(s: Sample, mut out: String) {
+            string.push(mut out, "seed \(s.seed), \(s.rows) rows, encodings")
+            for e in s.encodings {
+                string.push(mut out, " \(e)")
+            }
+        },
+    )
+}
+
+/// Bit equality, so that a changed zero is seen.
+fn same_cell(a: parquet.Cell, b: parquet.Cell) -> bool {
+    if let (Real(x), Real(y)) = (a, b) {
+        return float.to_bits64(x) == float.to_bits64(y)
+    }
+    cell_order(a, b) == Equal
+}
+
+/// Null first, floats with equal zeros and the greatest NaN, strings by bytes.
+fn cell_order(a: parquet.Cell, b: parquet.Cell) -> Order {
+    match a {
+        Missing => match b {
+            Missing => Equal,
+            Flag(_) | Signed(_) | Unsigned(_) | Real(_) | Chars(_) | Octets(_) => Less,
+        },
+        Signed(x) => match b {
+            Signed(y) => order.compare(x, y),
+            Missing | Flag(_) | Unsigned(_) | Real(_) | Chars(_) | Octets(_) => Greater,
+        },
+        Unsigned(x) => match b {
+            Unsigned(y) => order.compare(x, y),
+            Missing | Flag(_) | Signed(_) | Real(_) | Chars(_) | Octets(_) => Greater,
+        },
+        Flag(x) => match b {
+            Flag(y) => order.compare(x, y),
+            Missing | Signed(_) | Unsigned(_) | Real(_) | Chars(_) | Octets(_) => Greater,
+        },
+        Real(x) => match b {
+            Real(y) => {
+                let (p, q) = (!float.eq(x, x), !float.eq(y, y))
+                if p || q {
+                    order.compare(p, q)
+                } else if float.lt(x, y) {
+                    Less
+                } else if float.lt(y, x) {
+                    Greater
+                } else {
+                    Equal
+                }
+            },
+            Missing | Flag(_) | Signed(_) | Unsigned(_) | Chars(_) | Octets(_) => Greater,
+        },
+        Chars(x) => match b {
+            Chars(y) => list.compare_bytes(string.as_bytes(x), string.as_bytes(y)),
+            Missing | Flag(_) | Signed(_) | Unsigned(_) | Real(_) | Octets(_) => Greater,
+        },
+        Octets(x) => match b {
+            Octets(y) => list.compare_bytes(x, y),
+            Missing | Flag(_) | Signed(_) | Unsigned(_) | Real(_) | Chars(_) => Greater,
+        },
+    }
+}
+
+/// Whether `f` holds exactly `rows`, in order.
+fn holds(f: Frame, names: List[String], rows: List[Row]) -> Result[(), String] {
+    if frame_rows(f) != list.len(rows) {
+        return Error("\(frame_rows(f)) rows, not \(list.len(rows))")
+    }
+    for c in 0u64 .. list.len(names) {
+        let col = result.unwrap(frame_column(f, names[c]))
+        for i in 0u64 .. list.len(rows) {
+            if !same_cell(col_cell(col, i), rows[i][c]) {
+                return Error("column \(names[c]) differs at row \(i)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn all_names() -> List[String] {
+    let mut names: List[String] = list.new()
+    for c in 0u64 .. 4 {
+        list.push(mut names, column_name(c))
+    }
+    take names
+}

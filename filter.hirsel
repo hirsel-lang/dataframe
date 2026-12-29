@@ -1,0 +1,677 @@
+/// A row expression with SQL's three-valued logic. Integer arithmetic is 64 bits wide. Floats
+/// compare by value, with both zeros equal and NaN equal to itself and above infinity. An
+/// integer literal fits any integer column whose type can hold it, a text literal fits `Text`
+/// and `Bytes`, and nothing else converts.
+pub type Expr =
+    Col(String)
+    | LitI64(i64)
+    | LitF64(f64)
+    | LitBool(bool)
+    | LitText(String)
+    | LitNull
+    | Eq(Box[Expr], Box[Expr])
+    | Lt(Box[Expr], Box[Expr])
+    | Le(Box[Expr], Box[Expr])
+    | And(Box[Expr], Box[Expr])
+    | Or(Box[Expr], Box[Expr])
+    | Not(Box[Expr])
+    | IsNull(Box[Expr])
+    | Add(Box[Expr], Box[Expr])
+    | Sub(Box[Expr], Box[Expr])
+    | Mul(Box[Expr], Box[Expr])
+
+type Compare: key = Equal | Less | AtMost
+
+type Math: key = Plus | Minus | Times
+
+/// Fixed-width operands. `Fixed` holds the bits that `load` would give.
+type Number =
+    Loaded(Shared[Body])
+    | Fixed(u64)
+    | Flagged(Box[Test])
+    | Worked(Math, Family, Box[Number], Box[Number])
+
+type Letters = Stored(Shared[Body]) | Written(String)
+
+/// `Answers(column, states)` has the answer for every entry of an encoded column, and last the
+/// answer for null.
+type Test =
+    Constant(bool)
+    | Unknown
+    | Numbers(Compare, Family, Number, Number)
+    | Texts(Compare, Letters, Letters)
+    | Both(Box[Test], Box[Test])
+    | Either(Box[Test], Box[Test])
+    | Negated(Box[Test])
+    | NoLetters(Letters)
+    | NoNumber(Number)
+    | NoAnswer(Box[Test])
+    | Answers(Shared[Body], List[u8])
+
+type Value = Truths(Test) | Counted(DType, Number) | Spelled(DType, Letters) | Nothing
+
+/// Bits of an answer.
+const TRUE: u8 = 1
+
+const KNOWN: u8 = 2
+
+const OVERFLOWED: u8 = 4
+
+fn value_type(v: Value) -> DType {
+    match v {
+        Truths(_) => Bool,
+        Counted(t, _) | Spelled(t, _) => t,
+        Nothing => Bool,
+    }
+}
+
+fn bind(cols: List[Column], e: Expr) -> Result[Value, Fault] {
+    Ok(
+        match e {
+            Col(name) => {
+                let mut found: Option[u64] = None
+                for i in 0u64 .. list.len(cols) {
+                    if cols[i].name == name {
+                        found = Some(i)
+                    }
+                }
+                let i = match found {
+                    Some(i) => i,
+                    None => return Error(BadColumn(clone(name))),
+                }
+                let b = shared.share(cols[i].body)
+                let t = b.dtype
+                if family(t) == Chars {
+                    Spelled(t, Stored(take b))
+                } else {
+                    Counted(t, Loaded(take b))
+                }
+            },
+            LitI64(x) => Counted(I64, Fixed(bits_of(x))),
+            LitF64(x) => Counted(F64, Fixed(word_f64(x))),
+            LitBool(x) => Truths(Constant(x)),
+            LitText(s) => Spelled(Text, Written(clone(s))),
+            LitNull => Nothing,
+            Eq(a, b) => bind_compare(cols, Equal, a, b)?,
+            Lt(a, b) => bind_compare(cols, Less, a, b)?,
+            Le(a, b) => bind_compare(cols, AtMost, a, b)?,
+            And(a, b) => Truths(Both(box.new(bind_test(cols, a)?), box.new(bind_test(cols, b)?))),
+            Or(a, b) => Truths(Either(box.new(bind_test(cols, a)?), box.new(bind_test(cols, b)?))),
+            Not(a) => Truths(Negated(box.new(bind_test(cols, a)?))),
+            IsNull(a) => Truths(
+                match bind(cols, a)? {
+                    Truths(take t) => NoAnswer(box.new(take t)),
+                    Counted(_, take x) => NoNumber(take x),
+                    Spelled(_, take s) => NoLetters(take s),
+                    Nothing => Constant(true),
+                },
+            ),
+            Add(a, b) => bind_math(cols, Plus, a, b)?,
+            Sub(a, b) => bind_math(cols, Minus, a, b)?,
+            Mul(a, b) => bind_math(cols, Times, a, b)?,
+        },
+    )
+}
+
+/// Both operands in one family. An integer literal takes on the type of a `U64` operand.
+fn bind_pair(cols: List[Column], a: Expr, b: Expr) -> Result[(Value, Value), Fault] {
+    let x = bind(cols, a)?
+    let y = bind(cols, b)?
+    let (t, u) = (value_type(x), value_type(y))
+    let x = if u == U64 {
+        as_unsigned(take x)
+    } else {
+        take x
+    }
+    let y = if t == U64 {
+        as_unsigned(take y)
+    } else {
+        take y
+    }
+    if !is_nothing(x) && !is_nothing(y) && family(value_type(x)) != family(value_type(y)) {
+        return Error(TypeMismatch(t, u))
+    }
+    Ok((take x, take y))
+}
+
+fn is_nothing(v: Value) -> bool noalloc {
+    match v {
+        Nothing => true,
+        Truths(..) | Counted(..) | Spelled(..) => false,
+    }
+}
+
+fn as_unsigned(take v: Value) -> Value {
+    if let Counted(I64, Fixed(w)) = v {
+        if w & SIGN == 0 {
+            return Counted(U64, Fixed(w))
+        }
+    }
+    take v
+}
+
+fn letters_of(take v: Value) -> Letters {
+    match take v {
+        Spelled(_, take s) => take s,
+        Truths(..) | Counted(..) | Nothing => fail("letters_of: not text"),
+    }
+}
+
+fn number_of(take v: Value) -> Number {
+    match take v {
+        Truths(take t) => Flagged(box.new(take t)),
+        Counted(_, take x) => take x,
+        Spelled(..) | Nothing => fail("number_of: not a number"),
+    }
+}
+
+fn bind_compare(cols: List[Column], op: Compare, a: Expr, b: Expr) -> Result[Value, Fault] {
+    let (take x, take y) = bind_pair(cols, a, b)?
+    if is_nothing(x) || is_nothing(y) {
+        return Ok(Truths(Unknown))
+    }
+    let f = family(value_type(x))
+    Ok(Truths(
+        if f == Chars {
+            Texts(op, letters_of(take x), letters_of(take y))
+        } else {
+            Numbers(op, f, number_of(take x), number_of(take y))
+        },
+    ))
+}
+
+fn bind_math(cols: List[Column], op: Math, a: Expr, b: Expr) -> Result[Value, Fault] {
+    let (take x, take y) = bind_pair(cols, a, b)?
+    if is_nothing(x) || is_nothing(y) {
+        return Ok(Nothing)
+    }
+    let (t, u) = (value_type(x), value_type(y))
+    let f = family(t)
+    let result = match f {
+        Signed => I64,
+        Unsigned64 => U64,
+        Real => F64,
+        Truth | Chars => return Error(TypeMismatch(t, u)),
+    }
+    Ok(Counted(result, Worked(op, f, box.new(number_of(take x)), box.new(number_of(take y)))))
+}
+
+/// The column that `e` reads, if it reads exactly one.
+fn only_column(e: Expr, seen: Option[String]) -> Result[Option[String], ()] {
+    match e {
+        Col(name) => match seen {
+            Some(s) if s != name => Error(()),
+            None | Some(_) => Ok(Some(clone(name))),
+        },
+        LitI64(_) | LitF64(_) | LitBool(_) | LitText(_) | LitNull => Ok(clone(seen)),
+        Eq(a, b)
+            | Lt(a, b)
+            | Le(a, b)
+            | And(a, b)
+            | Or(a, b)
+            | Add(a, b)
+            | Sub(a, b)
+            | Mul(a, b) => only_column(b, only_column(a, seen)?),
+        Not(a) | IsNull(a) => only_column(a, seen),
+    }
+}
+
+/// A predicate over one encoded column is decided once for each entry.
+fn bind_test(cols: List[Column], e: Expr) -> Result[Test, Fault] {
+    match only_column(e, None) {
+        Ok(Some(name)) => for c in cols {
+            if c.name == name {
+                match c.body.data {
+                    Coded(_, inner, _) | Runs(_, inner) => if inner.len <= c.body.len {
+                        return Ok(Answers(shared.share(c.body), entry_answers(c, inner, e)?))
+                    },
+                    Flags(..)
+                        | I32s(..)
+                        | I64s(..)
+                        | U32s(..)
+                        | U64s(..)
+                        | F32s(..)
+                        | F64s(..)
+                        | Vars(..) => {},
+                }
+            }
+        },
+        Ok(None) | Error(_) => {},
+    }
+    let v = bind(cols, e)?
+    let t = value_type(v)
+    match take v {
+        Truths(take test) => Ok(take test),
+        Counted(_, take x) => if t == Bool {
+            Ok(Numbers(Equal, Truth, take x, Fixed(1)))
+        } else {
+            Error(TypeMismatch(Bool, t))
+        },
+        Spelled(..) => Error(TypeMismatch(Bool, t)),
+        Nothing => Ok(Unknown),
+    }
+}
+
+fn entry_answers(c: Column, inner: Body, e: Expr) -> Result[List[u8], Fault] {
+    let mut rows: List[u32] = list.with_capacity(inner.len + 1)
+    for i in 0u64 .. inner.len {
+        list.push(mut rows, int.narrow(i))
+    }
+    list.push(mut rows, NONE)
+    let cols: List[Column] = [Column(name: clone(c.name), body: shared.new(gather(inner, rows)))]
+    let test = bind_test(cols, e)?
+    let mut answers: List[u8] = list.with_capacity(inner.len + 1)
+    let mut lo = 0u64
+    while lo <= inner.len {
+        let hi = order.min(lo + BLOCK, inner.len + 1)
+        let mut over: List[u64] = list.filled(word_count(hi - lo), 0u64)
+        let (truth, known) = answer(test, lo, hi, mut over)
+        for i in 0u64 .. hi - lo {
+            let mut state = 0u8
+            if is_known(truth, i) {
+                state |= TRUE
+            }
+            if is_known(known, i) {
+                state |= KNOWN
+            }
+            if is_known(over, i) {
+                state |= OVERFLOWED
+            }
+            list.push(mut answers, state)
+        }
+        lo = hi
+    }
+    Ok(take answers)
+}
+
+fn all_bits(lo: u64, hi: u64) -> List[u64] {
+    let mut words: List[u64] = list.filled(word_count(hi - lo), int.U64_MAX)
+    let last = list.len(words) - 1
+    words[last] = live_bits(hi - lo, last)
+    take words
+}
+
+fn no_bits(lo: u64, hi: u64) -> List[u64] {
+    list.filled(word_count(hi - lo), 0u64)
+}
+
+fn and_into(mut a: List[u64], b: List[u64]) {
+    for i in 0u64 .. list.len(a) {
+        a[i] = a[i] & b[i]
+    }
+}
+
+/// Flips the bits of `words` that `within` has.
+fn flip(mut words: List[u64], within: List[u64]) {
+    for i in 0u64 .. list.len(words) {
+        words[i] = words[i] ^ within[i]
+    }
+}
+
+/// True bits and known bits for rows `lo .. hi`, with `lo` a multiple of 64. A true bit is
+/// always known. Rows whose integer arithmetic overflowed are added to `over`.
+fn answer(t: Test, lo: u64, hi: u64, mut over: List[u64]) -> (List[u64], List[u64]) {
+    match t {
+        Constant(true) => (all_bits(lo, hi), all_bits(lo, hi)),
+        Constant(false) => (no_bits(lo, hi), all_bits(lo, hi)),
+        Unknown => (no_bits(lo, hi), no_bits(lo, hi)),
+        Numbers(op, f, a, b) => {
+            let (take mut x, take mut known) = numbers(a, lo, hi, mut over)
+            let (take mut y, other) = numbers(b, lo, hi, mut over)
+            order_words(f, mut x)
+            order_words(f, mut y)
+            and_into(mut known, other)
+            let mut truth = compare_words(op, x, y)
+            and_into(mut truth, known)
+            (take truth, take known)
+        },
+        Texts(op, a, b) => {
+            let mut truth = no_bits(lo, hi)
+            let mut known = no_bits(lo, hi)
+            for i in lo .. hi {
+                if let Some(x) = letters_at(a, i) {
+                    if let Some(y) = letters_at(b, i) {
+                        let at = (i - lo) / 64
+                        let bit = 1u64 << ((i - lo) % 64)
+                        known[at] = known[at] | bit
+                        let hit = match op {
+                            Equal => x == y,
+                            Less => list.compare_bytes(x, y) == Less,
+                            AtMost => list.compare_bytes(x, y) != Greater,
+                        }
+                        if hit {
+                            truth[at] = truth[at] | bit
+                        }
+                    }
+                }
+            }
+            (take truth, take known)
+        },
+        Both(a, b) => {
+            let (take mut truth, take mut known) = answer(a, lo, hi, mut over)
+            let (other, sure) = answer(b, lo, hi, mut over)
+            for i in 0u64 .. list.len(truth) {
+                let no = (known[i] ^ truth[i]) | (sure[i] ^ other[i])
+                truth[i] = truth[i] & other[i]
+                known[i] = truth[i] | no
+            }
+            (take truth, take known)
+        },
+        Either(a, b) => {
+            let (take mut truth, take mut known) = answer(a, lo, hi, mut over)
+            let (other, sure) = answer(b, lo, hi, mut over)
+            for i in 0u64 .. list.len(truth) {
+                let no = (known[i] ^ truth[i]) & (sure[i] ^ other[i])
+                truth[i] = truth[i] | other[i]
+                known[i] = truth[i] | no
+            }
+            (take truth, take known)
+        },
+        Negated(a) => {
+            let (take mut truth, take mut known) = answer(a, lo, hi, mut over)
+            flip(mut truth, known)
+            (take truth, take known)
+        },
+        NoLetters(s) => {
+            let mut truth = no_bits(lo, hi)
+            for i in lo .. hi {
+                if option.is_none(letters_at(s, i)) {
+                    truth[(i - lo) / 64] = truth[(i - lo) / 64] | (1 << ((i - lo) % 64))
+                }
+            }
+            (take truth, all_bits(lo, hi))
+        },
+        NoNumber(a) => {
+            let (_, take mut known) = numbers(a, lo, hi, mut over)
+            let all = all_bits(lo, hi)
+            flip(mut known, all)
+            (take known, take all)
+        },
+        NoAnswer(a) => {
+            let (_, take mut known) = answer(a, lo, hi, mut over)
+            let all = all_bits(lo, hi)
+            flip(mut known, all)
+            (take known, take all)
+        },
+        Answers(b, states) => spread(b, states, lo, hi, mut over),
+    }
+}
+
+/// The value and known bits of a number for rows `lo .. hi`.
+fn numbers(x: Number, lo: u64, hi: u64, mut over: List[u64]) -> (List[u64], List[u64]) {
+    match x {
+        Loaded(b) => {
+            let mut w: List[u64] = list.with_capacity(hi - lo)
+            let mut known: List[u64] = list.with_capacity(word_count(hi - lo))
+            load(b, All(b.len), lo, hi, mut w, mut known)
+            (take w, take known)
+        },
+        Fixed(w) => (list.filled(hi - lo, w), all_bits(lo, hi)),
+        Flagged(t) => {
+            let (truth, take known) = answer(t, lo, hi, mut over)
+            let mut w: List[u64] = list.with_capacity(hi - lo)
+            for i in 0u64 .. hi - lo {
+                list.push(mut w, (truth[i / 64] >> (i % 64)) & 1)
+            }
+            (take w, take known)
+        },
+        Worked(op, f, a, b) => {
+            let (take mut w, take mut known) = numbers(a, lo, hi, mut over)
+            let (y, other) = numbers(b, lo, hi, mut over)
+            and_into(mut known, other)
+            for i in 0u64 .. hi - lo {
+                let done = match f {
+                    Real => {
+                        let (p, q) = (float.from_bits64(w[i]), float.from_bits64(y[i]))
+                        Some(word_f64(
+                            match op {
+                                Plus => p + q,
+                                Minus => p - q,
+                                Times => p * q,
+                            },
+                        ))
+                    },
+                    Unsigned64 => work(op, w[i], y[i]),
+                    Signed => match work(op, signed_of(w[i]), signed_of(y[i])) {
+                        Some(r) => Some(bits_of(r)),
+                        None => None,
+                    },
+                    Truth | Chars => None,
+                }
+                match done {
+                    Some(r) => {
+                        w[i] = r
+                    },
+                    None => if is_known(known, i) {
+                        w[i] = 0
+                        over[i / 64] = over[i / 64] | (1 << (i % 64))
+                    },
+                }
+            }
+            (take w, take known)
+        },
+    }
+}
+
+fn work[T: integer](op: Math, a: T, b: T) -> Option[T] noalloc {
+    match op {
+        Plus => int.checked_add(a, b),
+        Minus => int.checked_sub(a, b),
+        Times => int.checked_mul(a, b),
+    }
+}
+
+fn compare_words(op: Compare, x: List[u64], y: List[u64]) -> List[u64] {
+    let n = list.len(x)
+    let mut out: List[u64] = list.with_capacity(word_count(n))
+    let mut at = 0u64
+    while n - at >= 64 {
+        let mut word = 0u64
+        for k in 0u64 .. 16 {
+            let a: Simd[u64, 4] = list.lanes(x, at + k * 4)
+            let b: Simd[u64, 4] = list.lanes(y, at + k * 4)
+            let hit = match op {
+                Equal => simd.bitmask(simd.eq(a, b)),
+                Less => simd.bitmask(simd.lt(a, b)),
+                AtMost => simd.bitmask(simd.lt(b, a)) ^ 15,
+            }
+            word |= hit << (k * 4)
+        }
+        list.push(mut out, word)
+        at += 64
+    }
+    if at < n {
+        let mut word = 0u64
+        for i in at .. n {
+            let hit = match op {
+                Equal => x[i] == y[i],
+                Less => x[i] < y[i],
+                AtMost => x[i] <= y[i],
+            }
+            if hit {
+                word |= 1 << (i - at)
+            }
+        }
+        list.push(mut out, word)
+    }
+    take out
+}
+
+fn letters_at(s: Letters, row: u64) -> Option[View[Bytes]] in s noalloc {
+    match s {
+        Stored(b) => stored_at(b, row),
+        Written(t) => Some(string.as_bytes(t)),
+    }
+}
+
+fn stored_at(b: Body, row: u64) -> Option[View[Bytes]] in b noalloc {
+    if !mask_is_valid(b.nulls, row) {
+        return None
+    }
+    match b.data {
+        Coded(codes, inner, _) => Some(string_at(inner, int.widen(codes[row]))),
+        Runs(ends, inner) => {
+            let run = run_of(ends, row)
+            if mask_is_valid(inner.nulls, run) {
+                Some(string_at(inner, run))
+            } else {
+                None
+            }
+        },
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => Some(string_at(b, row)),
+    }
+}
+
+fn set_range(mut words: List[u64], lo: u64, hi: u64) {
+    let mut at = lo
+    while at < hi {
+        let end = order.min((at / 64 + 1) * 64, hi)
+        words[at / 64] = words[at / 64] | (live_bits(end - at, 0) << (at % 64))
+        at = end
+    }
+}
+
+/// Gives each row in `lo .. hi` the answer of its entry.
+fn spread(
+    b: Body,
+    states: List[u8],
+    lo: u64,
+    hi: u64,
+    mut over: List[u64],
+) -> (List[u64], List[u64]) {
+    let mut truth = no_bits(lo, hi)
+    let mut known = no_bits(lo, hi)
+    match b.data {
+        Coded(codes, _, _) => {
+            let null = list.len(states) - 1
+            for i in 0u64 .. list.len(truth) {
+                let mut yes = 0u64
+                let mut sure = 0u64
+                let mut bad = 0u64
+                let base = lo + i * 64
+                for k in 0u64 .. order.min(64, hi - base) {
+                    let at = order.min(int.widen(codes[base + k]), null)
+                    let state: u64 = int.widen(states[at])
+                    yes |= (state & 1) << k
+                    sure |= ((state >> 1) & 1) << k
+                    bad |= (state >> 2) << k
+                }
+                truth[i] = yes
+                known[i] = sure
+                over[i] = over[i] | bad
+            }
+        },
+        Runs(ends, inner) => {
+            let mut run = run_of(ends, lo)
+            let mut at = lo
+            while at < hi {
+                let end = order.min(ends[run], hi)
+                let state = if mask_is_valid(inner.nulls, run) {
+                    states[run]
+                } else {
+                    states[list.len(states) - 1]
+                }
+                if state & TRUE != 0 {
+                    set_range(mut truth, at - lo, end - lo)
+                }
+                if state & KNOWN != 0 {
+                    set_range(mut known, at - lo, end - lo)
+                }
+                if state & OVERFLOWED != 0 {
+                    set_range(mut over, at - lo, end - lo)
+                }
+                at = end
+                run += 1
+            }
+        },
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => fail("spread: a plain column"),
+    }
+    (take truth, take known)
+}
+
+/// The first integer column that `e` uses in arithmetic, or an empty name.
+fn math_column(cols: List[Column], e: Expr, within: bool) -> Option[String] {
+    match e {
+        Col(name) => {
+            for c in cols {
+                if within && c.name == name && family(c.body.dtype) != Real {
+                    return Some(clone(name))
+                }
+            }
+            None
+        },
+        LitI64(_) | LitF64(_) | LitBool(_) | LitText(_) | LitNull => None,
+        Eq(a, b) | Lt(a, b) | Le(a, b) | And(a, b) | Or(a, b) => {
+            match math_column(cols, a, false) {
+                Some(take name) => Some(take name),
+                None => math_column(cols, b, false),
+            }
+        },
+        Add(a, b) | Sub(a, b) | Mul(a, b) => match math_column(cols, a, true) {
+            Some(take name) => Some(take name),
+            None => math_column(cols, b, true),
+        },
+        Not(a) | IsNull(a) => math_column(cols, a, within),
+    }
+}
+
+/// Keeps the rows for which `pred` is true, not false or unknown. Copies no values. Fails with
+/// `SumOverflow`, naming the first integer column in the predicate's arithmetic, if that arithmetic
+/// overflows for any row still in the frame.
+pub fn frame_filter(f: Frame, pred: Expr) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let test = bind_test(f.cols, pred)?
+            let n = f.live.len
+            let mut words: List[u64] = list.with_capacity(word_count(n))
+            let mut lo = 0u64
+            while lo < n {
+                let hi = order.min(lo + BLOCK, n)
+                let first = lo / 64
+                let mut any = 0u64
+                for i in 0u64 .. word_count(hi - lo) {
+                    any |= mask_word(f.live, first + i)
+                }
+                if any == 0 {
+                    list.fill(mut words, word_count(hi - lo), 0u64)
+                    lo = hi
+                    continue
+                }
+                let mut over = no_bits(lo, hi)
+                let (truth, _) = answer(test, lo, hi, mut over)
+                for i in 0u64 .. list.len(truth) {
+                    let live = mask_word(f.live, first + i)
+                    if over[i] & live != 0 {
+                        return Error(SumOverflow(
+                            match math_column(f.cols, pred, false) {
+                                Some(take name) => take name,
+                                None => string.new(),
+                            },
+                        ))
+                    }
+                    list.push(mut words, truth[i] & live)
+                }
+                lo = hi
+            }
+            let mut cols: List[Column] = list.new()
+            for c in f.cols {
+                list.push(mut cols, share_column(c))
+            }
+            Ok(Frame(cols: take cols, live: shared.new(mask_from_words(take words, n))))
+        },
+    ))
+}

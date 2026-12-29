@@ -1,0 +1,315 @@
+fn number_expr(mut s: std.prop.Source, depth: u64) -> Expr {
+    let k = std.prop.below(
+        mut s,
+        if depth == 0 {
+            4
+        } else {
+            7
+        },
+    )
+    if k == 0 {
+        return Col("n")
+    }
+    if k == 1 || k == 2 {
+        return Col("m")
+    }
+    if k == 3 {
+        return LitI64(int.narrow(std.prop.below(mut s, 12)) - 2)
+    }
+    let a = box.new(number_expr(mut s, depth - 1))
+    let b = box.new(number_expr(mut s, depth - 1))
+    if k == 4 {
+        Add(take a, take b)
+    } else if k == 5 {
+        Sub(take a, take b)
+    } else {
+        Mul(take a, take b)
+    }
+}
+
+fn comparison(mut s: std.prop.Source, take a: Expr, take b: Expr) -> Expr {
+    let k = std.prop.below(mut s, 6)
+    if k == 5 {
+        return IsNull(box.new(take a))
+    }
+    let (take a, take b) = if k > 2 {
+        (take b, take a)
+    } else {
+        (take a, take b)
+    }
+    if k % 3 == 0 {
+        Eq(box.new(take a), box.new(take b))
+    } else if k % 3 == 1 {
+        Lt(box.new(take a), box.new(take b))
+    } else {
+        Le(box.new(take a), box.new(take b))
+    }
+}
+
+fn test_expr(mut s: std.prop.Source, depth: u64) -> Expr {
+    let k = std.prop.below(
+        mut s,
+        if depth == 0 {
+            5
+        } else {
+            8
+        },
+    )
+    if k < 2 {
+        let a = number_expr(mut s, 2)
+        let b = number_expr(mut s, 1)
+        return comparison(mut s, take a, take b)
+    }
+    if k == 2 {
+        let words: List[String] = ["", "ab", "nine byte", "zz"]
+        let w = std.prop.below(mut s, 5)
+        let b = if w == 4 {
+            Col("s")
+        } else {
+            LitText(clone(words[w]))
+        }
+        return comparison(mut s, Col("s"), take b)
+    }
+    if k == 3 {
+        let reals: List[f64] = [0.0, -0.0, 0.0 / 0.0, 1.5]
+        let r = LitF64(reals[std.prop.below(mut s, 4)])
+        let a = if std.prop.weighted(mut s, 1, 2) {
+            Col("x")
+        } else {
+            Add(box.new(Col("x")), box.new(LitF64(1.5)))
+        }
+        return comparison(mut s, take a, take r)
+    }
+    if k == 4 {
+        return comparison(mut s, Col("m"), LitNull)
+    }
+    let a = box.new(test_expr(mut s, depth - 1))
+    if k == 5 {
+        return Not(take a)
+    }
+    let b = box.new(test_expr(mut s, depth - 1))
+    if k == 6 {
+        And(take a, take b)
+    } else {
+        Or(take a, take b)
+    }
+}
+
+/// SQL's value of `e` for one row, by the definitions. `over` records integer overflow.
+fn row_value(e: Expr, row: Row, mut over: bool) -> parquet.Cell {
+    match e {
+        Col(name) => {
+            for c in 0u64 .. 4 {
+                if column_name(c) == name {
+                    return clone(row[c])
+                }
+            }
+            Missing
+        },
+        LitI64(x) => Signed(x),
+        LitF64(x) => Real(x),
+        LitBool(x) => Flag(x),
+        LitText(x) => Chars(clone(x)),
+        LitNull => Missing,
+        Eq(a, b) => row_order(a, b, row, mut over, true, false),
+        Lt(a, b) => row_order(a, b, row, mut over, false, true),
+        Le(a, b) => row_order(a, b, row, mut over, true, true),
+        And(a, b) => row_junction(a, b, row, mut over, false),
+        Or(a, b) => row_junction(a, b, row, mut over, true),
+        Not(a) => match row_value(a, row, mut over) {
+            Flag(x) => Flag(!x),
+            Missing | Signed(_) | Unsigned(_) | Real(_) | Chars(_) | Octets(_) => Missing,
+        },
+        IsNull(a) => {
+            let x = row_value(a, row, mut over)
+            Flag(cell_order(x, Missing) == Equal)
+        },
+        Add(a, b) => row_math(a, b, row, mut over, 0),
+        Sub(a, b) => row_math(a, b, row, mut over, 1),
+        Mul(a, b) => row_math(a, b, row, mut over, 2),
+    }
+}
+
+fn row_order(a: Expr, b: Expr, row: Row, mut over: bool, equal: bool, less: bool) -> parquet.Cell {
+    let x = row_value(a, row, mut over)
+    let y = row_value(b, row, mut over)
+    if cell_order(x, Missing) == Equal || cell_order(y, Missing) == Equal {
+        return Missing
+    }
+    match cell_order(x, y) {
+        Equal => Flag(equal),
+        Less => Flag(less),
+        Greater => Flag(false),
+    }
+}
+
+/// `decides` settles the result whatever the other side is.
+fn row_junction(a: Expr, b: Expr, row: Row, mut over: bool, decides: bool) -> parquet.Cell {
+    let x = row_value(a, row, mut over)
+    let y = row_value(b, row, mut over)
+    if same_cell(x, Flag(decides)) || same_cell(y, Flag(decides)) {
+        Flag(decides)
+    } else if same_cell(x, Missing) || same_cell(y, Missing) {
+        Missing
+    } else {
+        Flag(!decides)
+    }
+}
+
+fn row_math(a: Expr, b: Expr, row: Row, mut over: bool, op: u64) -> parquet.Cell {
+    let x = row_value(a, row, mut over)
+    let y = row_value(b, row, mut over)
+    if let (Signed(p), Signed(q)) = (view x, view y) {
+        let r = if op == 0 {
+            int.checked_add(p, q)
+        } else if op == 1 {
+            int.checked_sub(p, q)
+        } else {
+            int.checked_mul(p, q)
+        }
+        match r {
+            Some(r) => Signed(r),
+            None => {
+                over = true
+                Signed(0)
+            },
+        }
+    } else if let (Real(p), Real(q)) = (view x, view y) {
+        Real(
+            if op == 0 {
+                p + q
+            } else if op == 1 {
+                p - q
+            } else {
+                p * q
+            },
+        )
+    } else {
+        Missing
+    }
+}
+
+type FilterCase {
+    sample: Sample,
+    first: Expr,
+    second: Expr,
+}
+
+fn filter_gen() -> std.prop.Gen[FilterCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> FilterCase {
+            let sample = std.prop.draw(mut s, sample_gen())
+            let first = test_expr(mut s, 2)
+            let second = test_expr(mut s, 1)
+            FilterCase(sample: take sample, first: take first, second: take second)
+        },
+        fn(c: FilterCase, mut out: String) {
+            let g = sample_gen()
+            g.show(c.sample, mut out)
+            string.push(mut out, " where ")
+            show_expr(c.first, mut out)
+            string.push(mut out, " and then ")
+            show_expr(c.second, mut out)
+        },
+    )
+}
+
+/// Catches a predicate decided wrongly for an encoded column, a null taken as false, a lost run
+/// or block boundary, and an overflow reported for a row that an earlier filter removed.
+@test
+fn filters_agree_with_rows_under_every_encoding() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 600
+    cfg.case_bytes = 67108864
+    cfg.case_steps = 1000000000
+    let law = std.prop.check(
+        cfg,
+        filter_gen(),
+        fn(c: FilterCase) -> Result[(), String] {
+            let mut rows = sample_rows(c.sample)
+            let mut f = sample_frame(rows, c.sample.encodings)
+            for step in 0u64 .. 2 {
+                let e = if step == 0 {
+                    view c.first
+                } else {
+                    view c.second
+                }
+                let mut kept: List[Row] = list.new()
+                let mut over = false
+                for row in rows {
+                    if same_cell(row_value(e, row, mut over), Flag(true)) {
+                        list.push(mut kept, clone(row))
+                    }
+                }
+                match frame_filter(f, e) {
+                    Ok(take g) => {
+                        if over {
+                            return Error("an overflow was not reported")
+                        }
+                        holds(g, all_names(), kept)?
+                        holds(frame_materialize(g), all_names(), kept)?
+                        f = take g
+                    },
+                    Error(fault) => return if over_named(fault) == over {
+                        Ok(())
+                    } else {
+                        Error("refused")
+                    },
+                }
+                rows = take kept
+            }
+            Ok(())
+        },
+    )
+    result_of(law)
+}
+
+fn result_of(r: Result[(), ()]) -> Result[(), String] {
+    match r {
+        Ok(_) => Ok(()),
+        Error(_) => Error("falsified"),
+    }
+}
+
+fn show_expr(e: Expr, mut out: String) {
+    match e {
+        Col(name) => string.push(mut out, name),
+        LitI64(x) => string.push(mut out, "\(x)"),
+        LitF64(x) => string.push(mut out, "bits \(float.to_bits64(x))"),
+        LitBool(x) => string.push(mut out, "\(x)"),
+        LitText(x) => string.push(mut out, "'\(x)'"),
+        LitNull => string.push(mut out, "NULL"),
+        Eq(a, b) => show_pair(a, " = ", b, mut out),
+        Lt(a, b) => show_pair(a, " < ", b, mut out),
+        Le(a, b) => show_pair(a, " <= ", b, mut out),
+        And(a, b) => show_pair(a, " AND ", b, mut out),
+        Or(a, b) => show_pair(a, " OR ", b, mut out),
+        Add(a, b) => show_pair(a, " + ", b, mut out),
+        Sub(a, b) => show_pair(a, " - ", b, mut out),
+        Mul(a, b) => show_pair(a, " * ", b, mut out),
+        Not(a) => {
+            string.push(mut out, "NOT ")
+            show_expr(a, mut out)
+        },
+        IsNull(a) => {
+            show_expr(a, mut out)
+            string.push(mut out, " IS NULL")
+        },
+    }
+}
+
+fn show_pair(a: Expr, op: String, b: Expr, mut out: String) {
+    string.push(mut out, "(")
+    show_expr(a, mut out)
+    string.push(mut out, op)
+    show_expr(b, mut out)
+    string.push(mut out, ")")
+}
+
+fn over_named(fault: Fault) -> bool {
+    if let SumOverflow(name) = fault {
+        name == "n" || name == "m"
+    } else {
+        false
+    }
+}

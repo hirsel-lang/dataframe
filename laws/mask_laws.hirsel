@@ -1,0 +1,107 @@
+type MaskCase {
+    seed: u64,
+    len: u64,
+    lo: u64,
+    hi: u64,
+}
+
+fn random_bits(mut seed: u64, len: u64) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for _ in 0u64 .. len {
+        list.push(mut out, next(mut seed) % 4 != 0)
+    }
+    take out
+}
+
+/// Words whose bits past `len` are all set.
+fn dirty_words(bits: List[bool]) -> List[u64] {
+    let len = list.len(bits)
+    let mut words: List[u64] = list.filled(len / 64 + 2, int.U64_MAX)
+    for i in 0u64 .. len {
+        if !bits[i] {
+            words[i / 64] = words[i / 64] & ~(1u64 << (i % 64))
+        }
+    }
+    take words
+}
+
+fn mask_holds(m: NullMask, bits: List[bool], what: String) -> Result[(), String] {
+    let mut nulls = 0u64
+    for i in 0u64 .. list.len(bits) {
+        if mask_is_valid(m, i) != bits[i] {
+            return Error("\(what): bit \(i)")
+        }
+        if !bits[i] {
+            nulls += 1
+        }
+    }
+    if mask_len(m) != list.len(bits) || mask_null_count(m) != nulls {
+        return Error("\(what): counts")
+    }
+    if mask_is_valid(m, list.len(bits)) {
+        return Error("\(what): a row past the end")
+    }
+    let mut appended: List[u64] = list.new()
+    append_mask(mut appended, 0, m)
+    append_mask(mut appended, m.len, m)
+    let twice = mask_from_words(take appended, m.len * 2)
+    if mask_null_count(twice) != nulls * 2 {
+        return Error("\(what): bits past the end reach the next mask")
+    }
+    Ok(())
+}
+
+/// Catches bits past the last row that survive a constructor, a slice or a conjunction and are
+/// then counted or joined to the next mask.
+@test
+fn masks_agree_with_a_list_of_booleans() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 400
+    let g = std.prop.make(
+        fn(mut s: std.prop.Source) -> MaskCase {
+            let len = if std.prop.weighted(mut s, 1, 4) {
+                65
+            } else {
+                std.prop.below(mut s, 300)
+            }
+            let lo = std.prop.below(mut s, len + 1)
+            let hi = lo + std.prop.below(mut s, len - lo + 1)
+            MaskCase(seed: std.prop.word(mut s), len, lo, hi)
+        },
+        fn(c: MaskCase, mut out: String) {
+            string.push(mut out, "seed \(c.seed), \(c.len) rows, slice \(c.lo) .. \(c.hi)")
+        },
+    )
+    result_of(std.prop.check(
+        cfg,
+        g,
+        fn(c: MaskCase) -> Result[(), String] {
+            let mut seed = c.seed
+            let a = random_bits(mut seed, c.len)
+            let b = random_bits(mut seed, c.len)
+            let m = mask_from_words(dirty_words(a), c.len)
+            mask_holds(m, a, "words")?
+            let mut flags: Bytes = list.new()
+            let mut both: List[bool] = list.new()
+            for i in 0u64 .. c.len {
+                list.push(
+                    mut flags,
+                    if b[i] {
+                        int.truncate(1 + i % 255)
+                    } else {
+                        0
+                    },
+                )
+                list.push(mut both, a[i] && b[i])
+            }
+            let n = mask_from_byte_flags(flags)
+            mask_holds(n, b, "flags")?
+            mask_holds(mask_and(m, n), both, "and")?
+            let mut part: List[bool] = list.new()
+            for i in c.lo .. c.hi {
+                list.push(mut part, a[i])
+            }
+            mask_holds(mask_slice(m, c.lo, c.hi), part, "slice")
+        },
+    ))
+}

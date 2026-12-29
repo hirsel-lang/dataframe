@@ -1,0 +1,181 @@
+//! In-memory columnar frames for one host: filter, join, group-by, sort and Parquet.
+//!
+//! A `Column` is immutable and plain, dictionary or run-length encoded. A `Frame` shares its
+//! columns, so selecting columns and filtering rows copy no values.
+
+/// One validity bit per row, least significant bit first. Bits past the last row are always
+/// zero, so counts and word comparisons need no special last word. No words means all valid.
+pub opaque type NullMask: shareable + cross {
+    len: u64,
+    nulls: u64,
+    words: List[u64],
+}
+
+fn word_count(rows: u64) -> u64 noalloc {
+    rows / 64
+        + if rows % 64 == 0 {
+            0
+        } else {
+            1
+        }
+}
+
+/// The bits of word `w` that belong to one of `rows` rows.
+fn live_bits(rows: u64, w: u64) -> u64 noalloc {
+    let left = rows - w * 64
+    if left >= 64 {
+        int.U64_MAX
+    } else {
+        (1 << left) - 1
+    }
+}
+
+fn count_bits(words: List[u64]) -> u64 noalloc {
+    let mut n = 0u64
+    for w in words {
+        n += int.widen(int.count_ones(w))
+    }
+    n
+}
+
+/// Every mask is built here: the tail is cleared, then counted.
+fn mask_from_words(take words: List[u64], len: u64) -> NullMask {
+    let n = word_count(len)
+    let mut words = take words
+    list.truncate(mut words, n)
+    if len % 64 != 0 {
+        words[n - 1] = words[n - 1] & live_bits(len, n - 1)
+    }
+    let nulls = len - count_bits(words)
+    if nulls == 0 {
+        return mask_all_valid(len)
+    }
+    NullMask(len, nulls, words: take words)
+}
+
+pub fn mask_all_valid(len: u64) -> NullMask noalloc {
+    NullMask(len, nulls: 0, words: list.new())
+}
+
+fn mask_none_valid(len: u64) -> NullMask {
+    NullMask(len, nulls: len, words: list.filled(word_count(len), 0u64))
+}
+
+/// One byte per row: zero is null and any other value is valid.
+pub fn mask_from_byte_flags(flags: View[Bytes]) -> NullMask {
+    let n = list.len(flags)
+    let zeros: Simd[u8, 32] = simd.splat(0u8)
+    let mut words: List[u64] = list.with_capacity(word_count(n))
+    let mut at = 0u64
+    while n - at >= 64 {
+        let lo: Simd[u8, 32] = list.lanes(flags, at)
+        let hi: Simd[u8, 32] = list.lanes(flags, at + 32)
+        let null = simd.bitmask(simd.eq(lo, zeros)) | (simd.bitmask(simd.eq(hi, zeros)) << 32)
+        list.push(mut words, null ^ int.U64_MAX)
+        at += 64
+    }
+    if at < n {
+        let mut word = 0u64
+        for i in at .. n {
+            if flags[i] != 0 {
+                word |= 1 << (i - at)
+            }
+        }
+        list.push(mut words, word)
+    }
+    mask_from_words(take words, n)
+}
+
+/// False for a null row and for any row past the end.
+pub fn mask_is_valid(m: NullMask, row: u64) -> bool noalloc {
+    row < m.len && (m.nulls == 0 || (m.words[row / 64] >> (row % 64)) & 1 == 1)
+}
+
+pub fn mask_len(m: NullMask) -> u64 noalloc {
+    m.len
+}
+
+pub fn mask_null_count(m: NullMask) -> u64 noalloc {
+    m.nulls
+}
+
+/// Valid where both are. Fails if the lengths differ.
+pub fn mask_and(a: NullMask, b: NullMask) -> NullMask {
+    if a.len != b.len {
+        fail("mask_and: \(a.len) rows against \(b.len)")
+    }
+    if a.nulls == 0 {
+        return clone(b)
+    }
+    if b.nulls == 0 {
+        return clone(a)
+    }
+    let mut words: List[u64] = list.with_capacity(list.len(a.words))
+    for i in 0u64 .. list.len(a.words) {
+        list.push(mut words, a.words[i] & b.words[i])
+    }
+    mask_from_words(take words, a.len)
+}
+
+fn mask_word(m: NullMask, w: u64) -> u64 noalloc {
+    if m.nulls == 0 {
+        live_bits(m.len, w)
+    } else {
+        m.words[w]
+    }
+}
+
+/// Rows `lo .. hi` of `m`, renumbered from zero.
+fn mask_slice(m: NullMask, lo: u64, hi: u64) -> NullMask {
+    let len = hi - lo
+    if m.nulls == 0 {
+        return mask_all_valid(len)
+    }
+    let shift = lo % 64
+    let mut words: List[u64] = list.with_capacity(word_count(len))
+    for i in 0u64 .. word_count(len) {
+        let at = lo / 64 + i
+        let mut word = m.words[at] >> shift
+        if shift != 0 && at + 1 < list.len(m.words) {
+            word |= m.words[at + 1] << (64 - shift)
+        }
+        list.push(mut words, word)
+    }
+    mask_from_words(take words, len)
+}
+
+/// Appends bits. `len` rows are already present in `words`.
+fn append_mask(mut words: List[u64], len: u64, m: NullMask) {
+    let shift = len % 64
+    for w in 0u64 .. word_count(m.len) {
+        let bits = mask_word(m, w)
+        if shift == 0 {
+            list.push(mut words, bits)
+        } else {
+            let last = list.len(words) - 1
+            words[last] = words[last] | (bits << shift)
+            if w * 64 + 64 - shift < m.len {
+                list.push(mut words, bits >> (64 - shift))
+            }
+        }
+    }
+}
+
+/// The valid rows in ascending order.
+fn valid_rows(m: NullMask) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(m.len - m.nulls)
+    if m.nulls == 0 {
+        for i in 0u64 .. m.len {
+            list.push(mut out, int.narrow(i))
+        }
+        return take out
+    }
+    for w in 0u64 .. list.len(m.words) {
+        let mut bits = m.words[w]
+        while bits != 0 {
+            list.push(mut out, int.narrow(w * 64 + int.widen(int.trailing_zeros(bits))))
+            bits &= bits - 1
+        }
+    }
+    take out
+}
