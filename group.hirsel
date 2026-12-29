@@ -129,8 +129,8 @@ fn positive_zeros(take b: Body) -> Body {
     take plain
 }
 
-/// The exact total is `high * 2^32 + low`. At most 2^32 rows add to each half, so neither
-/// overflows.
+/// The exact total is `high * 2^32 + low`. At most 2^32 rows add to each half, so only the high
+/// half of an unsigned total can overflow. It saturates, which `sums` still refuses.
 type Total: plain {
     low: u64,
     high: i64,
@@ -150,9 +150,71 @@ fn add_word(mut t: Total, f: Family, w: u64) noalloc {
         },
         Unsigned64 | Truth | Chars => {
             t.low += w & 0xffffffff
-            t.high += signed_of(w >> 32)
+            t.high = int.saturating_add(t.high, signed_of(w >> 32))
         },
     }
+}
+
+/// Adds `times` copies of an integer.
+fn add_copies(mut t: Total, f: Family, w: u64, times: u64) noalloc {
+    t.seen += times
+    t.low += (w & 0xffffffff) * times
+    t.high = if f == Signed {
+        t.high + (signed_of(w) >> 32) * signed_of(times)
+    } else {
+        int.saturating_add(t.high, int.saturating_mul(signed_of(w >> 32), signed_of(times)))
+    }
+}
+
+/// How many rows have each code. The last count is of nulls.
+fn code_counts(codes: List[u32], entries: u64) -> List[u64] {
+    let n = list.len(codes)
+    let null: u32 = int.narrow(entries)
+    // Neighbouring rows often repeat a code, and two tables keep their additions apart.
+    let mut even: List[u64] = list.filled(entries + 1, 0u64)
+    let mut odd: List[u64] = list.filled(entries + 1, 0u64)
+    let mut i = 0u64
+    while i + 2 <= n {
+        even[int.widen(order.min(codes[i], null))] += 1
+        odd[int.widen(order.min(codes[i + 1], null))] += 1
+        i += 2
+    }
+    if i < n {
+        even[int.widen(order.min(codes[i], null))] += 1
+    }
+    for k in 0u64 .. entries + 1 {
+        even[k] += odd[k]
+    }
+    take even
+}
+
+/// The integers of a whole block that has no nulls.
+fn add_block(mut t: Total, f: Family, w: List[u64]) noalloc {
+    let mut low = 0u64
+    let mut high = 0i64
+    if f == Signed {
+        for x in w {
+            low = int.wrapping_add(low, x & 0xffffffff)
+            high = int.wrapping_add(high, signed_of(x) >> 32)
+        }
+    } else {
+        for x in w {
+            low = int.wrapping_add(low, x & 0xffffffff)
+            high = int.wrapping_add(high, signed_of(x >> 32))
+        }
+    }
+    t.seen += list.len(w)
+    t.low += low
+    t.high = int.saturating_add(t.high, high)
+}
+
+fn all_known(known: List[u64], rows: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(known) {
+        if known[i] != live_bits(rows, i) {
+            return false
+        }
+    }
+    true
 }
 
 fn totals(b: Body, rows: Rows, groups: Groups) -> List[Total] {
@@ -162,15 +224,36 @@ fn totals(b: Body, rows: Rows, groups: Groups) -> List[Total] {
     let mut w: List[u64] = list.with_capacity(BLOCK)
     let mut known: List[u64] = list.with_capacity(BLOCK / 64)
     let whole = groups.whole
+    if let (Coded(codes, inner, _), All(_)) = (view b.data, view rows) {
+        if whole && f != Real && inner.len <= n / 4 {
+            let times = code_counts(codes, inner.len)
+            let mut t = out[0]
+            let mut lo = 0u64
+            while lo < inner.len {
+                let hi = order.min(lo + BLOCK, inner.len)
+                load(inner, All(inner.len), lo, hi, mut w, mut known)
+                for i in 0u64 .. hi - lo {
+                    add_copies(mut t, f, w[i], times[lo + i])
+                }
+                lo = hi
+            }
+            out[0] = t
+            return take out
+        }
+    }
     let mut lo = 0u64
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
         load(b, rows, lo, hi, mut w, mut known)
         if whole {
             let mut t = out[0]
-            for i in 0u64 .. hi - lo {
-                if is_known(known, i) {
-                    add_word(mut t, f, w[i])
+            if f != Real && all_known(known, hi - lo) {
+                add_block(mut t, f, w)
+            } else {
+                for i in 0u64 .. hi - lo {
+                    if is_known(known, i) {
+                        add_word(mut t, f, w[i])
+                    }
                 }
             }
             out[0] = t

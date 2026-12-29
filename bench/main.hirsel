@@ -1,0 +1,155 @@
+//! Loads Parquet files and times one query over the frames. The README has the SQL.
+
+fn load(d: Dir, path: String, cols: List[String]) -> dataframe.Frame waits {
+    let mut file = result.unwrap(std.file.open(d, path, Read))
+    result.unwrap(dataframe.read_parquet(mut file, Some(clone(cols)), None))
+}
+
+fn col(name: String) -> Box[dataframe.Expr] {
+    box.new(Col(string.from(name)))
+}
+
+fn number(x: i64) -> Box[dataframe.Expr] {
+    box.new(LitI64(x))
+}
+
+fn whole(f: dataframe.Frame, aggs: List[(String, dataframe.Agg)]) -> dataframe.Frame {
+    result.unwrap(dataframe.frame_group_by(f, [], aggs))
+}
+
+/// Groups by a text column without its empty value, most frequent first.
+fn by_phrase(
+    f: dataframe.Frame,
+    key: String,
+    aggs: List[(String, dataframe.Agg)],
+) -> dataframe.Frame {
+    let some = result
+        .unwrap(dataframe.frame_filter(f, Not(box.new(Eq(col(key), box.new(LitText("")))))))
+    let groups = result.unwrap(dataframe.frame_group_by(some, [string.from(key)], aggs))
+    result
+        .unwrap(dataframe.frame_sort(
+        groups,
+        [("c", true, NullsLast), (string.from(key), false, NullsLast)],
+    ))
+}
+
+/// 1995-03-15 as days since 1970.
+const CUT: i64 = 9204
+
+fn lines(f: dataframe.Frame) -> dataframe.Frame {
+    let some = result.unwrap(dataframe.frame_filter(f, Lt(number(CUT), col("l_shipdate"))))
+    result.unwrap(dataframe.frame_select(some, ["l_orderkey", "l_extendedprice"]))
+}
+
+fn orders(f: dataframe.Frame) -> dataframe.Frame {
+    let some = result.unwrap(dataframe.frame_filter(f, Lt(col("o_orderdate"), number(CUT))))
+    result.unwrap(dataframe.frame_select(some, ["o_orderkey", "o_orderpriority"]))
+}
+
+fn run(q: String, fs: List[dataframe.Frame]) -> dataframe.Frame {
+    let on: List[(String, String)] = [("l_orderkey", "o_orderkey")]
+    let back: List[(String, String)] = [("o_orderkey", "l_orderkey")]
+    if q == "count" {
+        let some = dataframe.frame_filter(fs[0], Not(box.new(Eq(col("AdvEngineID"), number(0)))))
+        whole(result.unwrap(take some), [("c", Count("AdvEngineID"))])
+    } else if q == "sums" {
+        whole(
+            fs[0],
+            [
+                ("s", Sum("AdvEngineID")),
+                ("c", Count("AdvEngineID")),
+                ("a", Mean("ResolutionWidth")),
+            ],
+        )
+    } else if q == "phrases" {
+        by_phrase(fs[0], "SearchPhrase", [("u", Min("URL")), ("c", Count("URL"))])
+    } else if q == "models" {
+        by_phrase(fs[0], "MobilePhoneModel", [("c", Count("MobilePhoneModel"))])
+    } else if q == "inner" {
+        let joined = dataframe.frame_join(lines(fs[0]), orders(fs[1]), on, Inner)
+        let aggs: List[
+            (String, dataframe.Agg),
+        ] = [("c", Count("l_orderkey")), ("s", Sum("l_extendedprice"))]
+        let groups = dataframe.frame_group_by(result.unwrap(take joined), ["o_orderpriority"], aggs)
+        result
+            .unwrap(dataframe.frame_sort(
+            result.unwrap(take groups),
+            [("o_orderpriority", false, NullsLast)],
+        ))
+    } else {
+        let joined = dataframe.frame_join(orders(fs[1]), lines(fs[0]), back, Left)
+        whole(
+            result.unwrap(take joined),
+            [
+                ("c", Count("o_orderkey")),
+                ("m", CountValid("l_extendedprice")),
+                ("s", Sum("l_extendedprice")),
+            ],
+        )
+    }
+}
+
+fn show(c: parquet.Cell, mut out: String) {
+    match c {
+        Missing => string.push(mut out, "NULL"),
+        Flag(x) => string.push(mut out, "\(x)"),
+        Signed(x) => string.push(mut out, "\(x)"),
+        Unsigned(x) => string.push(mut out, "\(x)"),
+        Real(x) => string.push(mut out, "\(x)"),
+        Chars(x) => string.push(mut out, x),
+        Octets(x) => string.push(mut out, "\(list.len(x)) bytes"),
+    }
+}
+
+/// `QUERY FILE.. REPEATS`: prints the load time, each query time and the first ten rows.
+pub fn main(argv: Args, root: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let q = string.from(option.unwrap(args.get(argv, 0)))
+    let hits = string.from(option.unwrap(args.get(argv, 1)))
+    let repeats: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))
+    let start = host.mono_ns(clock)
+    let mut fs: List[dataframe.Frame] = list.new()
+    if q == "count" {
+        list.push(mut fs, load(root, hits, ["AdvEngineID"]))
+    } else if q == "sums" {
+        list.push(mut fs, load(root, hits, ["AdvEngineID", "ResolutionWidth"]))
+    } else if q == "phrases" {
+        list.push(mut fs, load(root, hits, ["SearchPhrase", "URL"]))
+    } else if q == "models" {
+        list.push(mut fs, load(root, hits, ["MobilePhoneModel"]))
+    } else {
+        let line = load(
+            root, "\(hits)/lineitem.parquet",
+            ["l_orderkey", "l_extendedprice", "l_shipdate"],
+        )
+        list.push(mut fs, take line)
+        let order = load(
+            root, "\(hits)/orders.parquet",
+            ["o_orderkey", "o_orderdate", "o_orderpriority"],
+        )
+        list.push(mut fs, take order)
+    }
+    let mut report = "load \(host.mono_ns(clock) - start)\n"
+    let mut last: Option[dataframe.Frame] = None
+    for _ in 0u64 .. repeats {
+        last = None
+        let start = host.mono_ns(clock)
+        last = Some(run(q, fs))
+        string.push(mut report, "query \(host.mono_ns(clock) - start)\n")
+    }
+    if let Some(f) = last {
+        string.push(mut report, "rows \(dataframe.frame_rows(f))\n")
+        for i in 0u64 .. order.min(10, dataframe.frame_rows(f)) {
+            string.push(mut report, "|")
+            for name in dataframe.frame_names(f) {
+                show(
+                    dataframe.col_cell(result.unwrap(dataframe.frame_column(f, name)), i),
+                    mut report,
+                )
+                string.push(mut report, "|")
+            }
+            string.push(mut report, "\n")
+        }
+    }
+    stdout.write(out, report) ?=> |_| "output"
+    Ok(())
+}
