@@ -1,0 +1,64 @@
+name: Package laws
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+    with:
+      seed: bootstrap-3da3a31e
+      seed-sha256: 38ce7ee2a841f5fd6c06a56ecbab89a44ad86c6f8722be8b5c1e13662b367252
+      tests: . --grant Fs
+      floors: '{". --grant Fs": 9}'
+      required: |-
+        hirsel.ai/dataframe@1/dataframe/masks_agree_with_a_list_of_booleans
+        hirsel.ai/dataframe@1/dataframe/filters_agree_with_rows_under_every_encoding
+        hirsel.ai/dataframe@1/dataframe/groups_agree_with_rows_under_every_encoding
+        hirsel.ai/dataframe@1/dataframe/floats_group_and_sort_as_duckdb_does
+        hirsel.ai/dataframe@1/dataframe/joins_agree_with_rows_under_every_encoding
+        hirsel.ai/dataframe@1/dataframe/joins_match_as_duckdb_does
+        hirsel.ai/dataframe@1/dataframe/frames_survive_parquet
+        hirsel.ai/dataframe@1/dataframe/every_parquet_type_survives
+        hirsel.ai/dataframe@1/dataframe/a_memory_bound_refuses_or_changes_nothing
+
+  consumer:
+    name: packed consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hirsel-lang/testing
+          ref: 7c5263b6c0ca8f61b3df9289f88886d0157bd1bb
+          path: ci-testing
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+        with:
+          seed: bootstrap-3da3a31e
+          sha256: 38ce7ee2a841f5fd6c06a56ecbab89a44ad86c6f8722be8b5c1e13662b367252
+      - name: Run the packed consumer and check its authority
+        run: |
+          cp -r source/examples/consumer consumer
+          hirsel fetch source --locked
+          hirsel pack source --frozen -o consumer/dataframe.hpkg > consumer/packed.txt
+          cd consumer
+          hirsel add dataframe.hpkg --allow Dir,Tasks
+          hirsel build . --frozen -o check-consumer
+          ./check-consumer
+          hirsel audit . --frozen --json > audit.json
+          cd ..
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- dataframe

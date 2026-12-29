@@ -1,0 +1,52 @@
+fn text(name: String, words: List[String]) -> dataframe.Column {
+    let mut offsets: List[u64] = [0]
+    let mut chars: List[u8] = list.new()
+    for w in words {
+        list.append(mut chars, string.as_bytes(w))
+        list.push(mut offsets, list.len(chars))
+    }
+    result.unwrap(dataframe.col_text(string.from(name), take offsets, take chars, None))
+}
+
+/// Units sold per region, largest first, for sales of at least two units.
+fn units(
+    sales: dataframe.Frame,
+    shops: dataframe.Frame,
+) -> Result[dataframe.Frame, dataframe.Fault] {
+    let two: Box[dataframe.Expr] = box.new(LitI64(2))
+    let large = dataframe.frame_filter(sales, Le(take two, box.new(Col("units"))))?
+    let placed = dataframe.frame_join(large, shops, [("shop", "id")], Inner)?
+    let regions = dataframe.frame_group_by(placed, ["region"], [("total", Sum("units"))])?
+    dataframe.frame_sort(regions, [("total", true, NullsLast)])
+}
+
+pub fn main() -> Result[(), Exit] {
+    let sales = result
+        .unwrap(dataframe
+        .frame_new([
+        result.unwrap(dataframe.col_i64("shop", [1, 2, 3, 1, 9], None)),
+        result.unwrap(dataframe.col_i64("units", [5, 1, 4, 2, 8], None)),
+    ]))
+    let shops = result
+        .unwrap(dataframe
+        .frame_new([
+        result.unwrap(dataframe.col_i64("id", [1, 2, 3], None)),
+        text("region", ["north", "north", "south"]),
+    ]))
+    let Ok(best) = units(sales, shops) else {
+        return Error(Exit(status: 1))
+    }
+    let names = result.unwrap(dataframe.frame_column(best, "region"))
+    let total = result.unwrap(dataframe.frame_column(best, "total"))
+    let mut lines = string.new()
+    for i in 0u64 .. dataframe.frame_rows(best) {
+        if let (
+            Chars(name),
+            Signed(sum),
+        ) = (dataframe.col_cell(names, i), dataframe.col_cell(total, i)) {
+            string.push(mut lines, "\(name) \(sum)\n")
+        }
+    }
+    assert(lines == "north 7\nsouth 4\n")
+    Ok(())
+}
