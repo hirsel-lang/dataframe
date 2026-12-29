@@ -38,6 +38,20 @@ fn count_bits(words: List[u64]) -> u64 noalloc {
     n
 }
 
+fn mask_and_count(a: NullMask, b: NullMask) -> u64 noalloc {
+    if a.nulls == 0 {
+        return b.len - b.nulls
+    }
+    if b.nulls == 0 {
+        return a.len - a.nulls
+    }
+    let mut n = 0u64
+    for i in 0u64 .. list.len(a.words) {
+        n += int.widen(int.count_ones(a.words[i] & b.words[i]))
+    }
+    n
+}
+
 /// Every mask is built here: the tail is cleared, then counted.
 fn mask_from_words(take words: List[u64], len: u64) -> NullMask {
     let n = word_count(len)

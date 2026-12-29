@@ -71,7 +71,37 @@ pub fn frame_group_by(
                     Count(_) | CountValid(_) | Min(_) | Max(_) => {},
                 }
             }
-            let rows = live_rows(f)
+            let mut need_rows = !list.is_empty(at)
+            if !need_rows {
+                for i in 0u64 .. list.len(aggs) {
+                    let c = f.cols[column_index(f, agg_column(aggs[i].1))?].body
+                    match aggs[i].1 {
+                        Count(_) => {},
+                        CountValid(_) => match c.data {
+                            Runs(..) => {
+                                need_rows = true
+                            },
+                            Flags(..)
+                                | I32s(..)
+                                | I64s(..)
+                                | U32s(..)
+                                | U64s(..)
+                                | F32s(..)
+                                | F64s(..)
+                                | Vars(..)
+                                | Coded(..) => {},
+                        },
+                        Sum(_) | Min(_) | Max(_) | Mean(_) => {
+                            need_rows = true
+                        },
+                    }
+                }
+            }
+            let rows = if need_rows {
+                live_rows(f)
+            } else {
+                All(frame_rows(f))
+            }
             let mut groups = group_rows(f, at, rows)
             for i in 0u64 .. list.len(groups.firsts) {
                 groups.firsts[i] = int.narrow(row_at(rows, int.widen(groups.firsts[i])))
@@ -86,7 +116,7 @@ pub fn frame_group_by(
             }
             for i in 0u64 .. list.len(aggs) {
                 let c = view f.cols[column_index(f, agg_column(aggs[i].1))?]
-                let body = aggregate(c, rows, groups, aggs[i].1)?
+                let body = aggregate(c, rows, f.live, groups, aggs[i].1)?
                 list.push(mut cols, column(clone(aggs[i].0), take body))
             }
             frame_new(take cols)
@@ -280,13 +310,30 @@ fn totals(b: Body, rows: Rows, groups: Groups) -> List[Total] {
 }
 
 /// Rows, or rows with a value, in each group.
-fn counts(b: Body, rows: Rows, groups: Groups, valid_only: bool) -> List[i64] {
+fn counts(b: Body, rows: Rows, live: NullMask, groups: Groups, valid_only: bool) -> List[i64] {
     let n = row_total(rows)
     let mut out: List[i64] = list.filled(groups.count, 0i64)
     let whole = groups.whole
     if whole && !valid_only {
-        out[0] = int.narrow(n)
+        out[0] = int.narrow(live.len - live.nulls)
         return take out
+    }
+    if whole && valid_only {
+        match b.data {
+            Runs(..) => {},
+            Flags(..)
+                | I32s(..)
+                | I64s(..)
+                | U32s(..)
+                | U64s(..)
+                | F32s(..)
+                | F64s(..)
+                | Vars(..)
+                | Coded(..) => {
+                out[0] = int.narrow(mask_and_count(live, b.nulls))
+                return take out
+            },
+        }
     }
     for i in 0u64 .. n {
         if !valid_only || body_valid(b, row_at(rows, i)) {
@@ -321,11 +368,13 @@ fn full_body(t: DType, len: u64, take data: Data) -> Body {
     Body(dtype: t, len, nulls: mask_all_valid(len), data: take data)
 }
 
-fn aggregate(c: Column, rows: Rows, groups: Groups, a: Agg) -> Result[Body, Fault] {
+fn aggregate(c: Column, rows: Rows, live: NullMask, groups: Groups, a: Agg) -> Result[Body, Fault] {
     let b = view c.body
     match a {
-        Count(_) => Ok(full_body(I64, groups.count, I64s(counts(b, rows, groups, false)))),
-        CountValid(_) => Ok(full_body(I64, groups.count, I64s(counts(b, rows, groups, true)))),
+        Count(_) => Ok(full_body(I64, groups.count, I64s(counts(b, rows, live, groups, false)))),
+        CountValid(
+            _,
+        ) => Ok(full_body(I64, groups.count, I64s(counts(b, rows, live, groups, true)))),
         Min(_) => Ok(gather(b, best_rows(b, rows, groups, false))),
         Max(_) => Ok(gather(b, best_rows(b, rows, groups, true))),
         Sum(_) => sums(c, totals(b, rows, groups)),
