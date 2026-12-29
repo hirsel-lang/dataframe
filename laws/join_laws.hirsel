@@ -1,0 +1,200 @@
+fn joined_names(kind: u64) -> List[String] {
+    if kind < 2 {
+        ["id", "rid"]
+    } else {
+        ["id"]
+    }
+}
+
+fn kind_of(k: u64) -> JoinKind {
+    if k == 0 {
+        Inner
+    } else if k == 1 {
+        Left
+    } else if k == 2 {
+        Semi
+    } else {
+        Anti
+    }
+}
+
+fn key_frame(rows: List[Row], id: String, suffix: String, how: u64) -> Frame {
+    let (take ids, _) = golden_ints(rows, 0)
+    let (take ks, take valid) = golden_ints(rows, 1)
+    let mut spelled: List[Row] = list.new()
+    for row in rows {
+        let third: Row = [Missing, Missing, clone(row[2])]
+        list.push(mut spelled, take third)
+    }
+    let cols: List[
+        Column,
+    ] = [
+        result.unwrap(col_i64(string.from(id), take ids, None)),
+        encoded(result.unwrap(col_i64("k\(suffix)", take ks, Some(take valid))), how % 4),
+        encoded(plain_column("t\(suffix)", spelled, 2), how / 4),
+    ]
+    result.unwrap(frame_new(take cols))
+}
+
+/// Catches a null key that matches a null, duplicates dropped from either side, a left row
+/// repeated by a semi join or lost by an anti join, and an empty side that is not. The answers
+/// are DuckDB's.
+@test
+fn joins_match_as_duckdb_does(fixtures: Dir) -> Result[(), String] waits {
+    let text = load_fixture(fixtures, "joins.txt")
+    let left = golden_rows(text, "left rows")
+    let right = golden_rows(text, "right rows")
+    assert(list.len(left) == 40 && list.len(right) == 30)
+    let none: List[Row] = list.new()
+    let kinds: List[String] = ["inner", "left", "semi", "anti"]
+    for how in 0u64 .. 16 {
+        for side in 0u64 .. 3 {
+            let (l, r, name) = if side == 0 {
+                (key_frame(left, "id", "", how), key_frame(right, "rid", "r", 15 - how), "all")
+            } else if side == 1 {
+                (key_frame(none, "id", "", 0), key_frame(right, "rid", "r", how), "no left")
+            } else {
+                (key_frame(left, "id", "", how), key_frame(none, "rid", "r", 0), "no right")
+            }
+            for on in 0u64 .. 3 {
+                let (keys, title): (List[(String, String)], String) = if on == 0 {
+                    ([("k", "kr")], "k")
+                } else if on == 1 {
+                    ([("t", "tr")], "t")
+                } else {
+                    ([("k", "kr"), ("t", "tr")], "k t")
+                }
+                for k in 0u64 .. 4 {
+                    let want = golden_rows(text, "\(name) | \(title) | \(kinds[k])")
+                    let got = result.unwrap(frame_join(l, r, keys, kind_of(k)))
+                    match by_cells(got, joined_names(k), want) {
+                        Ok(_) => {},
+                        Error(
+                            why,
+                        ) => return Error(
+                            "\(name), \(title), \(kinds[k]), encodings \(how): \(why)",
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+type JoinCase {
+    left: Sample,
+    right: Sample,
+    keys: List[u64],
+    kind: u64,
+}
+
+fn join_gen() -> std.prop.Gen[JoinCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> JoinCase {
+            let left = std.prop.draw(mut s, sample_gen())
+            let right = std.prop.draw(mut s, sample_gen())
+            let mut keys: List[u64] = [std.prop.below(mut s, 4)]
+            for c in 0u64 .. 4 {
+                if c != keys[0] && std.prop.weighted(mut s, 1, 3) {
+                    list.push(mut keys, c)
+                }
+            }
+            let kind = std.prop.below(mut s, 4)
+            JoinCase(left: take left, right: take right, keys: take keys, kind)
+        },
+        fn(c: JoinCase, mut out: String) {
+            let g = sample_gen()
+            g.show(c.left, mut out)
+            string.push(mut out, " joined \(c.kind) with ")
+            g.show(c.right, mut out)
+            string.push(mut out, " on")
+            for k in c.keys {
+                string.push(mut out, " \(k)")
+            }
+        },
+    )
+}
+
+fn joins_like_rows(c: JoinCase) -> Result[(), String] {
+    let every = sample_rows(c.left)
+    let right = sample_rows(c.right)
+    let mut left: List[Row] = list.new()
+    for row in every {
+        if let Signed(x) = row[1] {
+            if x < 30 {
+                list.push(mut left, clone(row))
+            }
+        }
+    }
+    let l = result
+        .unwrap(frame_filter(
+        sample_frame(every, c.left.encodings),
+        Lt(box.new(Col("m")), box.new(LitI64(30))),
+    ))
+    let mut r = sample_frame(right, c.right.encodings)
+    let mut names = all_names()
+    for k in 0u64 .. 4 {
+        r = result.unwrap(frame_rename(r, column_name(k), "r\(column_name(k))"))
+    }
+    let mut on: List[(String, String)] = list.new()
+    for k in c.keys {
+        list.push(mut on, (column_name(k), "r\(column_name(k))"))
+    }
+    let mut shown: List[u64] = list.new()
+    for k in 0u64 .. 4 {
+        let mut key = c.kind > 1
+        for on in c.keys {
+            key = key || on == k
+        }
+        if !key {
+            list.push(mut shown, k)
+            list.push(mut names, "r\(column_name(k))")
+        }
+    }
+    let mut want: List[Row] = list.new()
+    for a in left {
+        let mut hits = 0u64
+        for b in right {
+            let mut equal = true
+            for k in c.keys {
+                if !equal {
+                    break
+                }
+                equal = !same_cell(a[k], Missing) && cell_order(a[k], b[k]) == Equal
+            }
+            if equal {
+                hits += 1
+                if c.kind < 2 {
+                    let mut row = clone(a)
+                    for k in shown {
+                        list.push(mut row, clone(b[k]))
+                    }
+                    list.push(mut want, take row)
+                }
+            }
+        }
+        if (c.kind == 2 && hits > 0) || (c.kind == 3 && hits == 0) {
+            list.push(mut want, clone(a))
+        }
+        if c.kind == 1 && hits == 0 {
+            let mut row = clone(a)
+            for _ in shown {
+                list.push(mut row, Missing)
+            }
+            list.push(mut want, take row)
+        }
+    }
+    holds(result.unwrap(frame_join(l, r, on, kind_of(c.kind))), names, want)
+}
+
+/// Catches a key matched by its code or run in place of its value, rows of a filtered frame
+/// that still match, and matches lost past the first block.
+@test
+fn joins_agree_with_rows_under_every_encoding() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 150
+    cfg.case_bytes = 134217728
+    cfg.case_steps = 1000000000
+    result_of(std.prop.check(cfg, join_gen(), joins_like_rows))
+}

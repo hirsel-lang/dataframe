@@ -104,3 +104,23 @@ fn settle[T](take done: Result[Result[Result[T, Fault], Causes], Capacity]) -> R
         Error(cap) => Error(Capacity(cap)),
     }
 }
+
+/// The same frame with one column under another name.
+pub fn frame_rename(f: Frame, name: String, to: String) -> Result[Frame, Fault] {
+    let at = column_index(f, name)?
+    let mut cols: List[Column] = list.new()
+    for i in 0u64 .. list.len(f.cols) {
+        if i != at && f.cols[i].name == to {
+            return Error(DuplicateName(string.from(to)))
+        }
+        list.push(
+            mut cols,
+            if i == at {
+                renamed(string.from(to), f.cols[i])
+            } else {
+                share_column(f.cols[i])
+            },
+        )
+    }
+    Ok(Frame(cols: take cols, live: shared.share(f.live)))
+}
