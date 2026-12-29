@@ -28,8 +28,9 @@ fn group_gen() -> std.prop.Gen[GroupCase] {
         fn(mut s: std.prop.Source) -> GroupCase {
             let sample = std.prop.draw(mut s, sample_gen())
             let mut keys: List[u64] = list.new()
+            let whole = std.prop.weighted(mut s, 1, 3)
             for c in 0u64 .. 4 {
-                if std.prop.weighted(mut s, 2, 5) {
+                if std.prop.weighted(mut s, 2, 5) && !whole {
                     list.push(mut keys, c)
                 }
             }

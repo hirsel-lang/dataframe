@@ -20,17 +20,23 @@ fn next(mut seed: u64) -> u64 {
     seed >> 33
 }
 
-/// Rows with nulls, extremes, both zeros, NaN, empty strings, repeats and runs.
+/// Rows with nulls, extremes, both zeros, NaN, empty strings, repeats and runs. An odd seed
+/// gives long runs.
 fn sample_rows(s: Sample) -> List[Row] {
     let ints: List[i64] = [int.I64_MIN, int.I64_MAX, 0, -1, 1, 7, 7, 4611686018427387904]
     let texts: List[String] = ["", "a", "ab", "b", "eight by", "nine byte", "nine bytf", "é"]
     let reals: List[f64] = [0.0, -0.0, 1.5, -1.5, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 1e300]
+    let repeats: u64 = if s.seed % 2 == 0 {
+        4
+    } else {
+        11
+    }
     let mut seed = s.seed
     let mut rows: List[Row] = list.new()
     for i in 0u64 .. s.rows {
         let mut row: Row = list.new()
         for c in 0u64 .. 4 {
-            if i > 0 && next(mut seed) % 3 == 0 {
+            if i > 0 && next(mut seed) % 12 < repeats {
                 list.push(mut row, clone(rows[i - 1][c]))
                 continue
             }
