@@ -67,6 +67,15 @@ fn mask_from_words(take words: List[u64], len: u64) -> NullMask {
     NullMask(len, nulls, words: take words)
 }
 
+/// Builds a mask from words whose tail bits are already zero and whose set bits total `valid`.
+fn mask_from_counted_words(take words: List[u64], len: u64, valid: u64) -> NullMask {
+    let nulls = len - valid
+    if nulls == 0 {
+        return mask_all_valid(len)
+    }
+    NullMask(len, nulls, words: take words)
+}
+
 pub fn mask_all_valid(len: u64) -> NullMask noalloc {
     NullMask(len, nulls: 0, words: list.new())
 }

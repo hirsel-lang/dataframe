@@ -30,8 +30,15 @@ pub type Fault =
 /// Marks a null in dictionary codes and an absent row in row lists.
 const NONE: u32 = 0xffffffff
 
+const NONE8: u8 = 0xff
+
+const NONE16: u16 = 0xffff
+
 /// Row numbers are 32 bits wide and `NONE` is reserved.
 const MAX_ROWS: u64 = 0xfffffffe
+
+/// Dictionary codes stored in the narrowest unsigned width that keeps its null sentinel free.
+type Codes: shareable + cross = Codes8(List[u8]) | Codes16(List[u16]) | Codes32(List[u32])
 
 /// `Vars(offsets, bytes)` has one offset more than it has rows. `Coded(codes, entries, distinct)`
 /// has only plain, non-null entries. `distinct` records that no two are equal. `Runs(ends, values)`
@@ -45,7 +52,7 @@ type Data: shareable + cross =
     | F32s(List[f32])
     | F64s(List[f64])
     | Vars(List[u64], List[u8])
-    | Coded(List[u32], Shared[Body], bool)
+    | Coded(Codes, Shared[Body], bool)
     | Runs(List[u64], Shared[Body])
 
 type Body: shareable + cross {
@@ -165,20 +172,185 @@ pub fn col_dict(
     Ok(column(take name, coded(take codes, take entries, false)))
 }
 
-fn mask_from_codes(codes: List[u32]) -> NullMask {
-    let n = list.len(codes)
-    let mut words: List[u64] = list.with_capacity(word_count(n))
-    let none: Simd[u32, 8] = simd.splat(NONE)
-    let mut at = 0u64
-    while n - at >= 64 {
-        let mut null = 0u64
-        for k in 0u64 .. 8 {
-            let v: Simd[u32, 8] = list.lanes(codes, at + k * 8)
-            null |= simd.bitmask(simd.eq(v, none)) << (k * 8)
-        }
-        list.push(mut words, null ^ int.U64_MAX)
-        at += 64
+fn codes_len(cs: Codes) -> u64 noalloc {
+    match cs {
+        Codes8(xs) => list.len(xs),
+        Codes16(xs) => list.len(xs),
+        Codes32(xs) => list.len(xs),
     }
+}
+
+fn code_at(cs: Codes, row: u64) -> u32 noalloc {
+    match cs {
+        Codes8(xs) => {
+            let c = xs[row]
+            if c == NONE8 {
+                NONE
+            } else {
+                int.widen(c)
+            }
+        },
+        Codes16(xs) => {
+            let c = xs[row]
+            if c == NONE16 {
+                NONE
+            } else {
+                int.widen(c)
+            }
+        },
+        Codes32(xs) => xs[row],
+    }
+}
+
+fn pack_codes(take codes: List[u32], entries_len: u64) -> Codes {
+    if entries_len <= 255 {
+        let mut out: List[u8] = list.with_capacity(list.len(codes))
+        for c in codes {
+            list.push(
+                mut out,
+                if c == NONE {
+                    NONE8
+                } else {
+                    int.truncate(c)
+                },
+            )
+        }
+        Codes8(take out)
+    } else if entries_len <= 65535 {
+        let mut out: List[u16] = list.with_capacity(list.len(codes))
+        for c in codes {
+            list.push(
+                mut out,
+                if c == NONE {
+                    NONE16
+                } else {
+                    int.truncate(c)
+                },
+            )
+        }
+        Codes16(take out)
+    } else {
+        Codes32(take codes)
+    }
+}
+
+fn decode_codes(cs: Codes) -> List[u32] {
+    match cs {
+        Codes8(xs) => {
+            let mut out: List[u32] = list.with_capacity(list.len(xs))
+            for c in xs {
+                list.push(
+                    mut out,
+                    if c == NONE8 {
+                        NONE
+                    } else {
+                        int.widen(c)
+                    },
+                )
+            }
+            take out
+        },
+        Codes16(xs) => {
+            let mut out: List[u32] = list.with_capacity(list.len(xs))
+            for c in xs {
+                list.push(
+                    mut out,
+                    if c == NONE16 {
+                        NONE
+                    } else {
+                        int.widen(c)
+                    },
+                )
+            }
+            take out
+        },
+        Codes32(xs) => clone(xs),
+    }
+}
+
+fn gather_codes(cs: Codes, rows: List[u32]) -> Codes {
+    match cs {
+        Codes8(xs) => Codes8(pick(xs, rows, NONE8)),
+        Codes16(xs) => Codes16(pick(xs, rows, NONE16)),
+        Codes32(xs) => Codes32(pick(xs, rows, NONE)),
+    }
+}
+
+fn fill_mask_codes8(codes: List[u8], mut words: List[u64], full_words: u64) -> u64 noalloc {
+    let none: Simd[u8, 32] = simd.splat(NONE8)
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let v0: Simd[u8, 32] = list.lanes(codes, base)
+        let v1: Simd[u8, 32] = list.lanes(codes, base + 32)
+        let word = (simd.bitmask(simd.eq(v0, none)) | (simd.bitmask(simd.eq(v1, none)) << 32))
+            ^ int.U64_MAX
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
+        w += 1
+    }
+    valid
+}
+
+fn fill_mask_codes16(codes: List[u16], mut words: List[u64], full_words: u64) -> u64 noalloc {
+    let none: Simd[u16, 16] = simd.splat(NONE16)
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let v0: Simd[u16, 16] = list.lanes(codes, base)
+        let v1: Simd[u16, 16] = list.lanes(codes, base + 16)
+        let v2: Simd[u16, 16] = list.lanes(codes, base + 32)
+        let v3: Simd[u16, 16] = list.lanes(codes, base + 48)
+        let null = simd.bitmask(simd.eq(v0, none))
+            | (simd.bitmask(simd.eq(v1, none)) << 16)
+            | (simd.bitmask(simd.eq(v2, none)) << 32)
+            | (simd.bitmask(simd.eq(v3, none)) << 48)
+        let word = null ^ int.U64_MAX
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
+        w += 1
+    }
+    valid
+}
+
+fn fill_mask_codes32(codes: List[u32], mut words: List[u64], full_words: u64) -> u64 noalloc {
+    let none: Simd[u32, 8] = simd.splat(NONE)
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let v0: Simd[u32, 8] = list.lanes(codes, base)
+        let v1: Simd[u32, 8] = list.lanes(codes, base + 8)
+        let v2: Simd[u32, 8] = list.lanes(codes, base + 16)
+        let v3: Simd[u32, 8] = list.lanes(codes, base + 24)
+        let v4: Simd[u32, 8] = list.lanes(codes, base + 32)
+        let v5: Simd[u32, 8] = list.lanes(codes, base + 40)
+        let v6: Simd[u32, 8] = list.lanes(codes, base + 48)
+        let v7: Simd[u32, 8] = list.lanes(codes, base + 56)
+        let null = simd.bitmask(simd.eq(v0, none))
+            | (simd.bitmask(simd.eq(v1, none)) << 8)
+            | (simd.bitmask(simd.eq(v2, none)) << 16)
+            | (simd.bitmask(simd.eq(v3, none)) << 24)
+            | (simd.bitmask(simd.eq(v4, none)) << 32)
+            | (simd.bitmask(simd.eq(v5, none)) << 40)
+            | (simd.bitmask(simd.eq(v6, none)) << 48)
+            | (simd.bitmask(simd.eq(v7, none)) << 56)
+        let word = null ^ int.U64_MAX
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
+        w += 1
+    }
+    valid
+}
+
+fn mask_from_codes32(codes: List[u32]) -> NullMask {
+    let n = list.len(codes)
+    let full = n / 64
+    let mut words: List[u64] = list.filled(word_count(n), 0u64)
+    let mut valid = fill_mask_codes32(codes, mut words, full)
+    let at = full * 64
     if at < n {
         let mut word = 0u64
         for i in at .. n {
@@ -186,18 +358,76 @@ fn mask_from_codes(codes: List[u32]) -> NullMask {
                 word |= 1 << (i - at)
             }
         }
-        list.push(mut words, word)
+        words[full] = word
+        valid += int.widen(int.count_ones(word))
     }
-    mask_from_words(take words, n)
+    mask_from_counted_words(take words, n, valid)
+}
+
+fn mask_from_codes(cs: Codes) -> NullMask {
+    match cs {
+        Codes8(codes) => {
+            let n = list.len(codes)
+            let full = n / 64
+            let mut words: List[u64] = list.filled(word_count(n), 0u64)
+            let mut valid = fill_mask_codes8(codes, mut words, full)
+            let at = full * 64
+            if at < n {
+                let mut word = 0u64
+                for i in at .. n {
+                    if codes[i] != NONE8 {
+                        word |= 1 << (i - at)
+                    }
+                }
+                words[full] = word
+                valid += int.widen(int.count_ones(word))
+            }
+            mask_from_counted_words(take words, n, valid)
+        },
+        Codes16(codes) => {
+            let n = list.len(codes)
+            let full = n / 64
+            let mut words: List[u64] = list.filled(word_count(n), 0u64)
+            let mut valid = fill_mask_codes16(codes, mut words, full)
+            let at = full * 64
+            if at < n {
+                let mut word = 0u64
+                for i in at .. n {
+                    if codes[i] != NONE16 {
+                        word |= 1 << (i - at)
+                    }
+                }
+                words[full] = word
+                valid += int.widen(int.count_ones(word))
+            }
+            mask_from_counted_words(take words, n, valid)
+        },
+        Codes32(codes) => mask_from_codes32(codes),
+    }
+}
+
+fn coded_with_nulls(
+    take codes: Codes,
+    take entries: Shared[Body],
+    distinct: bool,
+    take nulls: NullMask,
+) -> Body {
+    Body(
+        dtype: entries.dtype,
+        len: codes_len(codes),
+        nulls: take nulls,
+        data: Coded(take codes, take entries, distinct),
+    )
+}
+
+fn coded_from(take codes: Codes, take entries: Shared[Body], distinct: bool) -> Body {
+    let nulls = mask_from_codes(codes)
+    coded_with_nulls(take codes, take entries, distinct, take nulls)
 }
 
 fn coded(take codes: List[u32], take entries: Shared[Body], distinct: bool) -> Body {
-    Body(
-        dtype: entries.dtype,
-        len: list.len(codes),
-        nulls: mask_from_codes(codes),
-        data: Coded(take codes, take entries, distinct),
-    )
+    let packed = pack_codes(take codes, entries.len)
+    coded_from(take packed, take entries, distinct)
 }
 
 /// Run `r` covers the rows from `run_ends[r - 1]`, or zero, up to `run_ends[r]`. Fails with
@@ -291,7 +521,7 @@ fn body_cell(b: Body, row: u64) -> parquet.Cell {
                 None | Some(_) => Octets(clone(raw)),
             }
         },
-        Coded(codes, entries, _) => body_cell(entries, int.widen(codes[row])),
+        Coded(codes, entries, _) => body_cell(entries, int.widen(code_at(codes, row))),
         Runs(ends, values) => body_cell(values, run_of(ends, row)),
     }
 }
@@ -360,7 +590,7 @@ fn run_lengths(take plain: Shared[Body]) -> Body {
 /// `b` itself when it is plain, otherwise a plain copy.
 fn decoded(b: Shared[Body]) -> Shared[Body] {
     match b.data {
-        Coded(codes, entries, _) => shared.new(gather(entries, codes)),
+        Coded(codes, entries, _) => shared.new(gather(entries, decode_codes(codes))),
         Runs(ends, values) => {
             let mut runs: List[u32] = list.with_capacity(b.len)
             let mut lo = 0u64
@@ -397,6 +627,9 @@ fn pick[T: plain](xs: List[T], rows: List[u32], absent: T) -> List[T] {
 }
 
 fn pick_mask(m: NullMask, rows: List[u32]) -> NullMask {
+    if m.nulls == 0 {
+        return mask_from_codes32(rows)
+    }
     let n = list.len(rows)
     let mut words: List[u64] = list.with_capacity(word_count(n))
     let mut at = 0u64
@@ -451,7 +684,7 @@ fn gather(b: Body, rows: List[u32]) -> Body {
             codes,
             entries,
             distinct,
-        ) => return coded(pick(codes, rows, NONE), shared.share(entries), distinct),
+        ) => return coded_from(gather_codes(codes, rows), shared.share(entries), distinct),
         Runs(ends, values) => return gather_runs(ends, values, rows),
     }
     Body(dtype: b.dtype, len, nulls: pick_mask(b.nulls, rows), data: take data)

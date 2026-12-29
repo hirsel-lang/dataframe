@@ -516,7 +516,7 @@ fn stored_at(b: Body, row: u64) -> Option[View[Bytes]] in b noalloc {
         return None
     }
     match b.data {
-        Coded(codes, inner, _) => Some(string_at(inner, int.widen(codes[row]))),
+        Coded(codes, inner, _) => Some(string_at(inner, int.widen(code_at(codes, row)))),
         Runs(ends, inner) => {
             let run = run_of(ends, row)
             if mask_is_valid(inner.nulls, run) {
@@ -592,8 +592,8 @@ fn all_if(state: u8, bit: u8) -> u64 noalloc {
     }
 }
 
-/// Which of the 64 codes from `at` equal `code`.
-fn code_bits(codes: List[u32], at: u64, code: u32) -> u64 noalloc {
+/// Which of the 64 u32 codes from `at` equal `code`.
+fn code_bits32(codes: List[u32], at: u64, code: u32) -> u64 noalloc {
     let wanted: Simd[u32, 8] = simd.splat(code)
     let v0: Simd[u32, 8] = list.lanes(codes, at)
     let v1: Simd[u32, 8] = list.lanes(codes, at + 8)
@@ -613,15 +613,156 @@ fn code_bits(codes: List[u32], at: u64, code: u32) -> u64 noalloc {
         | (simd.bitmask(simd.eq(v7, wanted)) << 56)
 }
 
-/// Marks words `0 .. full_words` where each of the 64 codes matches `code`, XOR `invert`.
-fn fill_coded_one(
+/// Which of the 64 codes from `at` equal `code`.
+fn code_bits(cs: Codes, at: u64, code: u32) -> u64 noalloc {
+    match cs {
+        Codes8(codes) => {
+            let c: u8 = if code == NONE {
+                NONE8
+            } else {
+                int.truncate(code)
+            }
+            let wanted: Simd[u8, 32] = simd.splat(c)
+            let v0: Simd[u8, 32] = list.lanes(codes, at)
+            let v1: Simd[u8, 32] = list.lanes(codes, at + 32)
+            simd.bitmask(simd.eq(v0, wanted)) | (simd.bitmask(simd.eq(v1, wanted)) << 32)
+        },
+        Codes16(codes) => {
+            let c: u16 = if code == NONE {
+                NONE16
+            } else {
+                int.truncate(code)
+            }
+            let wanted: Simd[u16, 16] = simd.splat(c)
+            let v0: Simd[u16, 16] = list.lanes(codes, at)
+            let v1: Simd[u16, 16] = list.lanes(codes, at + 16)
+            let v2: Simd[u16, 16] = list.lanes(codes, at + 32)
+            let v3: Simd[u16, 16] = list.lanes(codes, at + 48)
+            simd.bitmask(simd.eq(v0, wanted))
+                | (simd.bitmask(simd.eq(v1, wanted)) << 16)
+                | (simd.bitmask(simd.eq(v2, wanted)) << 32)
+                | (simd.bitmask(simd.eq(v3, wanted)) << 48)
+        },
+        Codes32(codes) => code_bits32(codes, at, code),
+    }
+}
+
+fn fill_coded8_one(
+    codes: List[u8],
+    mut words: List[u64],
+    full_words: u64,
+    code: u8,
+    invert: u64,
+) -> u64 noalloc {
+    let wanted: Simd[u8, 32] = simd.splat(code)
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let v0: Simd[u8, 32] = list.lanes(codes, base)
+        let v1: Simd[u8, 32] = list.lanes(codes, base + 32)
+        let word = (simd.bitmask(simd.eq(v0, wanted)) | (simd.bitmask(simd.eq(v1, wanted)) << 32))
+            ^ invert
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
+        w += 1
+    }
+    valid
+}
+
+fn fill_coded8_two(
+    codes: List[u8],
+    mut words: List[u64],
+    full_words: u64,
+    c0: u8,
+    c1: u8,
+    invert: u64,
+) -> u64 noalloc {
+    let w0: Simd[u8, 32] = simd.splat(c0)
+    let w1: Simd[u8, 32] = simd.splat(c1)
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let v0: Simd[u8, 32] = list.lanes(codes, base)
+        let v1: Simd[u8, 32] = list.lanes(codes, base + 32)
+        let hit = simd.bitmask(simd.eq(v0, w0) | simd.eq(v0, w1))
+            | (simd.bitmask(simd.eq(v1, w0) | simd.eq(v1, w1)) << 32)
+        let word = hit ^ invert
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
+        w += 1
+    }
+    valid
+}
+
+fn fill_coded16_one(
+    codes: List[u16],
+    mut words: List[u64],
+    full_words: u64,
+    code: u16,
+    invert: u64,
+) -> u64 noalloc {
+    let wanted: Simd[u16, 16] = simd.splat(code)
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let v0: Simd[u16, 16] = list.lanes(codes, base)
+        let v1: Simd[u16, 16] = list.lanes(codes, base + 16)
+        let v2: Simd[u16, 16] = list.lanes(codes, base + 32)
+        let v3: Simd[u16, 16] = list.lanes(codes, base + 48)
+        let hit = simd.bitmask(simd.eq(v0, wanted))
+            | (simd.bitmask(simd.eq(v1, wanted)) << 16)
+            | (simd.bitmask(simd.eq(v2, wanted)) << 32)
+            | (simd.bitmask(simd.eq(v3, wanted)) << 48)
+        let word = hit ^ invert
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
+        w += 1
+    }
+    valid
+}
+
+fn fill_coded16_two(
+    codes: List[u16],
+    mut words: List[u64],
+    full_words: u64,
+    c0: u16,
+    c1: u16,
+    invert: u64,
+) -> u64 noalloc {
+    let w0: Simd[u16, 16] = simd.splat(c0)
+    let w1: Simd[u16, 16] = simd.splat(c1)
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let v0: Simd[u16, 16] = list.lanes(codes, base)
+        let v1: Simd[u16, 16] = list.lanes(codes, base + 16)
+        let v2: Simd[u16, 16] = list.lanes(codes, base + 32)
+        let v3: Simd[u16, 16] = list.lanes(codes, base + 48)
+        let hit = simd.bitmask(simd.eq(v0, w0) | simd.eq(v0, w1))
+            | (simd.bitmask(simd.eq(v1, w0) | simd.eq(v1, w1)) << 16)
+            | (simd.bitmask(simd.eq(v2, w0) | simd.eq(v2, w1)) << 32)
+            | (simd.bitmask(simd.eq(v3, w0) | simd.eq(v3, w1)) << 48)
+        let word = hit ^ invert
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
+        w += 1
+    }
+    valid
+}
+
+fn fill_coded32_one(
     codes: List[u32],
     mut words: List[u64],
     full_words: u64,
     code: u32,
     invert: u64,
-) noalloc {
+) -> u64 noalloc {
     let wanted: Simd[u32, 8] = simd.splat(code)
+    let mut valid = 0u64
     let mut w = 0u64
     while w < full_words {
         let base = w * 64
@@ -641,22 +782,25 @@ fn fill_coded_one(
             | (simd.bitmask(simd.eq(v5, wanted)) << 40)
             | (simd.bitmask(simd.eq(v6, wanted)) << 48)
             | (simd.bitmask(simd.eq(v7, wanted)) << 56)
-        words[w] = hit ^ invert
+        let word = hit ^ invert
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
         w += 1
     }
+    valid
 }
 
-/// Marks words `0 .. full_words` where each of the 64 codes matches `c0` or `c1`, XOR `invert`.
-fn fill_coded_two(
+fn fill_coded32_two(
     codes: List[u32],
     mut words: List[u64],
     full_words: u64,
     c0: u32,
     c1: u32,
     invert: u64,
-) noalloc {
+) -> u64 noalloc {
     let w0: Simd[u32, 8] = simd.splat(c0)
     let w1: Simd[u32, 8] = simd.splat(c1)
+    let mut valid = 0u64
     let mut w = 0u64
     while w < full_words {
         let base = w * 64
@@ -676,20 +820,83 @@ fn fill_coded_two(
             | (simd.bitmask(simd.eq(v5, w0) | simd.eq(v5, w1)) << 40)
             | (simd.bitmask(simd.eq(v6, w0) | simd.eq(v6, w1)) << 48)
             | (simd.bitmask(simd.eq(v7, w0) | simd.eq(v7, w1)) << 56)
-        words[w] = hit ^ invert
+        let word = hit ^ invert
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
         w += 1
     }
+    valid
+}
+
+fn fill_coded8_table(
+    codes: List[u8],
+    truth_of: List[u8],
+    mut words: List[u64],
+    full_words: u64,
+) -> u64 noalloc {
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let mut yes = 0u64
+        for g in 0u64 .. 8 {
+            let p = base + g * 8
+            let eight: u64 = int.widen(truth_of[int.widen(codes[p])])
+                | (int.widen(truth_of[int.widen(codes[p + 1])]) << 8)
+                | (int.widen(truth_of[int.widen(codes[p + 2])]) << 16)
+                | (int.widen(truth_of[int.widen(codes[p + 3])]) << 24)
+                | (int.widen(truth_of[int.widen(codes[p + 4])]) << 32)
+                | (int.widen(truth_of[int.widen(codes[p + 5])]) << 40)
+                | (int.widen(truth_of[int.widen(codes[p + 6])]) << 48)
+                | (int.widen(truth_of[int.widen(codes[p + 7])]) << 56)
+            yes |= packed_bits(eight, 0) << (g * 8)
+        }
+        words[w] = yes
+        valid += int.widen(int.count_ones(yes))
+        w += 1
+    }
+    valid
+}
+
+fn fill_coded16_table(
+    codes: List[u16],
+    truth_of: List[u8],
+    mut words: List[u64],
+    full_words: u64,
+) -> u64 noalloc {
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let mut yes = 0u64
+        for g in 0u64 .. 8 {
+            let p = base + g * 8
+            let eight: u64 = int.widen(truth_of[int.widen(codes[p])])
+                | (int.widen(truth_of[int.widen(codes[p + 1])]) << 8)
+                | (int.widen(truth_of[int.widen(codes[p + 2])]) << 16)
+                | (int.widen(truth_of[int.widen(codes[p + 3])]) << 24)
+                | (int.widen(truth_of[int.widen(codes[p + 4])]) << 32)
+                | (int.widen(truth_of[int.widen(codes[p + 5])]) << 40)
+                | (int.widen(truth_of[int.widen(codes[p + 6])]) << 48)
+                | (int.widen(truth_of[int.widen(codes[p + 7])]) << 56)
+            yes |= packed_bits(eight, 0) << (g * 8)
+        }
+        words[w] = yes
+        valid += int.widen(int.count_ones(yes))
+        w += 1
+    }
+    valid
 }
 
 /// Truth mask for a top-level dictionary predicate whose reachable entries never overflow.
 fn filter_coded_truth(
-    codes: List[u32],
+    codes: Codes,
     live: NullMask,
     states: List[u8],
     odd: Option[(u8, List[(u32, u8)])],
     has_null: bool,
 ) -> NullMask {
-    let n = list.len(codes)
+    let n = codes_len(codes)
     let full_words = n / 64
     let null = list.len(states) - 1
     let all_live = live.nulls == 0
@@ -715,10 +922,72 @@ fn filter_coded_truth(
             0u64
         }
         let mut words: List[u64] = list.filled(word_count(n), 0u64)
+        let mut valid = 0u64
         if dlen == 1 {
-            fill_coded_one(codes, mut words, full_words, diff[0], invert)
+            let d0 = diff[0]
+            valid = match codes {
+                Codes8(xs) => fill_coded8_one(
+                    xs,
+                    mut words,
+                    full_words,
+                    if d0 == NONE {
+                        NONE8
+                    } else {
+                        int.truncate(d0)
+                    },
+                    invert,
+                ),
+                Codes16(xs) => fill_coded16_one(
+                    xs,
+                    mut words,
+                    full_words,
+                    if d0 == NONE {
+                        NONE16
+                    } else {
+                        int.truncate(d0)
+                    },
+                    invert,
+                ),
+                Codes32(xs) => fill_coded32_one(xs, mut words, full_words, d0, invert),
+            }
         } else if dlen == 2 {
-            fill_coded_two(codes, mut words, full_words, diff[0], diff[1], invert)
+            let d0 = diff[0]
+            let d1 = diff[1]
+            valid = match codes {
+                Codes8(xs) => fill_coded8_two(
+                    xs,
+                    mut words,
+                    full_words,
+                    if d0 == NONE {
+                        NONE8
+                    } else {
+                        int.truncate(d0)
+                    },
+                    if d1 == NONE {
+                        NONE8
+                    } else {
+                        int.truncate(d1)
+                    },
+                    invert,
+                ),
+                Codes16(xs) => fill_coded16_two(
+                    xs,
+                    mut words,
+                    full_words,
+                    if d0 == NONE {
+                        NONE16
+                    } else {
+                        int.truncate(d0)
+                    },
+                    if d1 == NONE {
+                        NONE16
+                    } else {
+                        int.truncate(d1)
+                    },
+                    invert,
+                ),
+                Codes32(xs) => fill_coded32_two(xs, mut words, full_words, d0, d1, invert),
+            }
         } else {
             for w in 0u64 .. full_words {
                 let base = w * 64
@@ -726,29 +995,76 @@ fn filter_coded_truth(
                 for code in diff {
                     hit |= code_bits(codes, base, code)
                 }
-                words[w] = hit ^ invert
+                let word = hit ^ invert
+                words[w] = word
+                valid += int.widen(int.count_ones(word))
             }
         }
         let tail_base = full_words * 64
         if tail_base < n {
             let mut yes = 0u64
             for k in 0u64 .. n - tail_base {
-                let at = order.min(int.widen(codes[tail_base + k]), null)
+                let at = order.min(int.widen(code_at(codes, tail_base + k)), null)
                 let bit: u64 = int.widen(states[at] & TRUE)
                 yes |= bit << k
             }
             words[full_words] = yes
+            valid += int.widen(int.count_ones(yes))
         }
         if !all_live {
             and_into(mut words, live.words)
+            return mask_from_words(take words, n)
         }
-        return mask_from_words(take words, n)
+        return mask_from_counted_words(take words, n, valid)
+    }
+    let mut words: List[u64] = list.filled(word_count(n), 0u64)
+    if all_live {
+        match codes {
+            Codes8(xs) => {
+                let mut truth_of: List[u8] = list.filled(256, 0u8)
+                for k in 0u64 .. null {
+                    truth_of[k] = states[k] & TRUE
+                }
+                truth_of[255] = states[null] & TRUE
+                let mut valid = fill_coded8_table(xs, truth_of, mut words, full_words)
+                let tail_base = full_words * 64
+                if tail_base < n {
+                    let mut yes = 0u64
+                    for k in 0u64 .. n - tail_base {
+                        let bit: u64 = int.widen(truth_of[int.widen(xs[tail_base + k])])
+                        yes |= bit << k
+                    }
+                    words[full_words] = yes
+                    valid += int.widen(int.count_ones(yes))
+                }
+                return mask_from_counted_words(take words, n, valid)
+            },
+            Codes16(xs) if n >= 65536 => {
+                let mut truth_of: List[u8] = list.filled(65536, 0u8)
+                for k in 0u64 .. null {
+                    truth_of[k] = states[k] & TRUE
+                }
+                truth_of[65535] = states[null] & TRUE
+                let mut valid = fill_coded16_table(xs, truth_of, mut words, full_words)
+                let tail_base = full_words * 64
+                if tail_base < n {
+                    let mut yes = 0u64
+                    for k in 0u64 .. n - tail_base {
+                        let bit: u64 = int.widen(truth_of[int.widen(xs[tail_base + k])])
+                        yes |= bit << k
+                    }
+                    words[full_words] = yes
+                    valid += int.widen(int.count_ones(yes))
+                }
+                return mask_from_counted_words(take words, n, valid)
+            },
+            Codes16(_) | Codes32(_) => {},
+        }
     }
     let mut truth_of: List[u8] = list.with_capacity(null + 1)
     for s in states {
         list.push(mut truth_of, s & TRUE)
     }
-    let mut words: List[u64] = list.filled(word_count(n), 0u64)
     for w in 0u64 .. full_words {
         if !all_live && live.words[w] == 0 {
             continue
@@ -758,27 +1074,27 @@ fn filter_coded_truth(
         if !has_null {
             for g in 0u64 .. 8 {
                 let p = base + g * 8
-                let eight: u64 = int.widen(truth_of[int.widen(codes[p])])
-                    | (int.widen(truth_of[int.widen(codes[p + 1])]) << 8)
-                    | (int.widen(truth_of[int.widen(codes[p + 2])]) << 16)
-                    | (int.widen(truth_of[int.widen(codes[p + 3])]) << 24)
-                    | (int.widen(truth_of[int.widen(codes[p + 4])]) << 32)
-                    | (int.widen(truth_of[int.widen(codes[p + 5])]) << 40)
-                    | (int.widen(truth_of[int.widen(codes[p + 6])]) << 48)
-                    | (int.widen(truth_of[int.widen(codes[p + 7])]) << 56)
+                let eight: u64 = int.widen(truth_of[int.widen(code_at(codes, p))])
+                    | (int.widen(truth_of[int.widen(code_at(codes, p + 1))]) << 8)
+                    | (int.widen(truth_of[int.widen(code_at(codes, p + 2))]) << 16)
+                    | (int.widen(truth_of[int.widen(code_at(codes, p + 3))]) << 24)
+                    | (int.widen(truth_of[int.widen(code_at(codes, p + 4))]) << 32)
+                    | (int.widen(truth_of[int.widen(code_at(codes, p + 5))]) << 40)
+                    | (int.widen(truth_of[int.widen(code_at(codes, p + 6))]) << 48)
+                    | (int.widen(truth_of[int.widen(code_at(codes, p + 7))]) << 56)
                 yes |= packed_bits(eight, 0) << (g * 8)
             }
         } else {
             for g in 0u64 .. 8 {
                 let p = base + g * 8
-                let eight: u64 = int.widen(truth_of[order.min(int.widen(codes[p]), null)])
-                    | (int.widen(truth_of[order.min(int.widen(codes[p + 1]), null)]) << 8)
-                    | (int.widen(truth_of[order.min(int.widen(codes[p + 2]), null)]) << 16)
-                    | (int.widen(truth_of[order.min(int.widen(codes[p + 3]), null)]) << 24)
-                    | (int.widen(truth_of[order.min(int.widen(codes[p + 4]), null)]) << 32)
-                    | (int.widen(truth_of[order.min(int.widen(codes[p + 5]), null)]) << 40)
-                    | (int.widen(truth_of[order.min(int.widen(codes[p + 6]), null)]) << 48)
-                    | (int.widen(truth_of[order.min(int.widen(codes[p + 7]), null)]) << 56)
+                let eight: u64 = int.widen(truth_of[order.min(int.widen(code_at(codes, p)), null)])
+                    | (int.widen(truth_of[order.min(int.widen(code_at(codes, p + 1)), null)]) << 8)
+                    | (int.widen(truth_of[order.min(int.widen(code_at(codes, p + 2)), null)]) << 16)
+                    | (int.widen(truth_of[order.min(int.widen(code_at(codes, p + 3)), null)]) << 24)
+                    | (int.widen(truth_of[order.min(int.widen(code_at(codes, p + 4)), null)]) << 32)
+                    | (int.widen(truth_of[order.min(int.widen(code_at(codes, p + 5)), null)]) << 40)
+                    | (int.widen(truth_of[order.min(int.widen(code_at(codes, p + 6)), null)]) << 48)
+                    | (int.widen(truth_of[order.min(int.widen(code_at(codes, p + 7)), null)]) << 56)
                 yes |= packed_bits(eight, 0) << (g * 8)
             }
         }
@@ -791,7 +1107,7 @@ fn filter_coded_truth(
     if tail_base < n {
         let mut yes = 0u64
         for k in 0u64 .. n - tail_base {
-            let at = order.min(int.widen(codes[tail_base + k]), null)
+            let at = order.min(int.widen(code_at(codes, tail_base + k)), null)
             let bit: u64 = int.widen(states[at] & TRUE)
             yes |= bit << k
         }
@@ -842,7 +1158,7 @@ fn spread(
                     for g in 0u64 .. 8 {
                         let mut eight = 0u64
                         for k in 0u64 .. 8 {
-                            let at = order.min(int.widen(codes[base + g * 8 + k]), null)
+                            let at = order.min(int.widen(code_at(codes, base + g * 8 + k)), null)
                             eight |= int.widen(states[at]) << (k * 8)
                         }
                         yes |= packed_bits(eight, 0) << (g * 8)
@@ -856,7 +1172,7 @@ fn spread(
                     } else {
                         hi - base
                     } {
-                    let at = order.min(int.widen(codes[base + k]), null)
+                    let at = order.min(int.widen(code_at(codes, base + k)), null)
                     let state: u64 = int.widen(states[at])
                     yes |= (state & 1) << k
                     sure |= ((state >> 1) & 1) << k

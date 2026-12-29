@@ -110,7 +110,7 @@ fn put_known(m: NullMask, rows: View[List[u32]], mut known: List[u64]) {
     let n = list.len(rows)
     for i in 0u64 .. word_count(n) {
         if m.nulls == 0 && n - i * 64 >= 64 {
-            list.push(mut known, ~code_bits(rows, i * 64, NONE))
+            list.push(mut known, ~code_bits32(rows, i * 64, NONE))
             continue
         }
         let mut word = 0u64
@@ -128,10 +128,58 @@ fn put_known(m: NullMask, rows: View[List[u32]], mut known: List[u64]) {
 fn inner_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
     let mut at: List[u32] = list.with_capacity(hi - lo)
     match b.data {
-        Coded(codes, _, _) => match rows {
-            All(_) => list.append(mut at, list.slice(codes, lo, hi)),
-            Listed(rs) => for r in list.slice(rs, lo, hi) {
-                list.push(mut at, codes[int.widen(r)])
+        Coded(codes, _, _) => match codes {
+            Codes8(xs) => match rows {
+                All(_) => for c in list.slice(xs, lo, hi) {
+                    list.push(
+                        mut at,
+                        if c == NONE8 {
+                            NONE
+                        } else {
+                            int.widen(c)
+                        },
+                    )
+                },
+                Listed(rs) => for r in list.slice(rs, lo, hi) {
+                    let c = xs[int.widen(r)]
+                    list.push(
+                        mut at,
+                        if c == NONE8 {
+                            NONE
+                        } else {
+                            int.widen(c)
+                        },
+                    )
+                },
+            },
+            Codes16(xs) => match rows {
+                All(_) => for c in list.slice(xs, lo, hi) {
+                    list.push(
+                        mut at,
+                        if c == NONE16 {
+                            NONE
+                        } else {
+                            int.widen(c)
+                        },
+                    )
+                },
+                Listed(rs) => for r in list.slice(rs, lo, hi) {
+                    let c = xs[int.widen(r)]
+                    list.push(
+                        mut at,
+                        if c == NONE16 {
+                            NONE
+                        } else {
+                            int.widen(c)
+                        },
+                    )
+                },
+            },
+            Codes32(xs) => match rows {
+                All(_) => list.append(mut at, list.slice(xs, lo, hi)),
+                Listed(rs) => for r in list.slice(rs, lo, hi) {
+                    list.push(mut at, xs[int.widen(r)])
+                },
             },
         },
         Runs(ends, _) => {

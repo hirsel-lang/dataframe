@@ -273,24 +273,144 @@ fn joined(t: DType, parts: List[Shared[Body]]) -> Shared[Body] {
     }
     let every = shared.new(joined_plain(t, inner))
     let Keys(ids, firsts, ..) = factorize(every, All(size), Exact, false)
-    let mut codes: List[u32] = list.with_capacity(rows)
-    let mut base = 0u64
+    let dict_len = list.len(firsts)
+    let mut any_null = false
     for b in parts {
-        if let Coded(own, entries, _) = b.data {
-            for code in own {
-                list.push(
-                    mut codes,
-                    if code == NONE {
-                        NONE
-                    } else {
-                        ids[base + int.widen(code)]
-                    },
-                )
-            }
-            base += entries.len
+        if b.nulls.nulls != 0 {
+            any_null = true
+            break
         }
     }
-    shared.new(coded(take codes, shared.new(gather(every, firsts)), true))
+    let codes = if dict_len <= 255 {
+        let mut out: List[u8] = list.with_capacity(rows)
+        let mut base = 0u64
+        for b in parts {
+            if let Coded(own, entries, _) = b.data {
+                match own {
+                    Codes8(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE8 {
+                                NONE8
+                            } else {
+                                int.truncate(ids[base + int.widen(code)])
+                            },
+                        )
+                    },
+                    Codes16(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE16 {
+                                NONE8
+                            } else {
+                                int.truncate(ids[base + int.widen(code)])
+                            },
+                        )
+                    },
+                    Codes32(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE {
+                                NONE8
+                            } else {
+                                int.truncate(ids[base + int.widen(code)])
+                            },
+                        )
+                    },
+                }
+                base += entries.len
+            }
+        }
+        Codes8(take out)
+    } else if dict_len <= 65535 {
+        let mut out: List[u16] = list.with_capacity(rows)
+        let mut base = 0u64
+        for b in parts {
+            if let Coded(own, entries, _) = b.data {
+                match own {
+                    Codes8(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE8 {
+                                NONE16
+                            } else {
+                                int.truncate(ids[base + int.widen(code)])
+                            },
+                        )
+                    },
+                    Codes16(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE16 {
+                                NONE16
+                            } else {
+                                int.truncate(ids[base + int.widen(code)])
+                            },
+                        )
+                    },
+                    Codes32(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE {
+                                NONE16
+                            } else {
+                                int.truncate(ids[base + int.widen(code)])
+                            },
+                        )
+                    },
+                }
+                base += entries.len
+            }
+        }
+        Codes16(take out)
+    } else {
+        let mut out: List[u32] = list.with_capacity(rows)
+        let mut base = 0u64
+        for b in parts {
+            if let Coded(own, entries, _) = b.data {
+                match own {
+                    Codes8(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE8 {
+                                NONE
+                            } else {
+                                ids[base + int.widen(code)]
+                            },
+                        )
+                    },
+                    Codes16(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE16 {
+                                NONE
+                            } else {
+                                ids[base + int.widen(code)]
+                            },
+                        )
+                    },
+                    Codes32(xs) => for code in xs {
+                        list.push(
+                            mut out,
+                            if code == NONE {
+                                NONE
+                            } else {
+                                ids[base + int.widen(code)]
+                            },
+                        )
+                    },
+                }
+                base += entries.len
+            }
+        }
+        Codes32(take out)
+    }
+    let entries = shared.new(gather(every, firsts))
+    if !any_null {
+        shared.new(coded_with_nulls(take codes, take entries, true, mask_all_valid(rows)))
+    } else {
+        shared.new(coded_from(take codes, take entries, true))
+    }
 }
 
 fn read_spans(
@@ -451,7 +571,7 @@ pub fn parquet_columns(f: Frame) -> List[parquet.Column] {
 /// Plain values of ascending `rows`.
 fn plain_rows(b: Body, rows: List[u32]) -> Body {
     match b.data {
-        Coded(codes, entries, _) => gather(entries, pick(codes, rows, NONE)),
+        Coded(codes, entries, _) => gather(entries, decode_codes(gather_codes(codes, rows))),
         Runs(ends, values) => {
             let mut runs: List[u32] = list.with_capacity(list.len(rows))
             let mut run = 0u64

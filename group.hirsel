@@ -129,7 +129,7 @@ fn positive_zeros(take b: Body) -> Body {
         return take b
     }
     let mut plain = match b.data {
-        Coded(codes, inner, _) => gather(inner, codes),
+        Coded(codes, inner, _) => gather(inner, decode_codes(codes)),
         Flags(..)
             | I32s(..)
             | I64s(..)
@@ -185,47 +185,389 @@ fn add_word(mut t: Total, f: Family, w: u64) noalloc {
     }
 }
 
-/// Adds `times` copies of an integer.
-fn add_copies(mut t: Total, f: Family, w: u64, times: u64) noalloc {
-    t.seen += times
-    t.low += (w & 0xffffffff) * times
-    t.high = if f == Signed {
-        t.high + (signed_of(w) >> 32) * signed_of(times)
-    } else {
-        int.saturating_add(t.high, int.saturating_mul(signed_of(w >> 32), signed_of(times)))
-    }
+fn total_from_i64(s: i64, seen: u64) -> Total noalloc {
+    let w = bits_of(s)
+    Total(low: w & 0xffffffff, high: s >> 32, real: 0.0, seen)
 }
 
-/// How many rows have each code. The last count is of nulls.
-fn code_counts(codes: List[u32], entries: u64) -> List[u64] {
-    let n = list.len(codes)
-    let null: u32 = int.narrow(entries)
-    // Rows often repeat a code, so eight equal codes count at once, and two tables keep the
-    // additions of other neighbours apart.
-    let mut even: List[u64] = list.filled(entries + 1, 0u64)
-    let mut odd: List[u64] = list.filled(entries + 1, 0u64)
+fn total_from_u64(s: u64, seen: u64) -> Total noalloc {
+    Total(low: s & 0xffffffff, high: signed_of(s >> 32), real: 0.0, seen)
+}
+
+/// Sums plain `i32`s without nulls in 8-wide SIMD. Exact for up to `MAX_ROWS` rows.
+fn sum_plain_i32(xs: List[i32]) -> i64 noalloc {
+    let n = list.len(xs)
+    let mut acc0: Simd[i64, 4] = simd.splat(0i64)
+    let mut acc1: Simd[i64, 4] = simd.splat(0i64)
+    let limit = if n >= 8 {
+        n - 7
+    } else {
+        0
+    }
     let mut i = 0u64
-    while n - i >= 8 {
-        let first = codes[i]
-        let v: Simd[u32, 8] = list.lanes(codes, i)
-        if simd.bitmask(simd.eq(v, simd.splat(first))) == 0xff {
-            even[int.widen(order.min(first, null))] += 8
-        } else {
-            for k in 0u64 .. 4 {
-                even[int.widen(order.min(codes[i + k * 2], null))] += 1
-                odd[int.widen(order.min(codes[i + k * 2 + 1], null))] += 1
-            }
-        }
+    while i < limit {
+        let v: Simd[i32, 8] = list.lanes(xs, i)
+        let s: Simd[i32, 8] = v >> 31
+        let lo: Simd[i64, 4] = simd.cast(simd.shuffle(v, s, [0, 8, 1, 9, 4, 12, 5, 13]))
+        let hi: Simd[i64, 4] = simd.cast(simd.shuffle(v, s, [2, 10, 3, 11, 6, 14, 7, 15]))
+        acc0 = simd.wrapping_add(acc0, lo)
+        acc1 = simd.wrapping_add(acc1, hi)
         i += 8
     }
+    let both = simd.wrapping_add(acc0, acc1)
+    let mut lanes: Inline[i64, 4] = [0i64; 4]
+    inline.set_lanes(mut lanes, 0, both)
+    let mut sum = int.wrapping_add(
+        int.wrapping_add(lanes[0], lanes[1]),
+        int.wrapping_add(lanes[2], lanes[3]),
+    )
     while i < n {
-        even[int.widen(order.min(codes[i], null))] += 1
+        sum = int.wrapping_add(sum, int.widen(xs[i]))
         i += 1
     }
-    for k in 0u64 .. entries + 1 {
-        even[k] += odd[k]
+    sum
+}
+
+/// Sums plain `u32`s without nulls in 8-wide SIMD. Exact in `u64` for up to `MAX_ROWS` rows.
+fn sum_plain_u32(xs: List[u32]) -> u64 noalloc {
+    let n = list.len(xs)
+    let zero: Simd[u32, 8] = simd.splat(0u32)
+    let mut acc0: Simd[u64, 4] = simd.splat(0u64)
+    let mut acc1: Simd[u64, 4] = simd.splat(0u64)
+    let limit = if n >= 8 {
+        n - 7
+    } else {
+        0
     }
-    take even
+    let mut i = 0u64
+    while i < limit {
+        let v: Simd[u32, 8] = list.lanes(xs, i)
+        let lo: Simd[u64, 4] = simd.cast(simd.shuffle(v, zero, [0, 8, 1, 9, 4, 12, 5, 13]))
+        let hi: Simd[u64, 4] = simd.cast(simd.shuffle(v, zero, [2, 10, 3, 11, 6, 14, 7, 15]))
+        acc0 = simd.wrapping_add(acc0, lo)
+        acc1 = simd.wrapping_add(acc1, hi)
+        i += 8
+    }
+    let both = simd.wrapping_add(acc0, acc1)
+    let mut lanes: Inline[u64, 4] = [0u64; 4]
+    inline.set_lanes(mut lanes, 0, both)
+    let mut sum = int.wrapping_add(
+        int.wrapping_add(lanes[0], lanes[1]),
+        int.wrapping_add(lanes[2], lanes[3]),
+    )
+    while i < n {
+        sum = int.wrapping_add(sum, int.widen(xs[i]))
+        i += 1
+    }
+    sum
+}
+
+/// Sums plain `f64`s in 4-wide SIMD, skipping null words via `m`.
+fn sum_plain_f64(xs: List[f64], m: NullMask) -> Total noalloc {
+    let n = list.len(xs)
+    if m.nulls == 0 {
+        let mut a0: Simd[f64, 4] = simd.splat(0.0f64)
+        let mut a1: Simd[f64, 4] = simd.splat(0.0f64)
+        let limit = if n >= 8 {
+            n - 7
+        } else {
+            0
+        }
+        let mut i = 0u64
+        while i < limit {
+            let v0: Simd[f64, 4] = list.lanes(xs, i)
+            let v1: Simd[f64, 4] = list.lanes(xs, i + 4)
+            a0 = simd.add(a0, v0)
+            a1 = simd.add(a1, v1)
+            i += 8
+        }
+        let mut total = simd.sum(simd.add(a0, a1))
+        while i < n {
+            total = total + xs[i]
+            i += 1
+        }
+        return Total(low: 0, high: 0, real: total, seen: n)
+    }
+    let mut a0: Simd[f64, 4] = simd.splat(0.0f64)
+    let mut total = 0.0f64
+    let words = view m.words
+    for w in 0u64 .. list.len(words) {
+        let mut bits = words[w]
+        if bits == 0 {
+            continue
+        }
+        let base = w * 64
+        if bits == int.U64_MAX && n - base >= 64 {
+            let mut k = 0u64
+            while k < 64 {
+                let v: Simd[f64, 4] = list.lanes(xs, base + k)
+                a0 = simd.add(a0, v)
+                k += 4
+            }
+            continue
+        }
+        while bits != 0 {
+            total = total + xs[base + int.widen(int.trailing_zeros(bits))]
+            bits &= bits - 1
+        }
+    }
+    Total(low: 0, high: 0, real: total + simd.sum(a0), seen: n - m.nulls)
+}
+
+/// Marks words `0 .. words` where bytes in `codes[base ..]` differ from `c0`, returning OR of all.
+fn scan_u8_diff_chunk(
+    codes: List[u8],
+    base: u64,
+    words: u64,
+    c0: u8,
+    mut diffs: List[u64],
+) -> u64 noalloc {
+    let target: Simd[u8, 32] = simd.splat(c0)
+    let mut any = 0u64
+    let mut w = 0u64
+    while w < words {
+        let at = base + w * 64
+        let v0: Simd[u8, 32] = list.lanes(codes, at)
+        let v1: Simd[u8, 32] = list.lanes(codes, at + 32)
+        let d = (simd.bitmask(simd.eq(v0, target)) | (simd.bitmask(simd.eq(v1, target)) << 32))
+            ^ int.U64_MAX
+        diffs[w] = d
+        any |= d
+        w += 1
+    }
+    any
+}
+
+fn sum_coded8_i32_dense(codes: List[u8], lut: List[i32]) -> i64 noalloc {
+    let n = list.len(codes)
+    let mut s0 = 0i64
+    let mut s1 = 0i64
+    let mut s2 = 0i64
+    let mut s3 = 0i64
+    let limit = if n >= 4 {
+        n - 3
+    } else {
+        0
+    }
+    let mut i = 0u64
+    while i < limit {
+        s0 = int.wrapping_add(s0, int.widen(lut[int.widen(codes[i])]))
+        s1 = int.wrapping_add(s1, int.widen(lut[int.widen(codes[i + 1])]))
+        s2 = int.wrapping_add(s2, int.widen(lut[int.widen(codes[i + 2])]))
+        s3 = int.wrapping_add(s3, int.widen(lut[int.widen(codes[i + 3])]))
+        i += 4
+    }
+    let mut sum = int.wrapping_add(int.wrapping_add(s0, s1), int.wrapping_add(s2, s3))
+    while i < n {
+        sum = int.wrapping_add(sum, int.widen(lut[int.widen(codes[i])]))
+        i += 1
+    }
+    sum
+}
+
+fn sum_coded8_i32_nonnull(codes: List[u8], xs: List[i32]) -> i64 {
+    let n = list.len(codes)
+    if n == 0 {
+        return 0
+    }
+    let mut lut: List[i32] = list.filled(256, 0i32)
+    for k in 0u64 .. list.len(xs) {
+        lut[k] = xs[k]
+    }
+    let c0 = codes[0]
+    let probe = order.min(n, 4096)
+    let mut diff_count = 0u64
+    for i in 0u64 .. probe {
+        if codes[i] != c0 {
+            diff_count += 1
+        }
+    }
+    if n < 4096 || diff_count * 4 > probe {
+        return sum_coded8_i32_dense(codes, lut)
+    }
+    let v0: i64 = int.widen(lut[int.widen(c0)])
+    let mut delta: List[i64] = list.filled(256, 0i64)
+    for k in 0u64 .. 256 {
+        delta[k] = int.wrapping_sub(int.widen(lut[k]), v0)
+    }
+    let mut sum = int.wrapping_mul(v0, signed_of(n))
+    let mut diffs: List[u64] = list.filled(64, 0u64)
+    let full = n / 64
+    let mut w = 0u64
+    while w < full {
+        let take_w = order.min(64, full - w)
+        let base = w * 64
+        if scan_u8_diff_chunk(codes, base, take_w, c0, mut diffs) != 0 {
+            for k in 0u64 .. take_w {
+                let mut d = diffs[k]
+                let row_base = base + k * 64
+                while d != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(d))
+                    sum = int.wrapping_add(sum, delta[int.widen(codes[row_base + bit])])
+                    d &= d - 1
+                }
+            }
+        }
+        w += take_w
+    }
+    for i in full * 64 .. n {
+        let c = codes[i]
+        if c != c0 {
+            sum = int.wrapping_add(sum, delta[int.widen(c)])
+        }
+    }
+    sum
+}
+
+fn sum_coded16_i32_lut(codes: List[u16], lut: List[i32]) -> i64 noalloc {
+    let n = list.len(codes)
+    let mut s0 = 0i64
+    let mut s1 = 0i64
+    let mut s2 = 0i64
+    let mut s3 = 0i64
+    let limit = if n >= 4 {
+        n - 3
+    } else {
+        0
+    }
+    let mut i = 0u64
+    while i < limit {
+        s0 = int.wrapping_add(s0, int.widen(lut[int.widen(codes[i])]))
+        s1 = int.wrapping_add(s1, int.widen(lut[int.widen(codes[i + 1])]))
+        s2 = int.wrapping_add(s2, int.widen(lut[int.widen(codes[i + 2])]))
+        s3 = int.wrapping_add(s3, int.widen(lut[int.widen(codes[i + 3])]))
+        i += 4
+    }
+    let mut sum = int.wrapping_add(int.wrapping_add(s0, s1), int.wrapping_add(s2, s3))
+    while i < n {
+        sum = int.wrapping_add(sum, int.widen(lut[int.widen(codes[i])]))
+        i += 1
+    }
+    sum
+}
+
+fn sum_coded16_i32_nonnull(codes: List[u16], xs: List[i32]) -> i64 {
+    let n = list.len(codes)
+    if n >= 65536 {
+        let mut lut: List[i32] = list.filled(65536, 0i32)
+        for k in 0u64 .. list.len(xs) {
+            lut[k] = xs[k]
+        }
+        return sum_coded16_i32_lut(codes, lut)
+    }
+    let mut sum = 0i64
+    for c in codes {
+        sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+    }
+    sum
+}
+
+fn sum_coded32_i32_nonnull(codes: List[u32], xs: List[i32]) -> i64 noalloc {
+    let n = list.len(codes)
+    let mut s0 = 0i64
+    let mut s1 = 0i64
+    let mut s2 = 0i64
+    let mut s3 = 0i64
+    let limit = if n >= 4 {
+        n - 3
+    } else {
+        0
+    }
+    let mut i = 0u64
+    while i < limit {
+        s0 = int.wrapping_add(s0, int.widen(xs[int.widen(codes[i])]))
+        s1 = int.wrapping_add(s1, int.widen(xs[int.widen(codes[i + 1])]))
+        s2 = int.wrapping_add(s2, int.widen(xs[int.widen(codes[i + 2])]))
+        s3 = int.wrapping_add(s3, int.widen(xs[int.widen(codes[i + 3])]))
+        i += 4
+    }
+    let mut sum = int.wrapping_add(int.wrapping_add(s0, s1), int.wrapping_add(s2, s3))
+    while i < n {
+        sum = int.wrapping_add(sum, int.widen(xs[int.widen(codes[i])]))
+        i += 1
+    }
+    sum
+}
+
+fn sum_coded_i32(codes: Codes, xs: List[i32], has_null: bool) -> Total {
+    if !has_null {
+        let sum = match codes {
+            Codes8(cs) => sum_coded8_i32_nonnull(cs, xs),
+            Codes16(cs) => sum_coded16_i32_nonnull(cs, xs),
+            Codes32(cs) => sum_coded32_i32_nonnull(cs, xs),
+        }
+        return total_from_i64(sum, codes_len(codes))
+    }
+    let mut sum = 0i64
+    let mut seen = 0u64
+    match codes {
+        Codes8(cs) => for c in cs {
+            if c != NONE8 {
+                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+                seen += 1
+            }
+        },
+        Codes16(cs) => for c in cs {
+            if c != NONE16 {
+                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+                seen += 1
+            }
+        },
+        Codes32(cs) => for c in cs {
+            if c != NONE {
+                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+                seen += 1
+            }
+        },
+    }
+    total_from_i64(sum, seen)
+}
+
+fn sum_coded_u32(codes: Codes, xs: List[u32], has_null: bool) -> Total noalloc {
+    let mut sum = 0u64
+    let mut seen = 0u64
+    match codes {
+        Codes8(cs) => if !has_null {
+            for c in cs {
+                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+            }
+            return total_from_u64(sum, list.len(cs))
+        } else {
+            for c in cs {
+                if c != NONE8 {
+                    sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+                    seen += 1
+                }
+            }
+        },
+        Codes16(cs) => if !has_null {
+            for c in cs {
+                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+            }
+            return total_from_u64(sum, list.len(cs))
+        } else {
+            for c in cs {
+                if c != NONE16 {
+                    sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+                    seen += 1
+                }
+            }
+        },
+        Codes32(cs) => if !has_null {
+            for c in cs {
+                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+            }
+            return total_from_u64(sum, list.len(cs))
+        } else {
+            for c in cs {
+                if c != NONE {
+                    sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
+                    seen += 1
+                }
+            }
+        },
+    }
+    total_from_u64(sum, seen)
 }
 
 /// The integers of a whole block that has no nulls.
@@ -261,26 +603,53 @@ fn totals(b: Body, rows: Rows, groups: Groups) -> List[Total] {
     let mut out: List[Total] = list.filled(groups.count, Total(low: 0, high: 0, real: 0.0, seen: 0))
     let f = family(b.dtype)
     let n = row_total(rows)
-    let mut w: List[u64] = list.with_capacity(BLOCK)
-    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
     let whole = groups.whole
-    if let (Coded(codes, inner, _), All(_)) = (view b.data, view rows) {
-        if whole && f != Real && inner.len <= n / 4 {
-            let times = code_counts(codes, inner.len)
-            let mut t = out[0]
-            let mut lo = 0u64
-            while lo < inner.len {
-                let hi = order.min(lo + BLOCK, inner.len)
-                load(inner, All(inner.len), lo, hi, mut w, mut known)
-                for i in 0u64 .. hi - lo {
-                    add_copies(mut t, f, w[i], times[lo + i])
-                }
-                lo = hi
+    if whole {
+        if let All(_) = view rows {
+            match b.data {
+                I32s(xs) if b.nulls.nulls == 0 => {
+                    out[0] = total_from_i64(sum_plain_i32(xs), n)
+                    return take out
+                },
+                U32s(xs) if b.nulls.nulls == 0 => {
+                    out[0] = total_from_u64(sum_plain_u32(xs), n)
+                    return take out
+                },
+                F64s(xs) => {
+                    out[0] = sum_plain_f64(xs, b.nulls)
+                    return take out
+                },
+                Coded(codes, inner, _) => match inner.data {
+                    I32s(xs) => {
+                        out[0] = sum_coded_i32(codes, xs, b.nulls.nulls != 0)
+                        return take out
+                    },
+                    U32s(xs) => {
+                        out[0] = sum_coded_u32(codes, xs, b.nulls.nulls != 0)
+                        return take out
+                    },
+                    Flags(..)
+                        | I64s(..)
+                        | U64s(..)
+                        | F32s(..)
+                        | F64s(..)
+                        | Vars(..)
+                        | Coded(..)
+                        | Runs(..) => {},
+                },
+                Flags(..)
+                    | I32s(..)
+                    | I64s(..)
+                    | U32s(..)
+                    | U64s(..)
+                    | F32s(..)
+                    | Vars(..)
+                    | Runs(..) => {},
             }
-            out[0] = t
-            return take out
         }
     }
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
     let mut lo = 0u64
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
