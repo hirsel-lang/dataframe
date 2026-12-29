@@ -128,59 +128,8 @@ fn put_known(m: NullMask, rows: View[List[u32]], mut known: List[u64]) {
 fn inner_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
     let mut at: List[u32] = list.with_capacity(hi - lo)
     match b.data {
-        Coded(codes, _, _) => match codes {
-            Codes8(xs) => match rows {
-                All(_) => for c in list.slice(xs, lo, hi) {
-                    list.push(
-                        mut at,
-                        if c == NONE8 {
-                            NONE
-                        } else {
-                            int.widen(c)
-                        },
-                    )
-                },
-                Listed(rs) => for r in list.slice(rs, lo, hi) {
-                    let c = xs[int.widen(r)]
-                    list.push(
-                        mut at,
-                        if c == NONE8 {
-                            NONE
-                        } else {
-                            int.widen(c)
-                        },
-                    )
-                },
-            },
-            Codes16(xs) => match rows {
-                All(_) => for c in list.slice(xs, lo, hi) {
-                    list.push(
-                        mut at,
-                        if c == NONE16 {
-                            NONE
-                        } else {
-                            int.widen(c)
-                        },
-                    )
-                },
-                Listed(rs) => for r in list.slice(rs, lo, hi) {
-                    let c = xs[int.widen(r)]
-                    list.push(
-                        mut at,
-                        if c == NONE16 {
-                            NONE
-                        } else {
-                            int.widen(c)
-                        },
-                    )
-                },
-            },
-            Codes32(xs) => match rows {
-                All(_) => list.append(mut at, list.slice(xs, lo, hi)),
-                Listed(rs) => for r in list.slice(rs, lo, hi) {
-                    list.push(mut at, xs[int.widen(r)])
-                },
-            },
+        Coded(codes, _, _) => for i in lo .. hi {
+            list.push(mut at, code_at(codes, row_at(rows, i)))
         },
         Runs(ends, _) => {
             let mut run = 0u64
@@ -508,12 +457,13 @@ fn direct_table(src: Source, rows: Rows) -> Option[Table] {
     Some(Direct(low, list.filled(high - low + 1, NONE)))
 }
 
-fn i64_bounds_all(xs: List[i64], n: u64) -> (i64, i64) noalloc {
-    let mut lo = xs[0]
+fn i64_bounds(xs: List[i64], rows: Rows) -> (i64, i64) noalloc {
+    let n = row_total(rows)
+    let mut lo = xs[int.widen(row_at(rows, 0))]
     let mut hi = lo
     let mut i = 1u64
     while i < n {
-        let v = xs[i]
+        let v = xs[int.widen(row_at(rows, i))]
         if v < lo {
             lo = v
         }
@@ -525,62 +475,20 @@ fn i64_bounds_all(xs: List[i64], n: u64) -> (i64, i64) noalloc {
     (lo, hi)
 }
 
-fn i64_bounds_listed(xs: List[i64], rs: List[u32]) -> (i64, i64) noalloc {
-    let n = list.len(rs)
-    let mut lo = xs[int.widen(rs[0])]
-    let mut hi = lo
-    let mut i = 1u64
-    while i < n {
-        let v = xs[int.widen(rs[i])]
-        if v < lo {
-            lo = v
-        }
-        if v > hi {
-            hi = v
-        }
-        i += 1
-    }
-    (lo, hi)
-}
-
-fn fill_factorize_i64_all(
+fn fill_factorize_i64(
     xs: List[i64],
-    n: u64,
+    rows: Rows,
     base: u64,
     mut by_value: List[u32],
     mut ids: List[u32],
     mut firsts: List[u32],
 ) -> u64 noalloc {
+    let n = row_total(rows)
     let mut count = 0u64
     let mut i = 0u64
     while i < n {
-        let at = int.wrapping_sub(bits_of(xs[i]), base)
-        let mut id = by_value[at]
-        if id == NONE {
-            id = int.narrow(count)
-            by_value[at] = id
-            firsts[count] = int.narrow(i)
-            count += 1
-        }
-        ids[i] = id
-        i += 1
-    }
-    count
-}
-
-fn fill_factorize_i64_listed(
-    xs: List[i64],
-    rs: List[u32],
-    base: u64,
-    mut by_value: List[u32],
-    mut ids: List[u32],
-    mut firsts: List[u32],
-) -> u64 noalloc {
-    let n = list.len(rs)
-    let mut count = 0u64
-    let mut i = 0u64
-    while i < n {
-        let at = int.wrapping_sub(bits_of(xs[int.widen(rs[i])]), base)
+        let row = row_at(rows, i)
+        let at = int.wrapping_sub(bits_of(xs[int.widen(row)]), base)
         let mut id = by_value[at]
         if id == NONE {
             id = int.narrow(count)
@@ -603,10 +511,7 @@ fn factorize_i64_direct(xs: List[i64], rows: Rows) -> Option[Keys] {
             firsts: list.new(),
         ))
     }
-    let (lo, hi) = match rows {
-        All(m) => i64_bounds_all(xs, m),
-        Listed(rs) => i64_bounds_listed(xs, rs),
-    }
+    let (lo, hi) = i64_bounds(xs, rows)
     let base = bits_of(lo)
     let span = int.wrapping_sub(bits_of(hi), base)
     let widest = order.max(n * 4, order.min(n * 16, 1 << 24)) + BLOCK
@@ -616,10 +521,7 @@ fn factorize_i64_direct(xs: List[i64], rows: Rows) -> Option[Keys] {
     let mut by_value: List[u32] = list.filled(span + 1, NONE)
     let mut ids: List[u32] = list.filled(n, 0u32)
     let mut firsts: List[u32] = list.filled(order.min(n, span + 1), 0u32)
-    let count = match rows {
-        All(m) => fill_factorize_i64_all(xs, m, base, mut by_value, mut ids, mut firsts),
-        Listed(rs) => fill_factorize_i64_listed(xs, rs, base, mut by_value, mut ids, mut firsts),
-    }
+    let count = fill_factorize_i64(xs, rows, base, mut by_value, mut ids, mut firsts)
     list.truncate(mut firsts, count)
     Some(Keys(
         index: Index(table: Direct(base ^ SIGN, take by_value), count, null_id: NONE),
@@ -628,36 +530,18 @@ fn factorize_i64_direct(xs: List[i64], rows: Rows) -> Option[Keys] {
     ))
 }
 
-fn find_i64_direct_all(
+fn find_i64_direct(
     xs: List[i64],
-    n: u64,
+    rows: Rows,
     base: u64,
     by_value: List[u32],
     mut out: List[u32],
 ) noalloc {
+    let n = row_total(rows)
     let size = list.len(by_value)
     let mut i = 0u64
     while i < n {
-        let at = int.wrapping_sub(bits_of(xs[i]), base)
-        if at < size {
-            out[i] = by_value[at]
-        }
-        i += 1
-    }
-}
-
-fn find_i64_direct_listed(
-    xs: List[i64],
-    rs: List[u32],
-    base: u64,
-    by_value: List[u32],
-    mut out: List[u32],
-) noalloc {
-    let n = list.len(rs)
-    let size = list.len(by_value)
-    let mut i = 0u64
-    while i < n {
-        let at = int.wrapping_sub(bits_of(xs[int.widen(rs[i])]), base)
+        let at = int.wrapping_sub(bits_of(xs[int.widen(row_at(rows, i))]), base)
         if at < size {
             out[i] = by_value[at]
         }
@@ -1204,10 +1088,7 @@ fn find_values(index: Index, b: Shared[Body], rows: Rows) -> List[u32] {
                 if let I64s(xs) = view b.data {
                     let n = row_total(rows)
                     let mut ids: List[u32] = list.filled(n, NONE)
-                    match rows {
-                        All(m) => find_i64_direct_all(xs, m, low ^ SIGN, by_value, mut ids),
-                        Listed(rs) => find_i64_direct_listed(xs, rs, low ^ SIGN, by_value, mut ids),
-                    }
+                    find_i64_direct(xs, rows, low ^ SIGN, by_value, mut ids)
                     return take ids
                 }
             }

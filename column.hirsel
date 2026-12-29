@@ -284,68 +284,43 @@ fn gather_codes(cs: Codes, rows: List[u32]) -> Codes {
     }
 }
 
-fn fill_mask_codes8(codes: List[u8], mut words: List[u64], full_words: u64) -> u64 noalloc {
+fn null_bits8(codes: List[u8], at: u64) -> u64 noalloc {
     let none: Simd[u8, 32] = simd.splat(NONE8)
-    let mut valid = 0u64
-    let mut w = 0u64
-    while w < full_words {
-        let base = w * 64
-        let v0: Simd[u8, 32] = list.lanes(codes, base)
-        let v1: Simd[u8, 32] = list.lanes(codes, base + 32)
-        let word = (simd.bitmask(simd.eq(v0, none)) | (simd.bitmask(simd.eq(v1, none)) << 32))
-            ^ int.U64_MAX
-        words[w] = word
-        valid += int.widen(int.count_ones(word))
-        w += 1
-    }
-    valid
+    let v0: Simd[u8, 32] = list.lanes(codes, at)
+    let v1: Simd[u8, 32] = list.lanes(codes, at + 32)
+    simd.bitmask(simd.eq(v0, none)) | (simd.bitmask(simd.eq(v1, none)) << 32)
 }
 
-fn fill_mask_codes16(codes: List[u16], mut words: List[u64], full_words: u64) -> u64 noalloc {
+fn null_bits16(codes: List[u16], at: u64) -> u64 noalloc {
     let none: Simd[u16, 16] = simd.splat(NONE16)
-    let mut valid = 0u64
-    let mut w = 0u64
-    while w < full_words {
-        let base = w * 64
-        let v0: Simd[u16, 16] = list.lanes(codes, base)
-        let v1: Simd[u16, 16] = list.lanes(codes, base + 16)
-        let v2: Simd[u16, 16] = list.lanes(codes, base + 32)
-        let v3: Simd[u16, 16] = list.lanes(codes, base + 48)
-        let null = simd.bitmask(simd.eq(v0, none))
-            | (simd.bitmask(simd.eq(v1, none)) << 16)
-            | (simd.bitmask(simd.eq(v2, none)) << 32)
-            | (simd.bitmask(simd.eq(v3, none)) << 48)
-        let word = null ^ int.U64_MAX
-        words[w] = word
-        valid += int.widen(int.count_ones(word))
-        w += 1
+    let mut bits = 0u64
+    for part in 0u64 .. 4 {
+        let v: Simd[u16, 16] = list.lanes(codes, at + part * 16)
+        bits |= simd.bitmask(simd.eq(v, none)) << (part * 16)
     }
-    valid
+    bits
 }
 
-fn fill_mask_codes32(codes: List[u32], mut words: List[u64], full_words: u64) -> u64 noalloc {
+fn null_bits32(codes: List[u32], at: u64) -> u64 noalloc {
     let none: Simd[u32, 8] = simd.splat(NONE)
+    let mut bits = 0u64
+    for part in 0u64 .. 8 {
+        let v: Simd[u32, 8] = list.lanes(codes, at + part * 8)
+        bits |= simd.bitmask(simd.eq(v, none)) << (part * 8)
+    }
+    bits
+}
+
+fn fill_mask_codes[T: integer](
+    codes: List[T],
+    mut words: List[u64],
+    full_words: u64,
+    bits: fn(List[T], u64) -> u64 noalloc,
+) -> u64 noalloc {
     let mut valid = 0u64
     let mut w = 0u64
     while w < full_words {
-        let base = w * 64
-        let v0: Simd[u32, 8] = list.lanes(codes, base)
-        let v1: Simd[u32, 8] = list.lanes(codes, base + 8)
-        let v2: Simd[u32, 8] = list.lanes(codes, base + 16)
-        let v3: Simd[u32, 8] = list.lanes(codes, base + 24)
-        let v4: Simd[u32, 8] = list.lanes(codes, base + 32)
-        let v5: Simd[u32, 8] = list.lanes(codes, base + 40)
-        let v6: Simd[u32, 8] = list.lanes(codes, base + 48)
-        let v7: Simd[u32, 8] = list.lanes(codes, base + 56)
-        let null = simd.bitmask(simd.eq(v0, none))
-            | (simd.bitmask(simd.eq(v1, none)) << 8)
-            | (simd.bitmask(simd.eq(v2, none)) << 16)
-            | (simd.bitmask(simd.eq(v3, none)) << 24)
-            | (simd.bitmask(simd.eq(v4, none)) << 32)
-            | (simd.bitmask(simd.eq(v5, none)) << 40)
-            | (simd.bitmask(simd.eq(v6, none)) << 48)
-            | (simd.bitmask(simd.eq(v7, none)) << 56)
-        let word = null ^ int.U64_MAX
+        let word = bits(codes, w * 64) ^ int.U64_MAX
         words[w] = word
         valid += int.widen(int.count_ones(word))
         w += 1
@@ -353,16 +328,20 @@ fn fill_mask_codes32(codes: List[u32], mut words: List[u64], full_words: u64) ->
     valid
 }
 
-fn mask_from_codes32(codes: List[u32]) -> NullMask {
+fn mask_from_codes_t[T: integer](
+    codes: List[T],
+    none: T,
+    bits: fn(List[T], u64) -> u64 noalloc,
+) -> NullMask {
     let n = list.len(codes)
     let full = n / 64
     let mut words: List[u64] = list.filled(word_count(n), 0u64)
-    let mut valid = fill_mask_codes32(codes, mut words, full)
+    let mut valid = fill_mask_codes(codes, mut words, full, bits)
     let at = full * 64
     if at < n {
         let mut word = 0u64
         for i in at .. n {
-            if codes[i] != NONE {
+            if codes[i] != none {
                 word |= 1 << (i - at)
             }
         }
@@ -374,43 +353,9 @@ fn mask_from_codes32(codes: List[u32]) -> NullMask {
 
 fn mask_from_codes(cs: Codes) -> NullMask {
     match cs {
-        Codes8(codes) => {
-            let n = list.len(codes)
-            let full = n / 64
-            let mut words: List[u64] = list.filled(word_count(n), 0u64)
-            let mut valid = fill_mask_codes8(codes, mut words, full)
-            let at = full * 64
-            if at < n {
-                let mut word = 0u64
-                for i in at .. n {
-                    if codes[i] != NONE8 {
-                        word |= 1 << (i - at)
-                    }
-                }
-                words[full] = word
-                valid += int.widen(int.count_ones(word))
-            }
-            mask_from_counted_words(take words, n, valid)
-        },
-        Codes16(codes) => {
-            let n = list.len(codes)
-            let full = n / 64
-            let mut words: List[u64] = list.filled(word_count(n), 0u64)
-            let mut valid = fill_mask_codes16(codes, mut words, full)
-            let at = full * 64
-            if at < n {
-                let mut word = 0u64
-                for i in at .. n {
-                    if codes[i] != NONE16 {
-                        word |= 1 << (i - at)
-                    }
-                }
-                words[full] = word
-                valid += int.widen(int.count_ones(word))
-            }
-            mask_from_counted_words(take words, n, valid)
-        },
-        Codes32(codes) => mask_from_codes32(codes),
+        Codes8(codes) => mask_from_codes_t(codes, NONE8, null_bits8),
+        Codes16(codes) => mask_from_codes_t(codes, NONE16, null_bits16),
+        Codes32(codes) => mask_from_codes_t(codes, NONE, null_bits32),
     }
 }
 
@@ -663,7 +608,7 @@ fn pick[T: plain](xs: List[T], rows: List[u32], absent: T) -> List[T] {
 
 fn pick_mask(m: NullMask, rows: List[u32]) -> NullMask {
     if m.nulls == 0 {
-        return mask_from_codes32(rows)
+        return mask_from_codes_t(rows, NONE, null_bits32)
     }
     let n = list.len(rows)
     let mut words: List[u64] = list.with_capacity(word_count(n))

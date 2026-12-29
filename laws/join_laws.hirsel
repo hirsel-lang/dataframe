@@ -94,10 +94,16 @@ fn join_gen() -> std.prop.Gen[JoinCase] {
         fn(mut s: std.prop.Source) -> JoinCase {
             let left = std.prop.draw(mut s, sample_gen())
             let right = std.prop.draw(mut s, sample_gen())
-            let mut keys: List[u64] = [std.prop.below(mut s, 4)]
-            for c in 0u64 .. 4 {
-                if c != keys[0] && std.prop.weighted(mut s, 1, 3) {
-                    list.push(mut keys, c)
+            let mut keys: List[u64] = if left.rows >= 65535 || right.rows >= 65535 {
+                [1]
+            } else {
+                [std.prop.below(mut s, 4)]
+            }
+            if left.rows < 65535 && right.rows < 65535 {
+                for c in 0u64 .. 4 {
+                    if c != keys[0] && std.prop.weighted(mut s, 1, 3) {
+                        list.push(mut keys, c)
+                    }
                 }
             }
             let kind = std.prop.below(mut s, 4)

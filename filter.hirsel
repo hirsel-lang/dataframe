@@ -935,7 +935,6 @@ fn fill_coded16_table(
     valid
 }
 
-/// Truth mask for a top-level dictionary predicate whose reachable entries never overflow.
 fn filter_coded_truth(
     codes: Codes,
     live: NullMask,

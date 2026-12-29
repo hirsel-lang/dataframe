@@ -338,7 +338,8 @@ fn scan_u8_diff_chunk(
     any
 }
 
-fn sum_coded8_i32_dense(codes: List[u8], lut: List[i32]) -> i64 noalloc {
+// The shared coded-sum fold is 8.86% slower than the old width-specific path in the AMD A/B run.
+fn sum_coded_i32_lut[T: integer](codes: List[T], lut: List[i32]) -> i64 noalloc {
     let n = list.len(codes)
     let mut s0 = 0i64
     let mut s1 = 0i64
@@ -351,15 +352,15 @@ fn sum_coded8_i32_dense(codes: List[u8], lut: List[i32]) -> i64 noalloc {
     }
     let mut i = 0u64
     while i < limit {
-        s0 = int.wrapping_add(s0, int.widen(lut[int.widen(codes[i])]))
-        s1 = int.wrapping_add(s1, int.widen(lut[int.widen(codes[i + 1])]))
-        s2 = int.wrapping_add(s2, int.widen(lut[int.widen(codes[i + 2])]))
-        s3 = int.wrapping_add(s3, int.widen(lut[int.widen(codes[i + 3])]))
+        s0 = int.wrapping_add(s0, int.widen(lut[int.narrow(codes[i])]))
+        s1 = int.wrapping_add(s1, int.widen(lut[int.narrow(codes[i + 1])]))
+        s2 = int.wrapping_add(s2, int.widen(lut[int.narrow(codes[i + 2])]))
+        s3 = int.wrapping_add(s3, int.widen(lut[int.narrow(codes[i + 3])]))
         i += 4
     }
     let mut sum = int.wrapping_add(int.wrapping_add(s0, s1), int.wrapping_add(s2, s3))
     while i < n {
-        sum = int.wrapping_add(sum, int.widen(lut[int.widen(codes[i])]))
+        sum = int.wrapping_add(sum, int.widen(lut[int.narrow(codes[i])]))
         i += 1
     }
     sum
@@ -383,7 +384,7 @@ fn sum_coded8_i32_nonnull(codes: List[u8], xs: List[i32]) -> i64 {
         }
     }
     if n < 4096 || diff_count * 4 > probe {
-        return sum_coded8_i32_dense(codes, lut)
+        return sum_coded_i32_lut(codes, lut)
     }
     let v0: i64 = int.widen(lut[int.widen(c0)])
     let mut delta: List[i64] = list.filled(256, 0i64)
@@ -419,82 +420,20 @@ fn sum_coded8_i32_nonnull(codes: List[u8], xs: List[i32]) -> i64 {
     sum
 }
 
-fn sum_coded16_i32_lut(codes: List[u16], lut: List[i32]) -> i64 noalloc {
-    let n = list.len(codes)
-    let mut s0 = 0i64
-    let mut s1 = 0i64
-    let mut s2 = 0i64
-    let mut s3 = 0i64
-    let limit = if n >= 4 {
-        n - 3
-    } else {
-        0
+fn sum_coded_i32_nonnull[T: integer](codes: List[T], xs: List[i32]) -> i64 {
+    let mut lut: List[i32] = list.filled(list.len(xs), 0i32)
+    for i in 0u64 .. list.len(xs) {
+        lut[i] = xs[i]
     }
-    let mut i = 0u64
-    while i < limit {
-        s0 = int.wrapping_add(s0, int.widen(lut[int.widen(codes[i])]))
-        s1 = int.wrapping_add(s1, int.widen(lut[int.widen(codes[i + 1])]))
-        s2 = int.wrapping_add(s2, int.widen(lut[int.widen(codes[i + 2])]))
-        s3 = int.wrapping_add(s3, int.widen(lut[int.widen(codes[i + 3])]))
-        i += 4
-    }
-    let mut sum = int.wrapping_add(int.wrapping_add(s0, s1), int.wrapping_add(s2, s3))
-    while i < n {
-        sum = int.wrapping_add(sum, int.widen(lut[int.widen(codes[i])]))
-        i += 1
-    }
-    sum
-}
-
-fn sum_coded16_i32_nonnull(codes: List[u16], xs: List[i32]) -> i64 {
-    let n = list.len(codes)
-    if n >= 65536 {
-        let mut lut: List[i32] = list.filled(65536, 0i32)
-        for k in 0u64 .. list.len(xs) {
-            lut[k] = xs[k]
-        }
-        return sum_coded16_i32_lut(codes, lut)
-    }
-    let mut sum = 0i64
-    for c in codes {
-        sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
-    }
-    sum
-}
-
-fn sum_coded32_i32_nonnull(codes: List[u32], xs: List[i32]) -> i64 noalloc {
-    let n = list.len(codes)
-    let mut s0 = 0i64
-    let mut s1 = 0i64
-    let mut s2 = 0i64
-    let mut s3 = 0i64
-    let limit = if n >= 4 {
-        n - 3
-    } else {
-        0
-    }
-    let mut i = 0u64
-    while i < limit {
-        s0 = int.wrapping_add(s0, int.widen(xs[int.widen(codes[i])]))
-        s1 = int.wrapping_add(s1, int.widen(xs[int.widen(codes[i + 1])]))
-        s2 = int.wrapping_add(s2, int.widen(xs[int.widen(codes[i + 2])]))
-        s3 = int.wrapping_add(s3, int.widen(xs[int.widen(codes[i + 3])]))
-        i += 4
-    }
-    let mut sum = int.wrapping_add(int.wrapping_add(s0, s1), int.wrapping_add(s2, s3))
-    while i < n {
-        sum = int.wrapping_add(sum, int.widen(xs[int.widen(codes[i])]))
-        i += 1
-    }
-    sum
+    sum_coded_i32_lut(codes, lut)
 }
 
 fn sum_coded_i32(codes: Codes, xs: List[i32], has_null: bool) -> Total {
     if !has_null {
         let sum = match codes {
             Codes8(cs) => sum_coded8_i32_nonnull(cs, xs),
-            Codes16(cs) => sum_coded16_i32_nonnull(cs, xs),
-            Codes32(cs) => sum_coded32_i32_nonnull(cs, xs),
+            Codes16(cs) => sum_coded_i32_nonnull(cs, xs),
+            Codes32(cs) => sum_coded_i32_nonnull(cs, xs),
         }
         return total_from_i64(sum, codes_len(codes))
     }
@@ -523,51 +462,36 @@ fn sum_coded_i32(codes: Codes, xs: List[i32], has_null: bool) -> Total {
     total_from_i64(sum, seen)
 }
 
-fn sum_coded_u32(codes: Codes, xs: List[u32], has_null: bool) -> Total noalloc {
+fn sum_coded_u32_values[T: integer](
+    codes: List[T],
+    xs: List[u32],
+    none: T,
+    has_null: bool,
+) -> Total noalloc {
     let mut sum = 0u64
     let mut seen = 0u64
-    match codes {
-        Codes8(cs) => if !has_null {
-            for c in cs {
-                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
-            }
-            return total_from_u64(sum, list.len(cs))
-        } else {
-            for c in cs {
-                if c != NONE8 {
-                    sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
-                    seen += 1
-                }
-            }
-        },
-        Codes16(cs) => if !has_null {
-            for c in cs {
-                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
-            }
-            return total_from_u64(sum, list.len(cs))
-        } else {
-            for c in cs {
-                if c != NONE16 {
-                    sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
-                    seen += 1
-                }
-            }
-        },
-        Codes32(cs) => if !has_null {
-            for c in cs {
-                sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
-            }
-            return total_from_u64(sum, list.len(cs))
-        } else {
-            for c in cs {
-                if c != NONE {
-                    sum = int.wrapping_add(sum, int.widen(xs[int.widen(c)]))
-                    seen += 1
-                }
-            }
-        },
+    for c in codes {
+        if !has_null || c != none {
+            sum = int.wrapping_add(sum, int.widen(xs[int.narrow(c)]))
+            seen += 1
+        }
     }
-    total_from_u64(sum, seen)
+    total_from_u64(
+        sum,
+        if has_null {
+            seen
+        } else {
+            list.len(codes)
+        },
+    )
+}
+
+fn sum_coded_u32(codes: Codes, xs: List[u32], has_null: bool) -> Total noalloc {
+    match codes {
+        Codes8(cs) => sum_coded_u32_values(cs, xs, NONE8, has_null),
+        Codes16(cs) => sum_coded_u32_values(cs, xs, NONE16, has_null),
+        Codes32(cs) => sum_coded_u32_values(cs, xs, NONE, has_null),
+    }
 }
 
 /// The integers of a whole block that has no nulls.

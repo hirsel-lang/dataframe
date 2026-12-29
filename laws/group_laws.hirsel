@@ -26,12 +26,19 @@ fn agg_of(kind: u64, name: String) -> Agg {
 fn group_gen() -> std.prop.Gen[GroupCase] {
     std.prop.make(
         fn(mut s: std.prop.Source) -> GroupCase {
-            let sample = std.prop.draw(mut s, sample_gen())
+            let drawn = std.prop.draw(mut s, sample_gen())
+            let sample = if drawn.rows > 65538 {
+                Sample(seed: drawn.seed, rows: 65538, encodings: clone(drawn.encodings))
+            } else {
+                drawn
+            }
             let mut keys: List[u64] = list.new()
             let whole = std.prop.weighted(mut s, 1, 3)
-            for c in 0u64 .. 4 {
-                if std.prop.weighted(mut s, 2, 5) && !whole {
-                    list.push(mut keys, c)
+            if sample.rows < 65535 {
+                for c in 0u64 .. 4 {
+                    if std.prop.weighted(mut s, 2, 5) && !whole {
+                        list.push(mut keys, c)
+                    }
                 }
             }
             let mut aggs: List[(u64, u64)] = list.new()

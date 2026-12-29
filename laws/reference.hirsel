@@ -32,18 +32,21 @@ fn sample_rows(s: Sample) -> List[Row] {
         11
     }
     let mut seed = s.seed
+    let large = s.rows >= 65535
     let mut rows: List[Row] = list.new()
     for i in 0u64 .. s.rows {
         let mut row: Row = list.new()
         for c in 0u64 .. 4 {
-            if i > 0 && next(mut seed) % 12 < repeats {
+            if i > 0 && next(mut seed) % 12 < repeats && !(large && c == 1) {
                 list.push(mut row, clone(rows[i - 1][c]))
                 continue
             }
             let k = next(mut seed) % 9
             list.push(
                 mut row,
-                if k == 8 {
+                if c == 1 && large {
+                    Signed(int.narrow(i % 200000))
+                } else if k == 8 {
                     Missing
                 } else if c == 0 {
                     Signed(ints[k])
@@ -141,7 +144,28 @@ fn sample_frame(rows: List[Row], encodings: List[u64]) -> Frame {
 fn sample_gen() -> std.prop.Gen[Sample] {
     std.prop.make(
         fn(mut s: std.prop.Source) -> Sample {
-            let rows = if std.prop.weighted(mut s, 1, 4) {
+            let shape = std.prop.below(mut s, 128)
+            let rows = if shape == 0 {
+                63
+            } else if shape == 1 {
+                64
+            } else if shape == 2 {
+                65
+            } else if shape == 3 {
+                255
+            } else if shape == 4 {
+                256
+            } else if shape == 5 {
+                257
+            } else if shape == 6 {
+                65535
+            } else if shape == 7 {
+                65536
+            } else if shape == 8 {
+                65537
+            } else if shape == 9 {
+                200000
+            } else if shape < 16 {
                 1000 + std.prop.below(mut s, 100)
             } else {
                 std.prop.below(mut s, 140)
