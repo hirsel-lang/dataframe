@@ -1,0 +1,94 @@
+fn operation(k: u64, how: u64, l: Frame, r: Frame) -> Result[Frame, Fault] {
+    let on: List[(String, String)] = [("m", "k")]
+    match k {
+        0 => frame_filter(l, Lt(box.new(Col("n")), box.new(Col("m")))),
+        1 => {
+            let keys: List[String] = ["s", "m"]
+            let aggs: List[(String, Agg)] = [("rows", Count("m")), ("top", Max("s"))]
+            frame_group_by(l, keys, aggs)
+        },
+        2 => frame_sort(l, [("s", false, NullsLast), ("n", true, NullsFirst)]),
+        3 => frame_join(l, r, on, Inner),
+        _ => {
+            let enc: Encoding = if how % 2 == 0 {
+                Dict
+            } else {
+                Rle
+            }
+            let mut cols: List[Column] = list.new()
+            for name in all_names() {
+                let c = frame_column(l, name)?
+                list.push(mut cols, col_encode(c, enc)?)
+            }
+            frame_new(take cols)
+        },
+    }
+}
+
+/// Every cell of a frame, so that a later change to its values shows.
+fn cells(f: Frame) -> List[Row] {
+    let mut cols: List[Column] = list.new()
+    for name in frame_names(f) {
+        list.push(mut cols, result.unwrap(frame_column(f, name)))
+    }
+    let mut rows: List[Row] = list.new()
+    for i in 0u64 .. frame_rows(f) {
+        let mut row: Row = list.new()
+        for c in cols {
+            list.push(mut row, col_cell(c, i))
+        }
+        list.push(mut rows, take row)
+    }
+    take rows
+}
+
+/// Catches an allocation refused in the middle of an operation that ends the caller, gives a
+/// short answer or leaves an input changed. Every limit gives `Capacity` or the whole answer.
+@test
+fn a_memory_bound_refuses_or_changes_nothing() -> Result[(), String] {
+    for how in 0u64 .. 4 {
+        let left = sample_rows(Sample(seed: how, rows: 1500, encodings: []))
+        let right = sample_rows(Sample(seed: how + 9, rows: 40, encodings: []))
+        let l = sample_frame(left, [how, how, how, how])
+        let r = result
+            .unwrap(frame_rename(
+            result.unwrap(frame_select(sample_frame(right, [how, how, how, how]), ["m", "x"])),
+            "m",
+            "k",
+        ))
+        let r = result.unwrap(frame_rename(r, "x", "y"))
+        for k in 0u64 .. 5 {
+            let whole = result.unwrap(operation(k, how, l, r))
+            let want = cells(whole)
+            let names = frame_names(whole)
+            let mut refused = 0u64
+            let mut done = 0u64
+            let mut limit = 1024u64
+            while done < 3 {
+                let got = result.unwrap(
+                    bound bytes limit {
+                        operation(k, how, l, r)
+                    },
+                )
+                if let Error(Capacity(_)) = got {
+                    refused += 1
+                } else {
+                    done += 1
+                    match holds(result.unwrap(got), names, want) {
+                        Ok(_) => {},
+                        Error(why) => return Error("operation \(k), \(limit) bytes: \(why)"),
+                    }
+                }
+                limit += limit / 8 + 8
+            }
+            if refused < 10 {
+                return Error("operation \(k) met only \(refused) refusals")
+            }
+        }
+        match holds(l, all_names(), left) {
+            Ok(_) => {},
+            Error(why) => return Error("the input changed: \(why)"),
+        }
+    }
+    Ok(())
+}

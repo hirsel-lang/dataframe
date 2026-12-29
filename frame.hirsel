@@ -64,7 +64,11 @@ fn gather_column(c: Column, rows: Rows) -> Column {
 /// One column with only the frame's remaining rows.
 pub fn frame_column(f: Frame, name: String) -> Result[Column, Fault] {
     let i = column_index(f, name)?
-    Ok(gather_column(f.cols[i], live_rows(f)))
+    settle(isolate(
+        fn() -> Result[Column, Fault] {
+            Ok(gather_column(f.cols[i], live_rows(f)))
+        },
+    ))
 }
 
 /// The named columns in the order given. Copies no values.

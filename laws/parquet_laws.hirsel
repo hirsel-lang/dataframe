@@ -1,0 +1,316 @@
+fn stored(scratch: Dir, take w: parquet.Writer) -> HostFile waits {
+    result.unwrap(std.file.write(scratch, "f.parquet", parquet.finish(take w)))
+    result.unwrap(std.file.open(scratch, "f.parquet", Read))
+}
+
+fn random_pred(mut seed: u64, depth: u64) -> parquet.Pred {
+    let k = next(mut seed)
+        % if depth == 0 {
+            7
+        } else {
+            9
+        }
+    if k > 6 {
+        let mut ps: List[parquet.Pred] = list.new()
+        for _ in 0u64 .. 1 + next(mut seed) % 3 {
+            list.push(mut ps, random_pred(mut seed, depth - 1))
+        }
+        return if k == 7 {
+            And(take ps)
+        } else {
+            Or(take ps)
+        }
+    }
+    let c = next(mut seed) % 4
+    let name = column_name(c)
+    if k == 5 {
+        return IsNull(take name)
+    }
+    if k == 6 {
+        return NotNull(take name)
+    }
+    let ints: List[i64] = [int.I64_MIN, -1, 0, 7, 20, int.I64_MAX]
+    let texts: List[String] = ["", "ab", "eight by", "nine byte", "nope", "é"]
+    let reals: List[f64] = [-1.0 / 0.0, -0.0, 0.0, 1.5, 1e300, 0.0 / 0.0]
+    let at = next(mut seed) % 6
+    let cell: parquet.Cell = if c < 2 {
+        Signed(ints[at])
+    } else if c == 2 {
+        Chars(clone(texts[at]))
+    } else {
+        Real(reals[at])
+    }
+    if k == 0 {
+        Eq(take name, take cell)
+    } else if k == 1 {
+        Lt(take name, take cell)
+    } else if k == 2 {
+        Le(take name, take cell)
+    } else if k == 3 {
+        Gt(take name, take cell)
+    } else {
+        Ge(take name, take cell)
+    }
+}
+
+fn is_unordered(c: parquet.Cell) -> bool {
+    match c {
+        Missing => true,
+        Real(x) => !float.eq(x, x),
+        Flag(_) | Signed(_) | Unsigned(_) | Chars(_) | Octets(_) => false,
+    }
+}
+
+/// How the row's cell compares with `b`, or None if either is null or NaN.
+fn against(row: Row, name: String, b: parquet.Cell) -> Option[Order] {
+    for c in 0u64 .. 4 {
+        if column_name(c) == name {
+            if is_unordered(row[c]) || is_unordered(b) {
+                return None
+            }
+            return Some(cell_order(row[c], b))
+        }
+    }
+    None
+}
+
+fn missing(row: Row, name: String) -> bool {
+    for c in 0u64 .. 4 {
+        if column_name(c) == name {
+            return same_cell(row[c], Missing)
+        }
+    }
+    false
+}
+
+fn accepts(p: parquet.Pred, row: Row) -> bool {
+    match p {
+        Eq(name, x) => against(row, name, x) == Some(Equal),
+        Lt(name, x) => against(row, name, x) == Some(Less),
+        Le(name, x) => {
+            let o = against(row, name, x)
+            o == Some(Less) || o == Some(Equal)
+        },
+        Gt(name, x) => against(row, name, x) == Some(Greater),
+        Ge(name, x) => {
+            let o = against(row, name, x)
+            o == Some(Greater) || o == Some(Equal)
+        },
+        IsNull(name) => missing(row, name),
+        NotNull(name) => !missing(row, name),
+        And(ps) => {
+            for q in ps {
+                if !accepts(q, row) {
+                    return false
+                }
+            }
+            true
+        },
+        Or(ps) => {
+            for q in ps {
+                if accepts(q, row) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Catches a dictionary code left unchanged when row groups with different dictionaries merge, a
+/// group without a dictionary beside one that has it, nulls moved by a group that ends inside a
+/// mask word, filtered rows written or read back, and columns returned out of their order.
+@test
+fn frames_survive_parquet(_fixtures: Dir, scratch: Dir) -> Result[(), String] waits {
+    for case in 0u64 .. 150 {
+        let mut seed = case
+        let mut every: List[Row] = list.new()
+        let mut cols: List[parquet.Column] = list.new()
+        for c in 0u64 .. 4 {
+            let kind: parquet.Kind = if c < 2 {
+                Int(64)
+            } else if c == 2 {
+                Text
+            } else {
+                Double
+            }
+            list.push(mut cols, parquet.Column(name: column_name(c), kind, nullable: true))
+        }
+        let packing: parquet.Compression = if case % 2 == 0 {
+            Uncompressed
+        } else {
+            Zstd(1)
+        }
+        let mut w = result.unwrap(parquet.writer(take cols, packing, 1000))
+        for _ in 0u64 .. next(mut seed) % 5 {
+            let mut encodings: List[u64] = list.new()
+            for _ in 0u64 .. 4 {
+                list.push(mut encodings, next(mut seed) % 4)
+            }
+            let rows = if next(mut seed) % 3 == 0 {
+                next(mut seed) % 4
+            } else {
+                next(mut seed) % 200
+            }
+            let rows = sample_rows(Sample(seed: next(mut seed), rows, encodings: clone(encodings)))
+            let f = result
+                .unwrap(frame_filter(
+                sample_frame(rows, encodings),
+                Lt(box.new(Col("m")), box.new(LitI64(30))),
+            ))
+            result.unwrap(write_parquet(f, mut w))
+            for row in rows {
+                if let Signed(m) = row[1] {
+                    if m < 30 {
+                        list.push(mut every, clone(row))
+                    }
+                }
+            }
+        }
+        let mut file = stored(scratch, take w)
+        for ask in 0u64 .. 4 {
+            let mut names: List[String] = list.new()
+            let mut picked: List[u64] = list.new()
+            let first = next(mut seed) % 4
+            for k in 0u64 .. 1 + next(mut seed) % 4 {
+                let c = (first + k * 3) % 4
+                list.push(mut names, column_name(c))
+                list.push(mut picked, c)
+            }
+            let pred = if ask == 0 {
+                None
+            } else {
+                Some(random_pred(mut seed, 2))
+            }
+            let mut want: List[Row] = list.new()
+            for row in every {
+                let keep = match pred {
+                    Some(p) => accepts(p, row),
+                    None => true,
+                }
+                if keep {
+                    let mut shown: Row = list.new()
+                    for c in picked {
+                        list.push(mut shown, clone(row[c]))
+                    }
+                    list.push(mut want, take shown)
+                }
+            }
+            let got = result.unwrap(read_parquet(mut file, Some(clone(names)), pred))
+            if frame_names(got) != names {
+                return Error("case \(case).\(ask): columns out of order")
+            }
+            match holds(got, names, want) {
+                Ok(_) => {},
+                Error(why) => return Error("case \(case).\(ask): \(why)"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn typed_columns() -> List[parquet.Column] {
+    let kinds: List[
+        (String, parquet.Kind),
+    ] = [
+        ("bool", Bool),
+        ("i8", Int(8)),
+        ("i16", Int(16)),
+        ("i32", Int(32)),
+        ("i64", Int(64)),
+        ("u8", Uint(8)),
+        ("u16", Uint(16)),
+        ("u32", Uint(32)),
+        ("u64", Uint(64)),
+        ("f32", Float),
+        ("f64", Double),
+        ("text", Text),
+        ("blob", Blob),
+        ("micros", Micros),
+    ]
+    let mut cols: List[parquet.Column] = list.new()
+    for (name, kind) in kinds {
+        list.push(mut cols, parquet.Column(name: clone(name), kind, nullable: true))
+    }
+    take cols
+}
+
+/// A value of column `c` that needs the full width of its type. Few or many are distinct.
+fn typed_cell(c: u64, k: u64) -> parquet.Cell {
+    let small: i64 = int.narrow(k % 251)
+    let big: i64 = int.narrow(k)
+    match c {
+        0 => Flag(k % 2 == 1),
+        1 => Signed(small - 128),
+        2 => Signed(small * 260 - 32768),
+        3 => Signed(big * 65537 - 2147483648),
+        4 | 13 => Signed(int.I64_MIN + big * 4294967297),
+        5 => Unsigned(255 - k % 251),
+        6 => Unsigned(65535 - k % 251),
+        7 => Unsigned(4294967295 - k),
+        8 => Unsigned(int.U64_MAX - k),
+        9 => Real(0.5 - float.from_int(big)),
+        10 => Real(0.1 * float.from_int(big)),
+        11 => Chars("é\(k)"),
+        _ => {
+            let raw: Bytes = [255, int.narrow(k % 256), 0, int.narrow(k / 256)]
+            Octets(take raw)
+        },
+    }
+}
+
+/// Catches a sign or the top bit lost on the way in or out, a type read as its neighbour, and
+/// values shifted by nulls, in dictionary pages and in plain ones.
+@test
+fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), String] waits {
+    let kinds = typed_columns()
+    let mut names: List[String] = list.new()
+    for c in kinds {
+        list.push(mut names, clone(c.name))
+    }
+    for distinct in [2u64, 200u64, 20000u64] {
+        let mut seed = distinct
+        let mut w = result.unwrap(parquet.writer(typed_columns(), Uncompressed, 700))
+        let mut rows: List[Row] = list.new()
+        for _ in 0u64 .. 2000 {
+            let mut row: Row = list.new()
+            for c in 0u64 .. list.len(kinds) {
+                let cell: parquet.Cell = if next(mut seed) % 5 == 0 {
+                    Missing
+                } else {
+                    typed_cell(c, next(mut seed) % distinct)
+                }
+                match cell {
+                    Missing => parquet.push_null(mut w),
+                    Flag(x) => parquet.push_bool(mut w, x),
+                    Signed(x) => parquet.push_i64(mut w, x),
+                    Unsigned(x) => parquet.push_u64(mut w, x),
+                    Real(x) => if c == 9 {
+                        parquet.push_f32(mut w, float.narrow(x))
+                    } else {
+                        parquet.push_f64(mut w, x)
+                    },
+                    Chars(x) => parquet.push_text(mut w, x),
+                    Octets(x) => parquet.push_bytes(mut w, x),
+                }
+                list.push(mut row, take cell)
+            }
+            list.push(mut rows, take row)
+        }
+        let mut file = stored(scratch, take w)
+        let once = result.unwrap(read_parquet(mut file, None, None))
+        match holds(once, names, rows) {
+            Ok(_) => {},
+            Error(why) => return Error("read, \(distinct) values: \(why)"),
+        }
+        let mut w = result.unwrap(parquet.writer(parquet_columns(once), Uncompressed, 700))
+        result.unwrap(write_parquet(once, mut w))
+        let mut file = stored(scratch, take w)
+        let twice = result.unwrap(read_parquet(mut file, None, None))
+        match holds(twice, names, rows) {
+            Ok(_) => {},
+            Error(why) => return Error("written, \(distinct) values: \(why)"),
+        }
+    }
+    Ok(())
+}

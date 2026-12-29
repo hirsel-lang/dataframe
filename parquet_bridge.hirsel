@@ -1,0 +1,531 @@
+/// The rows of one row group that `write_parquet` cuts.
+const GROUP_ROWS: u64 = 1048576
+
+/// File bytes read at once.
+const READ_BYTES: u64 = 1048576
+
+fn type_of_kind(k: parquet.Kind) -> DType noalloc {
+    match k {
+        Bool => Bool,
+        Int(bits) => if bits <= 32 {
+            I32
+        } else {
+            I64
+        },
+        Uint(bits) => if bits <= 32 {
+            U32
+        } else {
+            U64
+        },
+        Float => F32,
+        Double => F64,
+        Text => Text,
+        Blob => Bytes,
+        Micros => Micros,
+    }
+}
+
+fn kind_of_type(t: DType) -> parquet.Kind noalloc {
+    match t {
+        Bool => Bool,
+        I32 => Int(32),
+        I64 => Int(64),
+        U32 => Uint(32),
+        U64 => Uint(64),
+        F32 => Float,
+        F64 => Double,
+        Text => Text,
+        Bytes => Blob,
+        Micros => Micros,
+    }
+}
+
+fn each[T: plain, U: plain](xs: List[T], as_value: fn(T) -> U noalloc) -> List[U] {
+    let mut out: List[U] = list.with_capacity(list.len(xs))
+    for x in xs {
+        list.push(mut out, as_value(x))
+    }
+    take out
+}
+
+fn i32_of(w: u32) -> i32 noalloc {
+    int.truncate(w)
+}
+
+fn f32_of(w: u32) -> f32 noalloc {
+    float.from_bits32(w)
+}
+
+fn f64_of(w: u64) -> f64 noalloc {
+    float.from_bits64(w)
+}
+
+fn data32(t: DType, take words: List[u32]) -> Data {
+    if t == I32 {
+        I32s(each(words, i32_of))
+    } else if t == F32 {
+        F32s(each(words, f32_of))
+    } else {
+        U32s(take words)
+    }
+}
+
+fn data64(t: DType, take words: List[u64]) -> Data {
+    if t == F64 {
+        F64s(each(words, f64_of))
+    } else if t == U64 {
+        U64s(take words)
+    } else {
+        I64s(each(words, signed_of))
+    }
+}
+
+fn raw_words[T: integer](raw: View[Bytes], width: u64) -> List[T] {
+    let n = list.len(raw) / width
+    let mut words: List[T] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut words, list.word_le(raw, i * width))
+    }
+    take words
+}
+
+fn group_strings(g: parquet.ColumnGroup, c: u64, n: u64) -> Data {
+    let mut offsets: List[u64] = list.with_capacity(n + 1)
+    let mut chars: List[
+        u8,
+    ] = list.with_capacity(int.saturating_sub(list.len(parquet.col_raw_bytes(g, c)), n * 4))
+    list.push(mut offsets, 0u64)
+    for i in 0u64 .. n {
+        list.append(mut chars, parquet.col_var_bytes(g, c, i))
+        list.push(mut offsets, list.len(chars))
+    }
+    Vars(take offsets, take chars)
+}
+
+/// A decoded dictionary column keeps its codes and its dictionary.
+fn group_body(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
+    let layout = parquet.col_layout(g, c)
+    let raw = parquet.col_raw_bytes(g, c)
+    let count = if layout == Dict32Layout || layout == Dict64Layout || layout == DictVarLayout {
+        parquet.col_dict_entry_count(g, c)
+    } else {
+        parquet.group_rows(g)
+    }
+    let data = match layout {
+        BoolLayout => Flags(clone(raw)),
+        Fixed32Layout => data32(t, raw_words(raw, 4)),
+        Dict32Layout => data32(t, clone(parquet.col_dict_u32(g, c))),
+        Fixed64Layout => data64(t, raw_words(raw, 8)),
+        Dict64Layout => data64(t, clone(parquet.col_dict_u64(g, c))),
+        VarLayout | DictVarLayout => group_strings(g, c, count),
+    }
+    match layout {
+        Dict32Layout
+            | Dict64Layout
+            | DictVarLayout => coded(
+            clone(parquet.col_dict_ids(g, c)),
+            shared.new(full_body(t, count, take data)),
+            false,
+        ),
+        BoolLayout | Fixed32Layout | Fixed64Layout | VarLayout => {
+            let valid = parquet.col_valid(g, c)
+            let nulls = if list.is_empty(valid) {
+                mask_all_valid(count)
+            } else {
+                mask_from_byte_flags(valid)
+            }
+            Body(dtype: t, len: count, nulls: take nulls, data: take data)
+        },
+    }
+}
+
+/// The columns of a decoded row group. Rows that its plan's filter dropped are filtered here
+/// too, and dictionary columns stay dictionary columns.
+pub fn from_parquet_group(g: parquet.ColumnGroup) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            // A group with no row left has undecoded columns.
+            let rows = if parquet.group_surviving_rows(g) == 0 {
+                0
+            } else {
+                parquet.group_rows(g)
+            }
+            if rows > MAX_ROWS {
+                return Error(LengthMismatch(rows, MAX_ROWS))
+            }
+            let fields = parquet.group_fields(g)
+            let mut cols: List[Column] = list.new()
+            for c in 0u64 .. parquet.group_column_count(g) {
+                let field = fields[c]
+                let Some(kind) = field.kind else {
+                    return Error(Parquet(Unsupported(clone(field.name))))
+                }
+                let t = type_of_kind(kind)
+                let body = if rows == 0 {
+                    joined_plain(t, [])
+                } else {
+                    group_body(g, c, t)
+                }
+                list.push(mut cols, column(clone(field.name), take body))
+            }
+            let Frame(cols: take cols, ..) = frame_new(take cols)?
+            let live = if rows == 0 || parquet.group_all_pass(g) {
+                mask_all_valid(rows)
+            } else {
+                mask_from_byte_flags(parquet.group_row_mask(g))
+            }
+            Ok(Frame(cols: take cols, live: shared.new(take live)))
+        },
+    ))
+}
+
+fn roomy_data(t: DType, rows: u64, chars: u64) -> Data {
+    match t {
+        Bool => Flags(list.with_capacity(rows)),
+        I32 => I32s(list.with_capacity(rows)),
+        I64 | Micros => I64s(list.with_capacity(rows)),
+        U32 => U32s(list.with_capacity(rows)),
+        U64 => U64s(list.with_capacity(rows)),
+        F32 => F32s(list.with_capacity(rows)),
+        F64 => F64s(list.with_capacity(rows)),
+        Text | Bytes => {
+            let mut offsets: List[u64] = list.with_capacity(rows + 1)
+            list.push(mut offsets, 0u64)
+            Vars(take offsets, list.with_capacity(chars))
+        },
+    }
+}
+
+fn append_plain(mut onto: Data, b: Body) {
+    match onto {
+        Flags(mut xs) => if let Flags(ys) = b.data {
+            list.append(mut xs, ys)
+        },
+        I32s(mut xs) => if let I32s(ys) = b.data {
+            list.append(mut xs, ys)
+        },
+        I64s(mut xs) => if let I64s(ys) = b.data {
+            list.append(mut xs, ys)
+        },
+        U32s(mut xs) => if let U32s(ys) = b.data {
+            list.append(mut xs, ys)
+        },
+        U64s(mut xs) => if let U64s(ys) = b.data {
+            list.append(mut xs, ys)
+        },
+        F32s(mut xs) => if let F32s(ys) = b.data {
+            list.append(mut xs, ys)
+        },
+        F64s(mut xs) => if let F64s(ys) = b.data {
+            list.append(mut xs, ys)
+        },
+        Vars(mut offsets, mut chars) => if let Vars(more, tail) = b.data {
+            let base = list.len(chars)
+            for i in 0u64 .. b.len {
+                list.push(mut offsets, base + more[i + 1] - more[0])
+            }
+            list.append(mut chars, list.slice(tail, more[0], more[b.len]))
+        },
+        Coded(..) | Runs(..) => {},
+    }
+}
+
+fn joined_plain(t: DType, parts: List[Shared[Body]]) -> Body {
+    let mut rows = 0u64
+    let mut chars = 0u64
+    let mut words: List[u64] = list.new()
+    for b in parts {
+        append_mask(mut words, rows, b.nulls)
+        rows += b.len
+        if let Vars(_, tail) = b.data {
+            chars += list.len(tail)
+        }
+    }
+    let mut data = roomy_data(t, rows, chars)
+    for b in parts {
+        append_plain(mut data, b)
+    }
+    Body(dtype: t, len: rows, nulls: mask_from_words(take words, rows), data: take data)
+}
+
+/// One column from its pieces. Dictionaries merge into one without repeats, unless a piece has
+/// none.
+fn joined(t: DType, parts: List[Shared[Body]]) -> Shared[Body] {
+    if list.len(parts) == 1 {
+        return shared.share(parts[0])
+    }
+    let mut inner: List[Shared[Body]] = list.new()
+    let mut size = 0u64
+    let mut rows = 0u64
+    for b in parts {
+        if let Coded(_, entries, _) = b.data {
+            list.push(mut inner, shared.share(entries))
+            size += entries.len
+        }
+        rows += b.len
+    }
+    if list.is_empty(parts) || list.len(inner) != list.len(parts) || size > MAX_ROWS {
+        let mut plain: List[Shared[Body]] = list.new()
+        for b in parts {
+            list.push(mut plain, decoded(b))
+        }
+        return shared.new(joined_plain(t, plain))
+    }
+    let every = shared.new(joined_plain(t, inner))
+    let Keys(ids, firsts, ..) = factorize(every, All(size), Exact, false)
+    let mut codes: List[u32] = list.with_capacity(rows)
+    let mut base = 0u64
+    for b in parts {
+        if let Coded(own, entries, _) = b.data {
+            for code in own {
+                list.push(
+                    mut codes,
+                    if code == NONE {
+                        NONE
+                    } else {
+                        ids[base + int.widen(code)]
+                    },
+                )
+            }
+            base += entries.len
+        }
+    }
+    shared.new(coded(take codes, shared.new(gather(every, firsts)), true))
+}
+
+fn read_spans(
+    mut file: HostFile,
+    spans: List[(u64, u64)],
+    mut piece: Bytes,
+    mut data: Bytes,
+) -> Result[(), Fault] waits {
+    let mut size = 0u64
+    for (_, len) in spans {
+        size += len
+    }
+    list.clear(mut data)
+    list.try_reserve(mut data, size) ?=> |c| Capacity(c)
+    for (at, len) in spans {
+        let mut got = 0u64
+        while got < len {
+            list.clear(mut piece)
+            let n = host.read_at(mut file, at + got, mut piece) ?=> |e| Io(e)
+            if n == 0 {
+                return Error(Parquet(Truncated))
+            }
+            let n = order.min(n, len - got)
+            list.append(mut data, list.slice(piece, 0, n))
+            got += n
+        }
+    }
+    Ok(())
+}
+
+fn passed_rows(g: parquet.ColumnGroup, _: ()) -> Result[Frame, Fault] {
+    let f = from_parquet_group(g)?
+    Ok(
+        if f.live.nulls == 0 {
+            take f
+        } else {
+            frame_materialize(f)
+        },
+    )
+}
+
+/// Reads a whole file one row group at a time. `cols` None reads every column. `pushdown` skips
+/// row groups by their statistics and keeps only the rows it accepts. The file's groups become
+/// one frame, and the caller's memory bound is the only limit on its size.
+pub fn read_parquet(
+    mut file: HostFile,
+    cols: Option[List[String]],
+    pushdown: Option[parquet.Pred],
+) -> Result[Frame, Fault] waits {
+    let size = (host.stat_file(mut file) ?=> |e| Io(e)).size
+    let mut limits = parquet.limits()
+    limits.file_bytes = size
+    limits.chunk_bytes = size
+    limits.group_bytes = 1 << 40
+    limits.work_bytes = 1 << 40
+    limits.output_bytes = 1 << 40
+    let mut piece: Bytes = list.new()
+    list.try_reserve(mut piece, READ_BYTES) ?=> |c| Capacity(c)
+    let mut data: Bytes = list.new()
+    let mut spans: List[(u64, u64)] = list.new()
+    let mut need: List[(u64, u64)] = list.new()
+    let meta = loop {
+        match parquet.open_staged(size, data, spans, limits) ?=> |e| Parquet(e) {
+            Ready(take meta) => break take meta,
+            Need(take more) => {
+                list.append(mut need, more)
+                spans = clone(need)
+                read_spans(mut file, spans, mut piece, mut data)?
+            },
+        }
+    }
+    let query = parquet.Query(columns: clone(cols), groups: None, filter: clone(pushdown))
+    let mut plan = parquet.plan(meta, query) ?=> |e| Parquet(e)
+    let groups = clone(plan.groups)
+    let mut names: List[String] = list.new()
+    let mut types: List[DType] = list.new()
+    let mut parts: List[List[Shared[Body]]] = list.new()
+    for c in parquet.plan_columns(meta, plan) ?=> |e| Parquet(e) {
+        list.push(mut names, clone(c.name))
+        list.push(mut types, type_of_kind(c.kind))
+        list.push(mut parts, list.new())
+    }
+    let mut rows = 0u64
+    for g in groups {
+        plan.groups = [g]
+        let spans = parquet.group_ranges(meta, plan, 0, limits) ?=> |e| Parquet(e)
+        read_spans(mut file, spans, mut piece, mut data)?
+        let f = settle(isolate(
+            fn() -> Result[Frame, Fault] {
+                let mut done = parquet.fold_column_groups(
+                    meta,
+                    plan,
+                    data,
+                    spans,
+                    limits,
+                    (),
+                    passed_rows,
+                )
+                    ?=> |e| Parquet(e)
+                option.unwrap(list.pop(mut done))
+            },
+        ))?
+        rows += f.live.len
+        for c in 0u64 .. list.len(f.cols) {
+            list.push(mut parts[c], shared.share(f.cols[c].body))
+        }
+    }
+    drop(take data)
+    if rows > MAX_ROWS {
+        return Error(LengthMismatch(rows, MAX_ROWS))
+    }
+    let mut out: List[Column] = list.new()
+    for c in 0u64 .. list.len(names) {
+        let pieces = replace(mut parts[c], list.new())
+        let body = settle(isolate(
+            fn() -> Result[Shared[Body], Fault] {
+                Ok(joined(types[c], pieces))
+            },
+        ))?
+        list.push(mut out, Column(name: clone(names[c]), body: take body))
+    }
+    let Frame(cols: take out, ..) = frame_new(take out)?
+    Ok(Frame(cols: take out, live: shared.new(mask_all_valid(rows))))
+}
+
+fn has_nulls(b: Body) -> bool noalloc {
+    match b.data {
+        Runs(_, values) => values.nulls.nulls != 0,
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..)
+            | Coded(..) => b.nulls.nulls != 0,
+    }
+}
+
+/// The columns to open a `parquet.Writer` with for `write_parquet`. One is nullable if it holds
+/// a null.
+pub fn parquet_columns(f: Frame) -> List[parquet.Column] {
+    let mut cols: List[parquet.Column] = list.new()
+    for c in f.cols {
+        list.push(
+            mut cols,
+            parquet.Column(
+                name: clone(c.name),
+                kind: kind_of_type(c.body.dtype),
+                nullable: has_nulls(c.body),
+            ),
+        )
+    }
+    take cols
+}
+
+/// Plain values of ascending `rows`.
+fn plain_rows(b: Body, rows: List[u32]) -> Body {
+    match b.data {
+        Coded(codes, entries, _) => gather(entries, pick(codes, rows, NONE)),
+        Runs(ends, values) => {
+            let mut runs: List[u32] = list.with_capacity(list.len(rows))
+            let mut run = 0u64
+            for r in rows {
+                while ends[run] <= int.widen(r) {
+                    run += 1
+                }
+                list.push(mut runs, int.narrow(run))
+            }
+            gather(values, runs)
+        },
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => gather(b, rows),
+    }
+}
+
+fn column_input(take b: Body) -> parquet.ColumnInput {
+    let Body(dtype, len, nulls: take nulls, data: take data) = take b
+    let mut valid: Bytes = list.new()
+    if nulls.nulls != 0 {
+        list.reserve(mut valid, len)
+        for i in 0u64 .. len {
+            list.push(
+                mut valid,
+                if mask_is_valid(nulls, i) {
+                    1
+                } else {
+                    0
+                },
+            )
+        }
+    }
+    match take data {
+        Flags(take xs) => BoolCol(take xs, take valid),
+        I32s(take xs) => Int32Col(take xs, take valid),
+        I64s(take xs) => Int64Col(take xs, take valid),
+        U32s(take xs) => Uint32Col(take xs, take valid),
+        U64s(take xs) => Uint64Col(take xs, take valid),
+        F32s(take xs) => Float32Col(take xs, take valid),
+        F64s(take xs) => Float64Col(take xs, take valid),
+        Vars(take offsets, take chars) => if dtype == Text {
+            TextCol(result.unwrap(string.from_utf8(take chars)), take offsets, take valid)
+        } else {
+            BlobCol(take chars, take offsets, take valid)
+        },
+        Coded(..) | Runs(..) => fail("column_input: encoded values"),
+    }
+}
+
+/// Appends the frame's rows to `w` as row groups of at most 1048576 rows. The writer's columns
+/// must have the frame's order and types, as `parquet_columns` gives them. After an error `w`
+/// may already hold some of the groups.
+pub fn write_parquet(f: Frame, mut w: parquet.Writer) -> Result[(), Fault] {
+    let total = frame_rows(f)
+    let listed = live_rows(f)
+    let mut lo = 0u64
+    while lo < total {
+        let hi = order.min(lo + GROUP_ROWS, total)
+        let mut rows: List[u32] = list.with_capacity(hi - lo)
+        for at in lo .. hi {
+            list.push(mut rows, int.narrow(row_at(listed, at)))
+        }
+        let mut inputs: List[parquet.ColumnInput] = list.new()
+        for c in f.cols {
+            list.push(mut inputs, column_input(plain_rows(c.body, rows)))
+        }
+        parquet.push_column_group(mut w, inputs) ?=> |e| Parquet(e)
+        lo = hi
+    }
+    Ok(())
+}

@@ -14,6 +14,7 @@ pkg_v1.Package(
         ("group.hirsel", "dataframe"),
         ("sort.hirsel", "dataframe"),
         ("join.hirsel", "dataframe"),
+        ("parquet_bridge.hirsel", "dataframe"),
     ],
     dependencies: [
         (
@@ -39,9 +40,11 @@ pkg_v1.Package(
             ("laws/group_laws.hirsel", "dataframe"),
             ("laws/golden.hirsel", "dataframe"),
             ("laws/join_laws.hirsel", "dataframe"),
+            ("laws/parquet_laws.hirsel", "dataframe"),
+            ("laws/bound_laws.hirsel", "dataframe"),
         ],
         root_limit: Some(268435456),
-        grants: [ReadOnlyDir("laws/fixtures")],
+        grants: [ReadOnlyDir("laws/fixtures"), Dir(".")],
         runs: [],
     )),
 )
