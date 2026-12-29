@@ -611,18 +611,21 @@ fn decoded(b: Shared[Body]) -> Shared[Body] {
     }
 }
 
-fn pick[T: plain](xs: List[T], rows: List[u32], absent: T) -> List[T] {
-    let mut out: List[T] = list.with_capacity(list.len(rows))
-    for r in rows {
-        list.push(
-            mut out,
-            if r == NONE {
-                absent
-            } else {
-                xs[int.widen(r)]
-            },
-        )
+fn fill_pick[T: plain](xs: List[T], rows: List[u32], mut out: List[T]) noalloc {
+    let n = list.len(rows)
+    let mut i = 0u64
+    while i < n {
+        let r = rows[i]
+        if r != NONE {
+            out[i] = xs[int.widen(r)]
+        }
+        i += 1
     }
+}
+
+fn pick[T: plain](xs: List[T], rows: List[u32], absent: T) -> List[T] {
+    let mut out: List[T] = list.filled(list.len(rows), absent)
+    fill_pick(xs, rows, mut out)
     take out
 }
 

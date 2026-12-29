@@ -443,6 +443,209 @@ fn direct_table(src: Source, rows: Rows) -> Option[Table] {
     Some(Direct(low, list.filled(high - low + 1, NONE)))
 }
 
+fn i64_bounds_all(xs: List[i64], n: u64) -> (i64, i64) noalloc {
+    let mut lo = xs[0]
+    let mut hi = lo
+    let mut i = 1u64
+    while i < n {
+        let v = xs[i]
+        if v < lo {
+            lo = v
+        }
+        if v > hi {
+            hi = v
+        }
+        i += 1
+    }
+    (lo, hi)
+}
+
+fn i64_bounds_listed(xs: List[i64], rs: List[u32]) -> (i64, i64) noalloc {
+    let n = list.len(rs)
+    let mut lo = xs[int.widen(rs[0])]
+    let mut hi = lo
+    let mut i = 1u64
+    while i < n {
+        let v = xs[int.widen(rs[i])]
+        if v < lo {
+            lo = v
+        }
+        if v > hi {
+            hi = v
+        }
+        i += 1
+    }
+    (lo, hi)
+}
+
+fn fill_factorize_i64_all(
+    xs: List[i64],
+    n: u64,
+    base: u64,
+    mut by_value: List[u32],
+    mut ids: List[u32],
+    mut firsts: List[u32],
+) -> u64 noalloc {
+    let mut count = 0u64
+    let mut i = 0u64
+    while i < n {
+        let at = int.wrapping_sub(bits_of(xs[i]), base)
+        let mut id = by_value[at]
+        if id == NONE {
+            id = int.narrow(count)
+            by_value[at] = id
+            firsts[count] = int.narrow(i)
+            count += 1
+        }
+        ids[i] = id
+        i += 1
+    }
+    count
+}
+
+fn fill_factorize_i64_listed(
+    xs: List[i64],
+    rs: List[u32],
+    base: u64,
+    mut by_value: List[u32],
+    mut ids: List[u32],
+    mut firsts: List[u32],
+) -> u64 noalloc {
+    let n = list.len(rs)
+    let mut count = 0u64
+    let mut i = 0u64
+    while i < n {
+        let at = int.wrapping_sub(bits_of(xs[int.widen(rs[i])]), base)
+        let mut id = by_value[at]
+        if id == NONE {
+            id = int.narrow(count)
+            by_value[at] = id
+            firsts[count] = int.narrow(i)
+            count += 1
+        }
+        ids[i] = id
+        i += 1
+    }
+    count
+}
+
+fn factorize_i64_direct(xs: List[i64], rows: Rows) -> Option[Keys] {
+    let n = row_total(rows)
+    if n == 0 {
+        return Some(Keys(
+            index: Index(table: Direct(SIGN, list.filled(1, NONE)), count: 0, null_id: NONE),
+            ids: list.new(),
+            firsts: list.new(),
+        ))
+    }
+    let (lo, hi) = match rows {
+        All(m) => i64_bounds_all(xs, m),
+        Listed(rs) => i64_bounds_listed(xs, rs),
+    }
+    let base = bits_of(lo)
+    let span = int.wrapping_sub(bits_of(hi), base)
+    let widest = order.max(n * 4, order.min(n * 16, 1 << 24)) + BLOCK
+    if span > widest {
+        return None
+    }
+    let mut by_value: List[u32] = list.filled(span + 1, NONE)
+    let mut ids: List[u32] = list.filled(n, 0u32)
+    let mut firsts: List[u32] = list.filled(order.min(n, span + 1), 0u32)
+    let count = match rows {
+        All(m) => fill_factorize_i64_all(xs, m, base, mut by_value, mut ids, mut firsts),
+        Listed(rs) => fill_factorize_i64_listed(xs, rs, base, mut by_value, mut ids, mut firsts),
+    }
+    list.truncate(mut firsts, count)
+    Some(Keys(
+        index: Index(table: Direct(base ^ SIGN, take by_value), count, null_id: NONE),
+        ids: take ids,
+        firsts: take firsts,
+    ))
+}
+
+fn find_i64_direct_all(
+    xs: List[i64],
+    n: u64,
+    base: u64,
+    by_value: List[u32],
+    mut out: List[u32],
+) noalloc {
+    let size = list.len(by_value)
+    let mut i = 0u64
+    while i < n {
+        let at = int.wrapping_sub(bits_of(xs[i]), base)
+        if at < size {
+            out[i] = by_value[at]
+        }
+        i += 1
+    }
+}
+
+fn find_i64_direct_listed(
+    xs: List[i64],
+    rs: List[u32],
+    base: u64,
+    by_value: List[u32],
+    mut out: List[u32],
+) noalloc {
+    let n = list.len(rs)
+    let size = list.len(by_value)
+    let mut i = 0u64
+    while i < n {
+        let at = int.wrapping_sub(bits_of(xs[int.widen(rs[i])]), base)
+        if at < size {
+            out[i] = by_value[at]
+        }
+        i += 1
+    }
+}
+
+/// Returns `(row_numbers, matched_ids)` for rows in `rows` whose `i64` key hits `by_value`.
+fn probe_direct_i64_matched(
+    xs: List[i64],
+    rows: Rows,
+    base: u64,
+    by_value: List[u32],
+) -> (List[u32], List[u32]) {
+    let n = row_total(rows)
+    let size = list.len(by_value)
+    let cap = order.min(n, 4096)
+    let mut hit_rows: List[u32] = list.with_capacity(cap)
+    let mut hit_ids: List[u32] = list.with_capacity(cap)
+    match rows {
+        All(m) => {
+            let mut i = 0u64
+            while i < m {
+                let at = int.wrapping_sub(bits_of(xs[i]), base)
+                if at < size {
+                    let id = by_value[at]
+                    if id != NONE {
+                        list.push(mut hit_rows, int.narrow(i))
+                        list.push(mut hit_ids, id)
+                    }
+                }
+                i += 1
+            }
+        },
+        Listed(rs) => {
+            let mut i = 0u64
+            while i < n {
+                let r = rs[i]
+                let at = int.wrapping_sub(bits_of(xs[int.widen(r)]), base)
+                if at < size {
+                    let id = by_value[at]
+                    if id != NONE {
+                        list.push(mut hit_rows, r)
+                        list.push(mut hit_ids, id)
+                    }
+                }
+                i += 1
+            }
+        },
+    }
+    (take hit_rows, take hit_ids)
+}
+
 /// Gives every visited row the id of its value. Null rows share one id if `group_nulls`, and
 /// get `NONE` otherwise.
 fn factorize(b: Shared[Body], rows: Rows, eq: Equality, group_nulls: bool) -> Keys {
@@ -452,6 +655,10 @@ fn factorize(b: Shared[Body], rows: Rows, eq: Equality, group_nulls: bool) -> Ke
             through_entries(b, rows, take entries, group_nulls)
         },
         Vars(..) => factorize_strings(b, rows, group_nulls),
+        I64s(xs) if b.nulls.nulls == 0 => match factorize_i64_direct(xs, rows) {
+            Some(take found) => take found,
+            None => factorize_words(Values(shared.share(b), eq), rows, group_nulls),
+        },
         Flags(..)
             | I32s(..)
             | I64s(..)
@@ -753,7 +960,21 @@ fn find_values(index: Index, b: Shared[Body], rows: Rows) -> List[u32] {
             }
             take ids
         },
-        Direct(..) | Hashed(..) => find_words(index.table, Values(shared.share(b), Keyed), rows),
+        Direct(low, by_value) => {
+            if b.nulls.nulls == 0 {
+                if let I64s(xs) = view b.data {
+                    let n = row_total(rows)
+                    let mut ids: List[u32] = list.filled(n, NONE)
+                    match rows {
+                        All(m) => find_i64_direct_all(xs, m, low ^ SIGN, by_value, mut ids),
+                        Listed(rs) => find_i64_direct_listed(xs, rs, low ^ SIGN, by_value, mut ids),
+                    }
+                    return take ids
+                }
+            }
+            find_words(index.table, Values(shared.share(b), Keyed), rows)
+        },
+        Hashed(..) => find_words(index.table, Values(shared.share(b), Keyed), rows),
     }
 }
 

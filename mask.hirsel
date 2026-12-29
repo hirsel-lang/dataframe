@@ -184,21 +184,38 @@ fn append_mask(mut words: List[u64], len: u64, m: NullMask) {
     }
 }
 
-/// The valid rows in ascending order.
-fn valid_rows(m: NullMask) -> List[u32] {
-    let mut out: List[u32] = list.with_capacity(m.len - m.nulls)
-    if m.nulls == 0 {
-        for i in 0u64 .. m.len {
-            list.push(mut out, int.narrow(i))
-        }
-        return take out
+fn fill_iota(mut out: List[u32], n: u64) noalloc {
+    let mut i = 0u64
+    while i < n {
+        out[i] = int.narrow(i)
+        i += 1
     }
-    for w in 0u64 .. list.len(m.words) {
-        let mut bits = m.words[w]
+}
+
+fn fill_valid_rows(words: List[u64], mut out: List[u32]) noalloc {
+    let n = list.len(words)
+    let mut k = 0u64
+    let mut w = 0u64
+    while w < n {
+        let mut bits = words[w]
+        let base = w * 64
         while bits != 0 {
-            list.push(mut out, int.narrow(w * 64 + int.widen(int.trailing_zeros(bits))))
+            out[k] = int.narrow(base + int.widen(int.trailing_zeros(bits)))
+            k += 1
             bits &= bits - 1
         }
+        w += 1
+    }
+}
+
+/// The valid rows in ascending order.
+fn valid_rows(m: NullMask) -> List[u32] {
+    let total = m.len - m.nulls
+    let mut out: List[u32] = list.filled(total, 0u32)
+    if m.nulls == 0 {
+        fill_iota(mut out, m.len)
+    } else {
+        fill_valid_rows(m.words, mut out)
     }
     take out
 }
