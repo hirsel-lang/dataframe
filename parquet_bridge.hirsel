@@ -147,6 +147,39 @@ fn group_strings(g: parquet.ColumnGroup, c: u64, n: u64) -> Data {
     Vars(take offsets, take chars)
 }
 
+fn group_codes(g: parquet.ColumnGroup, c: u64, entries: u64) -> Codes {
+    let ids = parquet.col_dict_ids(g, c)
+    if entries <= 255 {
+        let mut out: List[u8] = list.with_capacity(list.len(ids))
+        for id in ids {
+            list.push(
+                mut out,
+                if id == NONE {
+                    NONE8
+                } else {
+                    int.truncate(id)
+                },
+            )
+        }
+        Codes8(take out)
+    } else if entries <= 65535 {
+        let mut out: List[u16] = list.with_capacity(list.len(ids))
+        for id in ids {
+            list.push(
+                mut out,
+                if id == NONE {
+                    NONE16
+                } else {
+                    int.truncate(id)
+                },
+            )
+        }
+        Codes16(take out)
+    } else {
+        Codes32(clone(ids))
+    }
+}
+
 /// A decoded dictionary column keeps its codes and its dictionary.
 fn group_body(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
     let layout = parquet.col_layout(g, c)
@@ -167,8 +200,8 @@ fn group_body(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
     match layout {
         Dict32Layout
             | Dict64Layout
-            | DictVarLayout => coded(
-            clone(parquet.col_dict_ids(g, c)),
+            | DictVarLayout => coded_from(
+            group_codes(g, c, count),
             shared.new(full_body(t, count, take data)),
             false,
         ),
