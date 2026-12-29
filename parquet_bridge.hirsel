@@ -40,30 +40,35 @@ fn kind_of_type(t: DType) -> parquet.Kind noalloc {
     }
 }
 
-fn i32_of(w: u32) -> i32 noalloc {
-    int.truncate(w)
+fn bytes32(words: List[u32]) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(list.len(words) * 4)
+    for w in words {
+        list.put_word_le(mut raw, w)
+    }
+    take raw
 }
 
-fn f32_of(w: u32) -> f32 noalloc {
-    float.from_bits32(w)
+fn bytes64(words: List[u64]) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(list.len(words) * 8)
+    for w in words {
+        list.put_word_le(mut raw, w)
+    }
+    take raw
 }
 
-fn f64_of(w: u64) -> f64 noalloc {
-    float.from_bits64(w)
-}
-
-fn data32_raw(t: DType, raw: View[Bytes]) -> Data {
+fn data32(t: DType, raw: Bytes) -> Data {
     let n = list.len(raw) / 4
     if t == I32 {
         let mut out: List[i32] = list.with_capacity(n)
         for i in 0u64 .. n {
-            list.push(mut out, i32_of(list.word_le(raw, i * 4)))
+            let w: u32 = list.word_le(raw, i * 4)
+            list.push(mut out, int.truncate(w))
         }
         I32s(take out)
     } else if t == F32 {
         let mut out: List[f32] = list.with_capacity(n)
         for i in 0u64 .. n {
-            list.push(mut out, f32_of(list.word_le(raw, i * 4)))
+            list.push(mut out, float.from_bits32(list.word_le(raw, i * 4)))
         }
         F32s(take out)
     } else {
@@ -75,12 +80,12 @@ fn data32_raw(t: DType, raw: View[Bytes]) -> Data {
     }
 }
 
-fn data64_raw(t: DType, raw: View[Bytes]) -> Data {
+fn data64(t: DType, raw: Bytes) -> Data {
     let n = list.len(raw) / 8
     if t == F64 {
         let mut out: List[f64] = list.with_capacity(n)
         for i in 0u64 .. n {
-            list.push(mut out, f64_of(list.word_le(raw, i * 8)))
+            list.push(mut out, float.from_bits64(list.word_le(raw, i * 8)))
         }
         F64s(take out)
     } else if t == U64 {
@@ -93,42 +98,6 @@ fn data64_raw(t: DType, raw: View[Bytes]) -> Data {
         let mut out: List[i64] = list.with_capacity(n)
         for i in 0u64 .. n {
             list.push(mut out, signed_of(list.word_le(raw, i * 8)))
-        }
-        I64s(take out)
-    }
-}
-
-fn data32(t: DType, take words: List[u32]) -> Data {
-    if t == I32 {
-        let mut out: List[i32] = list.with_capacity(list.len(words))
-        for word in words {
-            list.push(mut out, i32_of(word))
-        }
-        I32s(take out)
-    } else if t == F32 {
-        let mut out: List[f32] = list.with_capacity(list.len(words))
-        for word in words {
-            list.push(mut out, f32_of(word))
-        }
-        F32s(take out)
-    } else {
-        U32s(take words)
-    }
-}
-
-fn data64(t: DType, take words: List[u64]) -> Data {
-    if t == F64 {
-        let mut out: List[f64] = list.with_capacity(list.len(words))
-        for word in words {
-            list.push(mut out, f64_of(word))
-        }
-        F64s(take out)
-    } else if t == U64 {
-        U64s(take words)
-    } else {
-        let mut out: List[i64] = list.with_capacity(list.len(words))
-        for word in words {
-            list.push(mut out, signed_of(word))
         }
         I64s(take out)
     }
@@ -147,39 +116,6 @@ fn group_strings(g: parquet.ColumnGroup, c: u64, n: u64) -> Data {
     Vars(take offsets, take chars)
 }
 
-fn group_codes(g: parquet.ColumnGroup, c: u64, entries: u64) -> Codes {
-    let ids = parquet.col_dict_ids(g, c)
-    if entries <= 255 {
-        let mut out: List[u8] = list.with_capacity(list.len(ids))
-        for id in ids {
-            list.push(
-                mut out,
-                if id == NONE {
-                    NONE8
-                } else {
-                    int.truncate(id)
-                },
-            )
-        }
-        Codes8(take out)
-    } else if entries <= 65535 {
-        let mut out: List[u16] = list.with_capacity(list.len(ids))
-        for id in ids {
-            list.push(
-                mut out,
-                if id == NONE {
-                    NONE16
-                } else {
-                    int.truncate(id)
-                },
-            )
-        }
-        Codes16(take out)
-    } else {
-        Codes32(clone(ids))
-    }
-}
-
 /// A decoded dictionary column keeps its codes and its dictionary.
 fn group_body(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
     let layout = parquet.col_layout(g, c)
@@ -191,17 +127,17 @@ fn group_body(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
     }
     let data = match layout {
         BoolLayout => Flags(clone(raw)),
-        Fixed32Layout => data32_raw(t, raw),
-        Dict32Layout => data32(t, clone(parquet.col_dict_u32(g, c))),
-        Fixed64Layout => data64_raw(t, raw),
-        Dict64Layout => data64(t, clone(parquet.col_dict_u64(g, c))),
+        Fixed32Layout => data32(t, raw),
+        Dict32Layout => data32(t, bytes32(parquet.col_dict_u32(g, c))),
+        Fixed64Layout => data64(t, raw),
+        Dict64Layout => data64(t, bytes64(parquet.col_dict_u64(g, c))),
         VarLayout | DictVarLayout => group_strings(g, c, count),
     }
     match layout {
         Dict32Layout
             | Dict64Layout
-            | DictVarLayout => coded_from(
-            group_codes(g, c, count),
+            | DictVarLayout => coded(
+            clone(parquet.col_dict_ids(g, c)),
             shared.new(full_body(t, count, take data)),
             false,
         ),
@@ -217,41 +153,54 @@ fn group_body(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
     }
 }
 
+fn group_bodies(g: parquet.ColumnGroup) -> Result[(List[String], List[Body], NullMask), Fault] {
+    // A group with no row left has undecoded columns.
+    let rows = if parquet.group_surviving_rows(g) == 0 {
+        0
+    } else {
+        parquet.group_rows(g)
+    }
+    if rows > MAX_ROWS {
+        return Error(LengthMismatch(rows, MAX_ROWS))
+    }
+    let fields = parquet.group_fields(g)
+    let mut names: List[String] = list.new()
+    let mut bodies: List[Body] = list.new()
+    for c in 0u64 .. parquet.group_column_count(g) {
+        let field = fields[c]
+        let Some(kind) = field.kind else {
+            return Error(Parquet(Unsupported(clone(field.name))))
+        }
+        let t = type_of_kind(kind)
+        let body = if rows == 0 {
+            joined_plain(t, [])
+        } else {
+            group_body(g, c, t)
+        }
+        list.push(mut names, clone(field.name))
+        list.push(mut bodies, take body)
+    }
+    let live = if rows == 0 || parquet.group_all_pass(g) {
+        mask_all_valid(rows)
+    } else {
+        mask_from_byte_flags(parquet.group_row_mask(g))
+    }
+    Ok((take names, take bodies, take live))
+}
+
 /// The columns of a decoded row group. Rows that its plan's filter dropped are filtered here
 /// too, and dictionary columns stay dictionary columns.
 pub fn from_parquet_group(g: parquet.ColumnGroup) -> Result[Frame, Fault] {
     settle(isolate(
         fn() -> Result[Frame, Fault] {
-            // A group with no row left has undecoded columns.
-            let rows = if parquet.group_surviving_rows(g) == 0 {
-                0
-            } else {
-                parquet.group_rows(g)
-            }
-            if rows > MAX_ROWS {
-                return Error(LengthMismatch(rows, MAX_ROWS))
-            }
-            let fields = parquet.group_fields(g)
-            let mut cols: List[Column] = list.new()
-            for c in 0u64 .. parquet.group_column_count(g) {
-                let field = fields[c]
-                let Some(kind) = field.kind else {
-                    return Error(Parquet(Unsupported(clone(field.name))))
-                }
-                let t = type_of_kind(kind)
-                let body = if rows == 0 {
-                    joined_plain(t, [])
-                } else {
-                    group_body(g, c, t)
-                }
-                list.push(mut cols, column(clone(field.name), take body))
+            let (take names, take bodies, take live) = group_bodies(g)?
+            let mut cols: List[Column] = list.with_capacity(list.len(names))
+            let mut i = 0u64
+            for take body in take bodies {
+                list.push(mut cols, column(clone(names[i]), take body))
+                i += 1
             }
             let Frame(cols: take cols, ..) = frame_new(take cols)?
-            let live = if rows == 0 || parquet.group_all_pass(g) {
-                mask_all_valid(rows)
-            } else {
-                mask_from_byte_flags(parquet.group_row_mask(g))
-            }
             Ok(Frame(cols: take cols, live: shared.new(take live)))
         },
     ))
@@ -326,159 +275,88 @@ fn joined_plain(t: DType, parts: List[Shared[Body]]) -> Body {
     Body(dtype: t, len: rows, nulls: mask_from_words(take words, rows), data: take data)
 }
 
+fn f32_bits(x: f32) -> u32 noalloc {
+    float.to_bits32(x)
+}
+
+fn f64_bits(x: f64) -> u64 noalloc {
+    float.to_bits64(x)
+}
+
+fn u64_u8(x: u64) -> u8 noalloc {
+    int.truncate(x)
+}
+
+fn u64_u16(x: u64) -> u16 noalloc {
+    int.truncate(x)
+}
+
+fn u64_u32(x: u64) -> u32 noalloc {
+    int.truncate(x)
+}
+
+fn same_bits[T: plain, U: key](xs: List[T], ys: List[T], bits: fn(T) -> U noalloc) -> bool noalloc {
+    if list.len(xs) != list.len(ys) {
+        return false
+    }
+    for i in 0u64 .. list.len(xs) {
+        if bits(xs[i]) != bits(ys[i]) {
+            return false
+        }
+    }
+    true
+}
+
 fn same_body(a: Shared[Body], b: Shared[Body]) -> bool noalloc {
     if a.dtype != b.dtype || a.len != b.len || a.nulls.nulls != b.nulls.nulls {
         return false
     }
-    if a.nulls.nulls != 0 {
-        for i in 0u64 .. word_count(a.len) {
-            if mask_word(a.nulls, i) != mask_word(b.nulls, i) {
-                return false
-            }
-        }
+    if a.nulls.nulls != 0 && a.nulls.words != b.nulls.words {
+        return false
     }
-    match (a.data, b.data) {
-        (Flags(xs), Flags(ys)) => {
-            if list.len(xs) != list.len(ys) {
-                return false
-            }
-            for i in 0u64 .. list.len(xs) {
-                if xs[i] != ys[i] {
-                    return false
-                }
-            }
+    match a.data {
+        Flags(xs) => if let Flags(ys) = b.data {
+            xs == ys
+        } else {
+            false
         },
-        (I32s(xs), I32s(ys)) => {
-            if list.len(xs) != list.len(ys) {
-                return false
-            }
-            for i in 0u64 .. list.len(xs) {
-                if xs[i] != ys[i] {
-                    return false
-                }
-            }
+        I32s(xs) => if let I32s(ys) = b.data {
+            xs == ys
+        } else {
+            false
         },
-        (I64s(xs), I64s(ys)) => {
-            if list.len(xs) != list.len(ys) {
-                return false
-            }
-            for i in 0u64 .. list.len(xs) {
-                if xs[i] != ys[i] {
-                    return false
-                }
-            }
+        I64s(xs) => if let I64s(ys) = b.data {
+            xs == ys
+        } else {
+            false
         },
-        (U32s(xs), U32s(ys)) => {
-            if list.len(xs) != list.len(ys) {
-                return false
-            }
-            for i in 0u64 .. list.len(xs) {
-                if xs[i] != ys[i] {
-                    return false
-                }
-            }
+        U32s(xs) => if let U32s(ys) = b.data {
+            xs == ys
+        } else {
+            false
         },
-        (U64s(xs), U64s(ys)) => {
-            if list.len(xs) != list.len(ys) {
-                return false
-            }
-            for i in 0u64 .. list.len(xs) {
-                if xs[i] != ys[i] {
-                    return false
-                }
-            }
+        U64s(xs) => if let U64s(ys) = b.data {
+            xs == ys
+        } else {
+            false
         },
-        (F32s(xs), F32s(ys)) => {
-            if list.len(xs) != list.len(ys) {
-                return false
-            }
-            for i in 0u64 .. list.len(xs) {
-                if float.to_bits32(xs[i]) != float.to_bits32(ys[i]) {
-                    return false
-                }
-            }
+        F32s(xs) => if let F32s(ys) = b.data {
+            same_bits(xs, ys, f32_bits)
+        } else {
+            false
         },
-        (F64s(xs), F64s(ys)) => {
-            if list.len(xs) != list.len(ys) {
-                return false
-            }
-            for i in 0u64 .. list.len(xs) {
-                if float.to_bits64(xs[i]) != float.to_bits64(ys[i]) {
-                    return false
-                }
-            }
+        F64s(xs) => if let F64s(ys) = b.data {
+            same_bits(xs, ys, f64_bits)
+        } else {
+            false
         },
-        (Vars(a_offsets, a_chars), Vars(b_offsets, b_chars)) => {
-            if list.len(a_offsets) != list.len(b_offsets)
-                || list.len(a_chars) != list.len(b_chars) {
-                return false
-            }
-            for i in 0u64 .. list.len(a_offsets) {
-                if a_offsets[i] != b_offsets[i] {
-                    return false
-                }
-            }
-            for i in 0u64 .. list.len(a_chars) {
-                if a_chars[i] != b_chars[i] {
-                    return false
-                }
-            }
+        Vars(ao, ac) => if let Vars(bo, bc) = b.data {
+            ao == bo && ac == bc
+        } else {
+            false
         },
-        (Flags(..), I32s(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..))
-            | (
-                I32s(..),
-                Flags(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..),
-            )
-            | (
-                I64s(..),
-                Flags(..) | I32s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..),
-            )
-            | (
-                U32s(..),
-                Flags(..) | I32s(..) | I64s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..),
-            )
-            | (
-                U64s(..),
-                Flags(..) | I32s(..) | I64s(..) | U32s(..) | F32s(..) | F64s(..) | Vars(..),
-            )
-            | (
-                F32s(..),
-                Flags(..) | I32s(..) | I64s(..) | U32s(..) | U64s(..) | F64s(..) | Vars(..),
-            )
-            | (
-                F64s(..),
-                Flags(..) | I32s(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | Vars(..),
-            )
-            | (
-                Vars(..),
-                Flags(..) | I32s(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..),
-            )
-            | (
-                Coded(..) | Runs(..),
-                Flags(..)
-                    | I32s(..)
-                    | I64s(..)
-                    | U32s(..)
-                    | U64s(..)
-                    | F32s(..)
-                    | F64s(..)
-                    | Vars(..)
-                    | Coded(..)
-                    | Runs(..),
-            )
-            | (
-                Flags(..)
-                    | I32s(..)
-                    | I64s(..)
-                    | U32s(..)
-                    | U64s(..)
-                    | F32s(..)
-                    | F64s(..)
-                    | Vars(..),
-                Coded(..) | Runs(..),
-            ) => return false,
+        Coded(..) | Runs(..) => false,
     }
-    true
 }
 
 fn same_dictionary(inner: List[Shared[Body]]) -> bool noalloc {
@@ -494,297 +372,224 @@ fn same_dictionary(inner: List[Shared[Body]]) -> bool noalloc {
     true
 }
 
-fn append_codes8(mut out: List[u8], codes: Codes) {
-    match codes {
-        Codes8(xs) => for code in xs {
-            list.push(mut out, code)
+fn remap_u8[D: plain](mut out: List[D], xs: List[u8], map: List[D]) {
+    for code in xs {
+        list.push(mut out, map[int.widen(code)])
+    }
+}
+
+fn remap_u16[D: plain](mut out: List[D], xs: List[u16], map: List[D], dst_none: D) {
+    for code in xs {
+        list.push(
+            mut out,
+            if code == NONE16 {
+                dst_none
+            } else {
+                map[int.widen(code)]
+            },
+        )
+    }
+}
+
+fn remap_u32[D: plain](mut out: List[D], xs: List[u32], map: List[D], dst_none: D) {
+    for code in xs {
+        list.push(
+            mut out,
+            if code == NONE {
+                dst_none
+            } else {
+                map[int.widen(code)]
+            },
+        )
+    }
+}
+
+fn collect_codes[D: plain](
+    parts: List[Codes],
+    bases: List[u64],
+    counts: List[u64],
+    ids: Option[List[u32]],
+    rows: u64,
+    dst_none: D,
+    from_u64: fn(u64) -> D noalloc,
+) -> List[D] {
+    let mut out: List[D] = list.with_capacity(rows)
+    for i in 0u64 .. list.len(parts) {
+        let n = counts[i]
+        let base = bases[i]
+        let map_len = match parts[i] {
+            Codes8(_) => 256u64,
+            Codes16(_) | Codes32(_) => n,
+        }
+        let mut map: List[D] = list.filled(map_len, dst_none)
+        match ids {
+            Some(table) => for k in 0u64 .. n {
+                map[k] = from_u64(int.widen(table[base + k]))
+            },
+            None => for k in 0u64 .. n {
+                map[k] = from_u64(k)
+            },
+        }
+        match parts[i] {
+            Codes8(xs) => remap_u8(mut out, xs, map),
+            Codes16(xs) => remap_u16(mut out, xs, map, dst_none),
+            Codes32(xs) => remap_u32(mut out, xs, map, dst_none),
+        }
+    }
+    take out
+}
+
+fn concat_same(parts: List[Codes], rows: u64) -> Option[Codes] {
+    match parts[0] {
+        Codes8(_) => {
+            let mut out: List[u8] = list.with_capacity(rows)
+            for p in parts {
+                let Codes8(xs) = p else {
+                    return None
+                }
+                list.append(mut out, xs)
+            }
+            Some(Codes8(take out))
         },
-        Codes16(xs) => for code in xs {
-            list.push(
-                mut out,
-                if code == NONE16 {
-                    NONE8
-                } else {
-                    int.truncate(code)
-                },
-            )
+        Codes16(_) => {
+            let mut out: List[u16] = list.with_capacity(rows)
+            for p in parts {
+                let Codes16(xs) = p else {
+                    return None
+                }
+                list.append(mut out, xs)
+            }
+            Some(Codes16(take out))
         },
-        Codes32(xs) => for code in xs {
-            list.push(
-                mut out,
-                if code == NONE {
-                    NONE8
-                } else {
-                    int.truncate(code)
-                },
-            )
+        Codes32(_) => {
+            let mut out: List[u32] = list.with_capacity(rows)
+            for p in parts {
+                let Codes32(xs) = p else {
+                    return None
+                }
+                list.append(mut out, xs)
+            }
+            Some(Codes32(take out))
         },
     }
 }
 
-fn append_codes16(mut out: List[u16], codes: Codes) {
-    match codes {
-        Codes8(xs) => for code in xs {
-            list.push(
-                mut out,
-                if code == NONE8 {
-                    NONE16
-                } else {
-                    int.widen(code)
-                },
-            )
-        },
-        Codes16(xs) => for code in xs {
-            list.push(mut out, code)
-        },
-        Codes32(xs) => for code in xs {
-            list.push(
-                mut out,
-                if code == NONE {
-                    NONE16
-                } else {
-                    int.truncate(code)
-                },
-            )
-        },
+fn merged_codes(
+    parts: List[Codes],
+    bases: List[u64],
+    counts: List[u64],
+    ids: Option[List[u32]],
+    entries_len: u64,
+    rows: u64,
+) -> Codes {
+    if let None = ids {
+        if let Some(take same) = concat_same(parts, rows) {
+            return take same
+        }
     }
-}
-
-fn append_codes32(mut out: List[u32], codes: Codes) {
-    match codes {
-        Codes8(xs) => for code in xs {
-            list.push(
-                mut out,
-                if code == NONE8 {
-                    NONE
-                } else {
-                    int.widen(code)
-                },
-            )
-        },
-        Codes16(xs) => for code in xs {
-            list.push(
-                mut out,
-                if code == NONE16 {
-                    NONE
-                } else {
-                    int.widen(code)
-                },
-            )
-        },
-        Codes32(xs) => for code in xs {
-            list.push(mut out, code)
-        },
-    }
-}
-
-fn concatenated_codes(parts: List[Shared[Body]], entries_len: u64, rows: u64) -> Codes {
     if entries_len <= 255 {
-        let mut out: List[u8] = list.with_capacity(rows)
-        for b in parts {
-            if let Coded(codes, _, _) = b.data {
-                append_codes8(mut out, codes)
-            }
-        }
-        Codes8(take out)
+        Codes8(collect_codes(parts, bases, counts, ids, rows, NONE8, u64_u8))
     } else if entries_len <= 65535 {
-        let mut out: List[u16] = list.with_capacity(rows)
-        for b in parts {
-            if let Coded(codes, _, _) = b.data {
-                append_codes16(mut out, codes)
-            }
-        }
-        Codes16(take out)
+        Codes16(collect_codes(parts, bases, counts, ids, rows, NONE16, u64_u16))
     } else {
-        let mut out: List[u32] = list.with_capacity(rows)
-        for b in parts {
-            if let Coded(codes, _, _) = b.data {
-                append_codes32(mut out, codes)
-            }
-        }
-        Codes32(take out)
+        Codes32(collect_codes(parts, bases, counts, ids, rows, NONE, u64_u32))
     }
 }
 
-/// One column from its pieces. Dictionaries merge into one without repeats, unless a piece has
-/// none.
-fn joined(t: DType, parts: List[Shared[Body]]) -> Shared[Body] {
-    if list.len(parts) == 1 {
-        return shared.share(parts[0])
-    }
-    let mut inner: List[Shared[Body]] = list.new()
-    let mut size = 0u64
-    let mut rows = 0u64
-    for b in parts {
-        if let Coded(_, entries, _) = b.data {
-            list.push(mut inner, shared.share(entries))
-            size += entries.len
-        }
-        rows += b.len
-    }
-    if list.is_empty(parts) || list.len(inner) != list.len(parts) || size > MAX_ROWS {
-        let mut plain: List[Shared[Body]] = list.new()
-        for b in parts {
-            list.push(mut plain, decoded(b))
-        }
-        return shared.new(joined_plain(t, plain))
-    }
+/// One coded column from its row-group pieces. Dictionaries merge into one without repeats.
+fn joined_coded(
+    t: DType,
+    code_parts: List[Codes],
+    inner: List[Shared[Body]],
+    bases: List[u64],
+    counts: List[u64],
+    size: u64,
+    rows: u64,
+    any_null: bool,
+) -> Shared[Body] {
     if same_dictionary(inner) {
         let entries = shared.share(inner[0])
-        let codes = concatenated_codes(parts, entries.len, rows)
-        let mut any_null = false
-        for b in parts {
-            if b.nulls.nulls != 0 {
-                any_null = true
-                break
-            }
-        }
+        let codes = merged_codes(code_parts, bases, counts, None, entries.len, rows)
         return if any_null {
-            shared.new(coded_from(take codes, take entries, true))
+            shared.new(coded_from(take codes, take entries, false))
         } else {
-            shared.new(coded_with_nulls(take codes, take entries, true, mask_all_valid(rows)))
+            shared.new(coded_with_nulls(take codes, take entries, false, mask_all_valid(rows)))
         }
     }
     let every = shared.new(joined_plain(t, inner))
     let Keys(ids, firsts, ..) = factorize(every, All(size), Exact, false)
-    let dict_len = list.len(firsts)
-    let mut any_null = false
-    for b in parts {
-        if b.nulls.nulls != 0 {
-            any_null = true
-            break
-        }
-    }
-    let codes = if dict_len <= 255 {
-        let mut out: List[u8] = list.with_capacity(rows)
-        let mut base = 0u64
-        for b in parts {
-            if let Coded(own, entries, _) = b.data {
-                match own {
-                    Codes8(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE8 {
-                                NONE8
-                            } else {
-                                int.truncate(ids[base + int.widen(code)])
-                            },
-                        )
-                    },
-                    Codes16(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE16 {
-                                NONE8
-                            } else {
-                                int.truncate(ids[base + int.widen(code)])
-                            },
-                        )
-                    },
-                    Codes32(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE {
-                                NONE8
-                            } else {
-                                int.truncate(ids[base + int.widen(code)])
-                            },
-                        )
-                    },
-                }
-                base += entries.len
-            }
-        }
-        Codes8(take out)
-    } else if dict_len <= 65535 {
-        let mut out: List[u16] = list.with_capacity(rows)
-        let mut base = 0u64
-        for b in parts {
-            if let Coded(own, entries, _) = b.data {
-                match own {
-                    Codes8(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE8 {
-                                NONE16
-                            } else {
-                                int.truncate(ids[base + int.widen(code)])
-                            },
-                        )
-                    },
-                    Codes16(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE16 {
-                                NONE16
-                            } else {
-                                int.truncate(ids[base + int.widen(code)])
-                            },
-                        )
-                    },
-                    Codes32(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE {
-                                NONE16
-                            } else {
-                                int.truncate(ids[base + int.widen(code)])
-                            },
-                        )
-                    },
-                }
-                base += entries.len
-            }
-        }
-        Codes16(take out)
-    } else {
-        let mut out: List[u32] = list.with_capacity(rows)
-        let mut base = 0u64
-        for b in parts {
-            if let Coded(own, entries, _) = b.data {
-                match own {
-                    Codes8(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE8 {
-                                NONE
-                            } else {
-                                ids[base + int.widen(code)]
-                            },
-                        )
-                    },
-                    Codes16(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE16 {
-                                NONE
-                            } else {
-                                ids[base + int.widen(code)]
-                            },
-                        )
-                    },
-                    Codes32(xs) => for code in xs {
-                        list.push(
-                            mut out,
-                            if code == NONE {
-                                NONE
-                            } else {
-                                ids[base + int.widen(code)]
-                            },
-                        )
-                    },
-                }
-                base += entries.len
-            }
-        }
-        Codes32(take out)
-    }
+    let codes = merged_codes(code_parts, bases, counts, Some(ids), list.len(firsts), rows)
     let entries = shared.new(gather(every, firsts))
     if !any_null {
         shared.new(coded_with_nulls(take codes, take entries, true, mask_all_valid(rows)))
     } else {
         shared.new(coded_from(take codes, take entries, true))
     }
+}
+
+fn joined_column(t: DType, take parts: List[Body]) -> Result[Shared[Body], Fault] {
+    let mut parts = take parts
+    if list.len(parts) == 1 {
+        let one = option.unwrap(list.pop(mut parts))
+        return Ok(shared.new(take one))
+    }
+    let mut all_coded = !list.is_empty(parts)
+    let mut size = 0u64
+    let mut rows = 0u64
+    let mut any_null = false
+    for b in parts {
+        if let Coded(_, entries, _) = b.data {
+            size += entries.len
+        } else {
+            all_coded = false
+        }
+        if b.nulls.nulls != 0 {
+            any_null = true
+        }
+        rows += b.len
+    }
+    if !all_coded || size > MAX_ROWS {
+        let mut wrapped: List[Shared[Body]] = list.new()
+        list.try_reserve(mut wrapped, list.len(parts)) ?=> |c| Capacity(c)
+        for take b in take parts {
+            list.push(mut wrapped, shared.new(take b))
+        }
+        return settle(isolate(
+            fn() -> Result[Shared[Body], Fault] {
+                let mut plain: List[Shared[Body]] = list.with_capacity(list.len(wrapped))
+                for b in wrapped {
+                    list.push(mut plain, decoded(b))
+                }
+                Ok(shared.new(joined_plain(t, plain)))
+            },
+        ))
+    }
+    let n = list.len(parts)
+    let mut code_parts: List[Codes] = list.new()
+    let mut inner: List[Shared[Body]] = list.new()
+    let mut bases: List[u64] = list.new()
+    let mut counts: List[u64] = list.new()
+    list.try_reserve(mut code_parts, n) ?=> |c| Capacity(c)
+    list.try_reserve(mut inner, n) ?=> |c| Capacity(c)
+    list.try_reserve(mut bases, n) ?=> |c| Capacity(c)
+    list.try_reserve(mut counts, n) ?=> |c| Capacity(c)
+    let mut base = 0u64
+    for take b in take parts {
+        let Body(data: take data, ..) = take b
+        if let Coded(take cs, take entries, _) = take data {
+            let len = entries.len
+            list.push(mut bases, base)
+            list.push(mut counts, len)
+            base += len
+            list.push(mut code_parts, take cs)
+            list.push(mut inner, take entries)
+        }
+    }
+    settle(isolate(
+        fn() -> Result[Shared[Body], Fault] {
+            Ok(joined_coded(t, code_parts, inner, bases, counts, size, rows, any_null))
+        },
+    ))
 }
 
 fn read_spans(
@@ -815,15 +620,17 @@ fn read_spans(
     Ok(())
 }
 
-fn passed_rows(g: parquet.ColumnGroup, _: ()) -> Result[Frame, Fault] {
-    let f = from_parquet_group(g)?
-    Ok(
-        if f.live.nulls == 0 {
-            take f
-        } else {
-            frame_materialize(f)
-        },
-    )
+fn passed_rows(g: parquet.ColumnGroup, _: ()) -> Result[(List[Body], u64), Fault] {
+    let (_, take bodies, take live) = group_bodies(g)?
+    if live.nulls == 0 {
+        return Ok((take bodies, live.len))
+    }
+    let kept = valid_rows(live)
+    let mut out: List[Body] = list.with_capacity(list.len(bodies))
+    for b in bodies {
+        list.push(mut out, gather(b, kept))
+    }
+    Ok((take out, list.len(kept)))
 }
 
 /// Reads a whole file one row group at a time. `cols` None reads every column. `pushdown` skips
@@ -861,7 +668,7 @@ pub fn read_parquet(
     let groups = clone(plan.groups)
     let mut names: List[String] = list.new()
     let mut types: List[DType] = list.new()
-    let mut parts: List[List[Shared[Body]]] = list.new()
+    let mut parts: List[List[Body]] = list.new()
     for c in parquet.plan_columns(meta, plan) ?=> |e| Parquet(e) {
         list.push(mut names, clone(c.name))
         list.push(mut types, type_of_kind(c.kind))
@@ -872,8 +679,8 @@ pub fn read_parquet(
         plan.groups = [g]
         let spans = parquet.group_ranges(meta, plan, 0, limits) ?=> |e| Parquet(e)
         read_spans(mut file, spans, mut piece, mut data)?
-        let f = settle(isolate(
-            fn() -> Result[Frame, Fault] {
+        let (take bodies, group_len) = settle(isolate(
+            fn() -> Result[(List[Body], u64), Fault] {
                 let mut done = parquet.fold_column_groups(
                     meta,
                     plan,
@@ -887,10 +694,12 @@ pub fn read_parquet(
                 option.unwrap(list.pop(mut done))
             },
         ))?
-        rows += f.live.len
-        if f.live.len != 0 {
-            for c in 0u64 .. list.len(f.cols) {
-                list.push(mut parts[c], shared.share(f.cols[c].body))
+        rows += group_len
+        if group_len != 0 {
+            let mut c = 0u64
+            for take body in take bodies {
+                list.push(mut parts[c], take body)
+                c += 1
             }
         }
     }
@@ -901,11 +710,7 @@ pub fn read_parquet(
     let mut out: List[Column] = list.new()
     for c in 0u64 .. list.len(names) {
         let pieces = replace(mut parts[c], list.new())
-        let body = settle(isolate(
-            fn() -> Result[Shared[Body], Fault] {
-                Ok(joined(types[c], pieces))
-            },
-        ))?
+        let body = joined_column(types[c], take pieces)?
         list.push(mut out, Column(name: clone(names[c]), body: take body))
     }
     let Frame(cols: take out, ..) = frame_new(take out)?
