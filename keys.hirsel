@@ -109,6 +109,10 @@ fn load_rows(b: Body, rows: View[List[u32]], mut w: List[u64], mut known: List[u
 fn put_known(m: NullMask, rows: View[List[u32]], mut known: List[u64]) {
     let n = list.len(rows)
     for i in 0u64 .. word_count(n) {
+        if m.nulls == 0 && n - i * 64 >= 64 {
+            list.push(mut known, ~code_bits(rows, i * 64, NONE))
+            continue
+        }
         let mut word = 0u64
         for k in i * 64 .. order.min(i * 64 + 64, n) {
             let r = rows[k]
@@ -341,9 +345,10 @@ fn grown(slots: List[Slot], strings: bool) -> List[Slot] {
     take next
 }
 
-/// The direct table that covers every known word, if one is not much larger than the input.
+/// The direct table that covers every known word, if it takes about the memory of a hashed one.
 fn direct_table(src: Source, rows: Rows) -> Option[Table] {
     let n = row_total(rows)
+    let widest = order.max(n * 4, order.min(n * 16, 1 << 24)) + BLOCK
     let (low, high) = match src {
         Pairs(firsts, _, count) => {
             let mut most = 0u64
@@ -372,7 +377,7 @@ fn direct_table(src: Source, rows: Rows) -> Option[Table] {
                         high = order.max(high, w[i])
                     }
                 }
-                if high >= low && high - low > n * 4 + BLOCK {
+                if high >= low && high - low > widest {
                     return None
                 }
                 lo = hi
@@ -384,7 +389,7 @@ fn direct_table(src: Source, rows: Rows) -> Option[Table] {
             }
         },
     }
-    if high - low > n * 4 + BLOCK {
+    if high - low > widest {
         return None
     }
     Some(Direct(low, list.filled(high - low + 1, NONE)))

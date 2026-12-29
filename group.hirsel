@@ -170,17 +170,27 @@ fn add_copies(mut t: Total, f: Family, w: u64, times: u64) noalloc {
 fn code_counts(codes: List[u32], entries: u64) -> List[u64] {
     let n = list.len(codes)
     let null: u32 = int.narrow(entries)
-    // Neighbouring rows often repeat a code, and two tables keep their additions apart.
+    // Rows often repeat a code, so eight equal codes count at once, and two tables keep the
+    // additions of other neighbours apart.
     let mut even: List[u64] = list.filled(entries + 1, 0u64)
     let mut odd: List[u64] = list.filled(entries + 1, 0u64)
     let mut i = 0u64
-    while i + 2 <= n {
-        even[int.widen(order.min(codes[i], null))] += 1
-        odd[int.widen(order.min(codes[i + 1], null))] += 1
-        i += 2
+    while n - i >= 8 {
+        let first = codes[i]
+        let v: Simd[u32, 8] = list.lanes(codes, i)
+        if simd.bitmask(simd.eq(v, simd.splat(first))) == 0xff {
+            even[int.widen(order.min(first, null))] += 8
+        } else {
+            for k in 0u64 .. 4 {
+                even[int.widen(order.min(codes[i + k * 2], null))] += 1
+                odd[int.widen(order.min(codes[i + k * 2 + 1], null))] += 1
+            }
+        }
+        i += 8
     }
-    if i < n {
+    while i < n {
         even[int.widen(order.min(codes[i], null))] += 1
+        i += 1
     }
     for k in 0u64 .. entries + 1 {
         even[k] += odd[k]

@@ -34,7 +34,7 @@ type Number =
 type Letters = Stored(Shared[Body]) | Written(String)
 
 /// `Answers(column, states)` has the answer for every entry of an encoded column, and last the
-/// answer for null.
+/// answer for null. The `odd_codes` of those answers follow.
 type Test =
     Constant(bool)
     | Unknown
@@ -46,7 +46,7 @@ type Test =
     | NoLetters(Letters)
     | NoNumber(Number)
     | NoAnswer(Box[Test])
-    | Answers(Shared[Body], List[u8])
+    | Answers(Shared[Body], List[u8], Option[(u8, List[(u32, u8)])])
 
 type Value = Truths(Test) | Counted(DType, Number) | Spelled(DType, Letters) | Nothing
 
@@ -223,7 +223,9 @@ fn bind_test(cols: List[Column], e: Expr) -> Result[Test, Fault] {
             if c.name == name {
                 match c.body.data {
                     Coded(_, inner, _) | Runs(_, inner) => if inner.len <= c.body.len {
-                        return Ok(Answers(shared.share(c.body), entry_answers(c, inner, e)?))
+                        let states = entry_answers(c, inner, e)?
+                        let odd = odd_codes(states)
+                        return Ok(Answers(shared.share(c.body), take states, take odd))
                     },
                     Flags(..)
                         | I32s(..)
@@ -393,7 +395,7 @@ fn answer(t: Test, lo: u64, hi: u64, mut over: List[u64]) -> (List[u64], List[u6
             flip(mut known, all)
             (take known, take all)
         },
-        Answers(b, states) => spread(b, states, lo, hi, mut over),
+        Answers(b, states, odd) => spread(b, states, odd, lo, hi, mut over),
     }
 }
 
@@ -538,10 +540,72 @@ fn set_range(mut words: List[u64], lo: u64, hi: u64) {
     }
 }
 
+/// The answer of most entries, and the codes that have another one if those are few. Codes are
+/// `NONE` for null.
+fn odd_codes(states: List[u8]) -> Option[(u8, List[(u32, u8)])] {
+    let null = list.len(states) - 1
+    for usual in [states[0], states[null / 2], states[null]] {
+        let mut odd: List[(u32, u8)] = list.new()
+        for k in 0u64 .. null + 1 {
+            if states[k] != usual {
+                if list.len(odd) == 4 {
+                    break
+                }
+                list.push(
+                    mut odd,
+                    (
+                        if k == null {
+                            NONE
+                        } else {
+                            int.narrow(k)
+                        },
+                        states[k],
+                    ),
+                )
+            }
+        }
+        let mut same = 0u64
+        for s in states {
+            if s == usual {
+                same += 1
+            }
+        }
+        if same + list.len(odd) == null + 1 {
+            return Some((usual, take odd))
+        }
+    }
+    None
+}
+
+fn all_if(state: u8, bit: u8) -> u64 noalloc {
+    if state & bit != 0 {
+        int.U64_MAX
+    } else {
+        0
+    }
+}
+
+/// Which of the 64 codes from `at` equal `code`.
+fn code_bits(codes: List[u32], at: u64, code: u32) -> u64 noalloc {
+    let wanted: Simd[u32, 8] = simd.splat(code)
+    let mut bits = 0u64
+    for k in 0u64 .. 8 {
+        let v: Simd[u32, 8] = list.lanes(codes, at + k * 8)
+        bits |= simd.bitmask(simd.eq(v, wanted)) << (k * 8)
+    }
+    bits
+}
+
+/// Bit `bit` of each of eight bytes, the first byte's lowest.
+fn packed_bits(eight: u64, bit: u64) -> u64 noalloc {
+    int.wrapping_mul((eight >> bit) & 0x0101010101010101, 0x0102040810204080) >> 56
+}
+
 /// Gives each row in `lo .. hi` the answer of its entry.
 fn spread(
     b: Body,
     states: List[u8],
+    odd: Option[(u8, List[(u32, u8)])],
     lo: u64,
     hi: u64,
     mut over: List[u64],
@@ -556,7 +620,35 @@ fn spread(
                 let mut sure = 0u64
                 let mut bad = 0u64
                 let base = lo + i * 64
-                for k in 0u64 .. order.min(64, hi - base) {
+                let full = hi - base >= 64
+                if let Some((usual, others)) = odd && full {
+                    yes = all_if(usual, TRUE)
+                    sure = all_if(usual, KNOWN)
+                    bad = all_if(usual, OVERFLOWED)
+                    for (code, state) in others {
+                        let here = code_bits(codes, base, code)
+                        yes = (yes & ~here) | (all_if(state, TRUE) & here)
+                        sure = (sure & ~here) | (all_if(state, KNOWN) & here)
+                        bad = (bad & ~here) | (all_if(state, OVERFLOWED) & here)
+                    }
+                } else if full {
+                    for g in 0u64 .. 8 {
+                        let mut eight = 0u64
+                        for k in 0u64 .. 8 {
+                            let at = order.min(int.widen(codes[base + g * 8 + k]), null)
+                            eight |= int.widen(states[at]) << (k * 8)
+                        }
+                        yes |= packed_bits(eight, 0) << (g * 8)
+                        sure |= packed_bits(eight, 1) << (g * 8)
+                        bad |= packed_bits(eight, 2) << (g * 8)
+                    }
+                }
+                for k in 0u64
+                    .. if full {
+                        0
+                    } else {
+                        hi - base
+                    } {
                     let at = order.min(int.widen(codes[base + k]), null)
                     let state: u64 = int.widen(states[at])
                     yes |= (state & 1) << k
