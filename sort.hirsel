@@ -16,29 +16,364 @@ pub fn frame_sort(f: Frame, keys: List[(String, bool, NullOrder)]) -> Result[Fra
                 list.push(mut at, column_index(f, keys[i].0)?)
             }
             let mut rows = valid_rows(f.live)
-            let mut k = list.len(keys)
-            while k > 0 {
-                k -= 1
-                rows = sort_by(f.cols[at[k]].body, take rows, keys[k].1, keys[k].2)
+            if !list.is_empty(keys) {
+                rows = sort_keys(f.cols, at, keys, 0, take rows)
             }
             Ok(gather_frame(f, Listed(take rows)))
         },
     ))
 }
 
-/// A stable sort of `rows` by one column.
-fn sort_by(b: Shared[Body], take rows: List[u32], descending: bool, nulls: NullOrder) -> List[u32] {
+fn prefix_vars_at(offsets: List[u64], chars: List[u8], row: u64, depth: u64) -> u64 noalloc {
+    let start = offsets[row] + depth
+    let end = offsets[row + 1]
+    if start >= end {
+        return 0
+    }
+    let n = end - start
+    if n >= 8 {
+        return list.word_be(chars, start)
+    }
+    let mut w = 0u64
+    let mut at = start
+    while at < end {
+        w = (w << 8) | int.widen(chars[at])
+        at += 1
+    }
+    w << ((8 - n) * 8)
+}
+
+fn compare_vars_from(
+    offsets: List[u64],
+    chars: List[u8],
+    rx: u64,
+    ry: u64,
+    depth: u64,
+    descending: bool,
+) -> Order noalloc {
+    let sx = list.slice(chars, offsets[rx] + depth, offsets[rx + 1])
+    let sy = list.slice(chars, offsets[ry] + depth, offsets[ry + 1])
+    let ord = list.compare_bytes(sx, sy)
+    if descending {
+        match ord {
+            Less => Greater,
+            Greater => Less,
+            Equal => Equal,
+        }
+    } else {
+        ord
+    }
+}
+
+fn emit_vars_equal_run(
+    cols: List[Column],
+    at: List[u64],
+    keys: List[(String, bool, NullOrder)],
+    k: u64,
+    has_more: bool,
+    take run: List[u32],
+    mut out: List[u32],
+) {
+    if list.len(run) == 1 {
+        list.push(mut out, run[0])
+    } else if has_more {
+        list.append(mut out, sort_keys(cols, at, keys, k + 1, take run))
+    } else {
+        list.append(mut out, run)
+    }
+}
+
+fn finish_vars_sub(
+    cols: List[Column],
+    at: List[u64],
+    keys: List[(String, bool, NullOrder)],
+    k: u64,
+    has_more: bool,
+    descending: bool,
+    offsets: List[u64],
+    chars: List[u8],
+    take sub: List[u32],
+    depth: u64,
+    mut out: List[u32],
+) {
+    let mut sub = take sub
+    list.sort_stable(
+        mut sub,
+        scoped fn(x: u32, y: u32) -> Order {
+            compare_vars_from(offsets, chars, int.widen(x), int.widen(y), depth, descending)
+        },
+    )
+    if !has_more {
+        list.append(mut out, sub)
+        return
+    }
+    let slen = list.len(sub)
+    let mut a = 0u64
+    while a < slen {
+        let ra: u64 = int.widen(sub[a])
+        let sa0 = offsets[ra] + depth
+        let sa1 = offsets[ra + 1]
+        let mut c = a + 1
+        while c < slen {
+            let rc: u64 = int.widen(sub[c])
+            if !spans_equal(chars, sa0, sa1, chars, offsets[rc] + depth, offsets[rc + 1]) {
+                break
+            }
+            c += 1
+        }
+        if c - a == 1 {
+            list.push(mut out, sub[a])
+        } else {
+            let mut tied: List[u32] = list.with_capacity(c - a)
+            for t in a .. c {
+                list.push(mut tied, sub[t])
+            }
+            list.append(mut out, sort_keys(cols, at, keys, k + 1, take tied))
+        }
+        a = c
+    }
+}
+
+/// Stably sorts non-null `Vars` rows whose bytes `[0 .. depth)` already match.
+fn sort_vars_at(
+    cols: List[Column],
+    at: List[u64],
+    keys: List[(String, bool, NullOrder)],
+    k: u64,
+    has_more: bool,
+    descending: bool,
+    offsets: List[u64],
+    chars: List[u8],
+    take rows: List[u32],
+    depth: u64,
+    mut out: List[u32],
+) {
     let n = list.len(rows)
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        list.push(mut out, rows[0])
+        return
+    }
+    if n <= 32 {
+        finish_vars_sub(
+            cols,
+            at,
+            keys,
+            k,
+            has_more,
+            descending,
+            offsets,
+            chars,
+            take rows,
+            depth,
+            mut out,
+        )
+        return
+    }
     let flip = if descending {
         int.U64_MAX
     } else {
         0
     }
+    let mut done: List[u32] = list.new()
+    let mut items: List[Placed] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        if i + 16 < n {
+            let nr: u64 = int.widen(rows[i + 16])
+            let ns = offsets[nr] + depth
+            if ns < offsets[nr + 1] {
+                list.prefetch(chars, ns)
+            }
+        }
+        let row = rows[i]
+        let r: u64 = int.widen(row)
+        if offsets[r + 1] - offsets[r] <= depth {
+            list.push(mut done, row)
+        } else {
+            list.push(mut items, Placed(word: prefix_vars_at(offsets, chars, r, depth) ^ flip, row))
+        }
+    }
+    let mut tail_done: List[u32] = list.new()
+    if !descending {
+        if !list.is_empty(done) {
+            emit_vars_equal_run(cols, at, keys, k, has_more, take done, mut out)
+        }
+    } else {
+        tail_done = take done
+    }
+    let items = if list.len(items) <= 256 {
+        let mut small = take items
+        list.sort_stable(
+            mut small,
+            scoped fn(x: Placed, y: Placed) -> Order {
+                order.compare(x.word, y.word)
+            },
+        )
+        take small
+    } else {
+        radix_sort(take items)
+    }
+    let m = list.len(items)
+    let mut i = 0u64
+    while i < m {
+        let w = items[i].word
+        let mut j = i + 1
+        while j < m && items[j].word == w {
+            j += 1
+        }
+        if j - i == 1 {
+            list.push(mut out, items[i].row)
+        } else {
+            let mut sub: List[u32] = list.with_capacity(j - i)
+            for t in i .. j {
+                list.push(mut sub, items[t].row)
+            }
+            let raw = w ^ flip
+            let has_zero = (
+                int.wrapping_sub(raw, 0x0101010101010101u64)
+                    & (raw ^ int.U64_MAX)
+                    & 0x8080808080808080u64
+            )
+                != 0
+            if !has_zero {
+                sort_vars_at(
+                    cols,
+                    at,
+                    keys,
+                    k,
+                    has_more,
+                    descending,
+                    offsets,
+                    chars,
+                    take sub,
+                    depth + 8,
+                    mut out,
+                )
+            } else {
+                let r0: u64 = int.widen(sub[0])
+                let len0 = offsets[r0 + 1] - offsets[r0]
+                let mut all_same_short = len0 <= depth + 8
+                let mut all_long = len0 >= depth + 8
+                for t in 1u64 .. list.len(sub) {
+                    let rt: u64 = int.widen(sub[t])
+                    let lt = offsets[rt + 1] - offsets[rt]
+                    if lt != len0 {
+                        all_same_short = false
+                    }
+                    if lt < depth + 8 {
+                        all_long = false
+                    }
+                }
+                if all_same_short {
+                    emit_vars_equal_run(cols, at, keys, k, has_more, take sub, mut out)
+                } else if all_long {
+                    sort_vars_at(
+                        cols,
+                        at,
+                        keys,
+                        k,
+                        has_more,
+                        descending,
+                        offsets,
+                        chars,
+                        take sub,
+                        depth + 8,
+                        mut out,
+                    )
+                } else {
+                    finish_vars_sub(
+                        cols,
+                        at,
+                        keys,
+                        k,
+                        has_more,
+                        descending,
+                        offsets,
+                        chars,
+                        take sub,
+                        depth,
+                        mut out,
+                    )
+                }
+            }
+        }
+        i = j
+    }
+    if !list.is_empty(tail_done) {
+        emit_vars_equal_run(cols, at, keys, k, has_more, take tail_done, mut out)
+    }
+}
+
+/// Stably sorts `rows` by `keys[k ..]`, refining only runs that tie on key `k`.
+fn sort_keys(
+    cols: List[Column],
+    at: List[u64],
+    keys: List[(String, bool, NullOrder)],
+    k: u64,
+    take rows: List[u32],
+) -> List[u32] {
+    let n = list.len(rows)
+    if n < 2 || k >= list.len(keys) {
+        return take rows
+    }
+    let b = view cols[at[k]].body
+    let descending = keys[k].1
+    let nulls = keys[k].2
+    let has_more = k + 1 < list.len(keys)
+    let flip = if descending {
+        int.U64_MAX
+    } else {
+        0
+    }
+    if family(b.dtype) == Chars {
+        if let Vars(offsets, chars) = view b.data {
+            let mut present: List[u32] = list.new()
+            let mut absent: List[u32] = list.new()
+            if b.nulls.nulls == 0 {
+                present = take rows
+            } else {
+                present = list.with_capacity(n)
+                for row in rows {
+                    if mask_is_valid(b.nulls, int.widen(row)) {
+                        list.push(mut present, row)
+                    } else {
+                        list.push(mut absent, row)
+                    }
+                }
+            }
+            if has_more && list.len(absent) >= 2 {
+                absent = sort_keys(cols, at, keys, k + 1, take absent)
+            }
+            let mut out: List[u32] = list.with_capacity(n)
+            if nulls == NullsFirst {
+                list.append(mut out, absent)
+            }
+            sort_vars_at(
+                cols,
+                at,
+                keys,
+                k,
+                has_more,
+                descending,
+                offsets,
+                chars,
+                take present,
+                0,
+                mut out,
+            )
+            if nulls == NullsLast {
+                list.append(mut out, absent)
+            }
+            return take out
+        }
+    }
     let visited = Listed(take rows)
     let mut items: List[Placed] = list.with_capacity(n)
     let mut absent: List[u32] = list.new()
     if family(b.dtype) == Chars {
-        let ranks = string_ranks(b, visited)
+        let ranks = string_ranks(shared.share(b), visited)
         for i in 0u64 .. n {
             let row: u32 = int.narrow(row_at(visited, i))
             if ranks[i] == NONE {
@@ -67,12 +402,37 @@ fn sort_by(b: Shared[Body], take rows: List[u32], descending: bool, nulls: NullO
         }
     }
     let items = radix_sort(take items)
+    if has_more && list.len(absent) >= 2 {
+        absent = sort_keys(cols, at, keys, k + 1, take absent)
+    }
     let mut out: List[u32] = list.with_capacity(n)
     if nulls == NullsFirst {
         list.append(mut out, absent)
     }
-    for x in items {
-        list.push(mut out, x.row)
+    if has_more {
+        let m = list.len(items)
+        let mut i = 0u64
+        while i < m {
+            let w = items[i].word
+            let mut j = i + 1
+            while j < m && items[j].word == w {
+                j += 1
+            }
+            if j - i == 1 {
+                list.push(mut out, items[i].row)
+            } else {
+                let mut tied: List[u32] = list.with_capacity(j - i)
+                for t in i .. j {
+                    list.push(mut tied, items[t].row)
+                }
+                list.append(mut out, sort_keys(cols, at, keys, k + 1, take tied))
+            }
+            i = j
+        }
+    } else {
+        for x in items {
+            list.push(mut out, x.row)
+        }
     }
     if nulls == NullsLast {
         list.append(mut out, absent)

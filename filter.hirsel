@@ -1244,6 +1244,116 @@ fn math_column(cols: List[Column], e: Expr, within: bool) -> Option[String] {
     }
 }
 
+fn fill_vars_empty(
+    offsets: List[u64],
+    mut words: List[u64],
+    full_words: u64,
+    invert: u64,
+) -> u64 noalloc {
+    let mut valid = 0u64
+    let mut w = 0u64
+    while w < full_words {
+        let base = w * 64
+        let a0: Simd[u64, 4] = list.lanes(offsets, base)
+        let b0: Simd[u64, 4] = list.lanes(offsets, base + 1)
+        let a1: Simd[u64, 4] = list.lanes(offsets, base + 4)
+        let b1: Simd[u64, 4] = list.lanes(offsets, base + 5)
+        let a2: Simd[u64, 4] = list.lanes(offsets, base + 8)
+        let b2: Simd[u64, 4] = list.lanes(offsets, base + 9)
+        let a3: Simd[u64, 4] = list.lanes(offsets, base + 12)
+        let b3: Simd[u64, 4] = list.lanes(offsets, base + 13)
+        let a4: Simd[u64, 4] = list.lanes(offsets, base + 16)
+        let b4: Simd[u64, 4] = list.lanes(offsets, base + 17)
+        let a5: Simd[u64, 4] = list.lanes(offsets, base + 20)
+        let b5: Simd[u64, 4] = list.lanes(offsets, base + 21)
+        let a6: Simd[u64, 4] = list.lanes(offsets, base + 24)
+        let b6: Simd[u64, 4] = list.lanes(offsets, base + 25)
+        let a7: Simd[u64, 4] = list.lanes(offsets, base + 28)
+        let b7: Simd[u64, 4] = list.lanes(offsets, base + 29)
+        let a8: Simd[u64, 4] = list.lanes(offsets, base + 32)
+        let b8: Simd[u64, 4] = list.lanes(offsets, base + 33)
+        let a9: Simd[u64, 4] = list.lanes(offsets, base + 36)
+        let b9: Simd[u64, 4] = list.lanes(offsets, base + 37)
+        let a10: Simd[u64, 4] = list.lanes(offsets, base + 40)
+        let b10: Simd[u64, 4] = list.lanes(offsets, base + 41)
+        let a11: Simd[u64, 4] = list.lanes(offsets, base + 44)
+        let b11: Simd[u64, 4] = list.lanes(offsets, base + 45)
+        let a12: Simd[u64, 4] = list.lanes(offsets, base + 48)
+        let b12: Simd[u64, 4] = list.lanes(offsets, base + 49)
+        let a13: Simd[u64, 4] = list.lanes(offsets, base + 52)
+        let b13: Simd[u64, 4] = list.lanes(offsets, base + 53)
+        let a14: Simd[u64, 4] = list.lanes(offsets, base + 56)
+        let b14: Simd[u64, 4] = list.lanes(offsets, base + 57)
+        let a15: Simd[u64, 4] = list.lanes(offsets, base + 60)
+        let b15: Simd[u64, 4] = list.lanes(offsets, base + 61)
+        let eq = simd.bitmask(simd.eq(a0, b0))
+            | (simd.bitmask(simd.eq(a1, b1)) << 4)
+            | (simd.bitmask(simd.eq(a2, b2)) << 8)
+            | (simd.bitmask(simd.eq(a3, b3)) << 12)
+            | (simd.bitmask(simd.eq(a4, b4)) << 16)
+            | (simd.bitmask(simd.eq(a5, b5)) << 20)
+            | (simd.bitmask(simd.eq(a6, b6)) << 24)
+            | (simd.bitmask(simd.eq(a7, b7)) << 28)
+            | (simd.bitmask(simd.eq(a8, b8)) << 32)
+            | (simd.bitmask(simd.eq(a9, b9)) << 36)
+            | (simd.bitmask(simd.eq(a10, b10)) << 40)
+            | (simd.bitmask(simd.eq(a11, b11)) << 44)
+            | (simd.bitmask(simd.eq(a12, b12)) << 48)
+            | (simd.bitmask(simd.eq(a13, b13)) << 52)
+            | (simd.bitmask(simd.eq(a14, b14)) << 56)
+            | (simd.bitmask(simd.eq(a15, b15)) << 60)
+        let word = eq ^ invert
+        words[w] = word
+        valid += int.widen(int.count_ones(word))
+        w += 1
+    }
+    valid
+}
+
+fn empty_vars_test(test: Test) -> Option[(Shared[Body], bool)] {
+    match test {
+        Texts(Equal, Stored(b), Written(s)) | Texts(Equal, Written(s), Stored(b)) => {
+            if string.byte_len(s) == 0 {
+                if let Vars(..) = view b.data {
+                    return Some((shared.share(b), false))
+                }
+            }
+            None
+        },
+        Negated(inner) => match inner {
+            Texts(Equal, Stored(b), Written(s)) | Texts(Equal, Written(s), Stored(b)) => {
+                if string.byte_len(s) == 0 {
+                    if let Vars(..) = view b.data {
+                        return Some((shared.share(b), true))
+                    }
+                }
+                None
+            },
+            Constant(_)
+                | Unknown
+                | Numbers(..)
+                | Texts(..)
+                | Both(..)
+                | Either(..)
+                | Negated(_)
+                | NoLetters(_)
+                | NoNumber(_)
+                | NoAnswer(_)
+                | Answers(..) => None,
+        },
+        Constant(_)
+            | Unknown
+            | Numbers(..)
+            | Texts(..)
+            | Both(..)
+            | Either(..)
+            | NoLetters(_)
+            | NoNumber(_)
+            | NoAnswer(_)
+            | Answers(..) => None,
+    }
+}
+
 /// Keeps the rows for which `pred` is true, not false or unknown. Copies no values. Fails with
 /// `SumOverflow`, naming the first integer column in the predicate's arithmetic, if that arithmetic
 /// overflows for any row still in the frame.
@@ -1252,6 +1362,46 @@ pub fn frame_filter(f: Frame, pred: Expr) -> Result[Frame, Fault] {
         fn() -> Result[Frame, Fault] {
             let test = bind_test(f.cols, pred)?
             let n = f.live.len
+            if let Some((b, invert_flag)) = empty_vars_test(test) {
+                if let Vars(offsets, _) = view b.data {
+                    let full_words = n / 64
+                    let invert = if invert_flag {
+                        int.U64_MAX
+                    } else {
+                        0u64
+                    }
+                    let mut words: List[u64] = list.filled(word_count(n), 0u64)
+                    let mut valid = fill_vars_empty(offsets, mut words, full_words, invert)
+                    let tail_base = full_words * 64
+                    if tail_base < n {
+                        let mut yes = 0u64
+                        for k in 0u64 .. n - tail_base {
+                            let is_empty = offsets[tail_base + k] == offsets[tail_base + k + 1]
+                            if is_empty != invert_flag {
+                                yes |= 1u64 << k
+                            }
+                        }
+                        words[full_words] = yes
+                        valid += int.widen(int.count_ones(yes))
+                    }
+                    let live = if b.nulls.nulls == 0 && f.live.nulls == 0 {
+                        mask_from_counted_words(take words, n, valid)
+                    } else {
+                        if b.nulls.nulls != 0 {
+                            and_into(mut words, b.nulls.words)
+                        }
+                        if f.live.nulls != 0 {
+                            and_into(mut words, f.live.words)
+                        }
+                        mask_from_words(take words, n)
+                    }
+                    let mut cols: List[Column] = list.new()
+                    for c in f.cols {
+                        list.push(mut cols, share_column(c))
+                    }
+                    return Ok(Frame(cols: take cols, live: shared.new(take live)))
+                }
+            }
             if let Answers(b, states, odd) = view test {
                 if let Coded(codes, _, _) = view b.data {
                     let has_null = b.nulls.nulls != 0

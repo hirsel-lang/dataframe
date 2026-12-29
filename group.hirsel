@@ -678,6 +678,16 @@ fn totals(b: Body, rows: Rows, groups: Groups) -> List[Total] {
     take out
 }
 
+fn count_groups(ids: List[u32], mut out: List[i64]) noalloc {
+    let n = list.len(ids)
+    let mut i = 0u64
+    while i < n {
+        let g: u64 = int.widen(ids[i])
+        out[g] = out[g] + 1
+        i += 1
+    }
+}
+
 /// Rows, or rows with a value, in each group.
 fn counts(b: Body, rows: Rows, live: NullMask, groups: Groups, valid_only: bool) -> List[i64] {
     let n = row_total(rows)
@@ -685,6 +695,10 @@ fn counts(b: Body, rows: Rows, live: NullMask, groups: Groups, valid_only: bool)
     let whole = groups.whole
     if whole && !valid_only {
         out[0] = int.narrow(live.len - live.nulls)
+        return take out
+    }
+    if !whole && !valid_only {
+        count_groups(groups.ids, mut out)
         return take out
     }
     if whole && valid_only {
@@ -823,8 +837,147 @@ fn sums(c: Column, ts: List[Total]) -> Result[Body, Fault] {
     Ok(Body(dtype: t, len: n, nulls: take nulls, data: take data))
 }
 
+fn flush_best_vars(
+    offsets: List[u64],
+    chars: List[u8],
+    bg: List[u32],
+    brow: List[u32],
+    bcur: List[u32],
+    mut r0: List[u64],
+    mut r1: List[u64],
+    mut c0: List[u64],
+    mut c1: List[u64],
+    cnt: u64,
+    want: Order,
+    mut best: List[u32],
+) noalloc {
+    let mut k = 0u64
+    while k < cnt {
+        list.prefetch(offsets, int.widen(brow[k]))
+        list.prefetch(offsets, int.widen(bcur[k]))
+        k += 1
+    }
+    k = 0
+    while k < cnt {
+        let r: u64 = int.widen(brow[k])
+        let c: u64 = int.widen(bcur[k])
+        let rs = offsets[r]
+        let cs = offsets[c]
+        r0[k] = rs
+        r1[k] = offsets[r + 1]
+        c0[k] = cs
+        c1[k] = offsets[c + 1]
+        list.prefetch(chars, rs)
+        list.prefetch(chars, cs)
+        k += 1
+    }
+    k = 0
+    while k < cnt {
+        let g: u64 = int.widen(bg[k])
+        let live = best[g]
+        let a = list.slice(chars, r0[k], r1[k])
+        let b = if live == bcur[k] {
+            list.slice(chars, c0[k], c1[k])
+        } else {
+            let lc: u64 = int.widen(live)
+            list.slice(chars, offsets[lc], offsets[lc + 1])
+        }
+        if list.compare_bytes(a, b) == want {
+            best[g] = brow[k]
+        }
+        k += 1
+    }
+}
+
+fn best_rows_vars(
+    offsets: List[u64],
+    chars: List[u8],
+    nulls: NullMask,
+    rows: Rows,
+    ids: List[u32],
+    group_count: u64,
+    most: bool,
+) -> List[u32] {
+    let n = row_total(rows)
+    let has_null = nulls.nulls != 0
+    let mut best: List[u32] = list.filled(group_count, NONE)
+    let want = if most {
+        Greater
+    } else {
+        Less
+    }
+    let batch = 64u64
+    let mut bg: List[u32] = list.filled(batch, 0u32)
+    let mut brow: List[u32] = list.filled(batch, 0u32)
+    let mut bcur: List[u32] = list.filled(batch, 0u32)
+    let mut r0: List[u64] = list.filled(batch, 0u64)
+    let mut r1: List[u64] = list.filled(batch, 0u64)
+    let mut c0: List[u64] = list.filled(batch, 0u64)
+    let mut c1: List[u64] = list.filled(batch, 0u64)
+    let mut cnt = 0u64
+    for i in 0u64 .. n {
+        if i + 16 < n {
+            list.prefetch(best, int.widen(ids[i + 16]))
+        }
+        let row = row_at(rows, i)
+        if has_null && !mask_is_valid(nulls, row) {
+            continue
+        }
+        let g32 = ids[i]
+        let g: u64 = int.widen(g32)
+        let cur = best[g]
+        if cur == NONE {
+            best[g] = int.narrow(row)
+            continue
+        }
+        bg[cnt] = g32
+        brow[cnt] = int.narrow(row)
+        bcur[cnt] = cur
+        cnt += 1
+        if cnt == batch {
+            flush_best_vars(
+                offsets,
+                chars,
+                bg,
+                brow,
+                bcur,
+                mut r0,
+                mut r1,
+                mut c0,
+                mut c1,
+                cnt,
+                want,
+                mut best,
+            )
+            cnt = 0
+        }
+    }
+    if cnt != 0 {
+        flush_best_vars(
+            offsets,
+            chars,
+            bg,
+            brow,
+            bcur,
+            mut r0,
+            mut r1,
+            mut c0,
+            mut c1,
+            cnt,
+            want,
+            mut best,
+        )
+    }
+    take best
+}
+
 /// The row of the least or greatest value in each group, `NONE` for a group without values.
 fn best_rows(b: Body, rows: Rows, groups: Groups, most: bool) -> List[u32] {
+    if !groups.whole {
+        if let Vars(offsets, chars) = view b.data {
+            return best_rows_vars(offsets, chars, b.nulls, rows, groups.ids, groups.count, most)
+        }
+    }
     let n = row_total(rows)
     let f = family(b.dtype)
     let mut best: List[u32] = list.filled(groups.count, NONE)

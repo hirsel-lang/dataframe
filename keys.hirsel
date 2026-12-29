@@ -311,18 +311,25 @@ fn load_source(src: Source, rows: Rows, lo: u64, hi: u64, mut w: List[u64], mut 
 type Slot: plain {
     word: u64,
     id: u32,
-    row: u32,
 }
 
-const EMPTY: Slot = Slot(word: 0, id: NONE, row: 0)
+const EMPTY: Slot = Slot(word: 0, id: NONE)
+
+type StrSlot: plain {
+    hash32: u32,
+    id: u32,
+}
+
+const EMPTY_STR: StrSlot = StrSlot(hash32: 0, id: NONE)
 
 /// Finds a dense id from a value. `Direct(low, ids)` is indexed by the value's distance from
-/// `low`. `Hashed` slots hold the value. `Strings` slots hold its hash and one row of the body
-/// that has it. `Inner(index, ids)` looks a value up among distinct entries first.
+/// `low`. `Hashed` slots hold the value. `Strings` slots hold a 32-bit hash and group id, with
+/// representative rows stored in `reps`. `Inner(index, ids)` looks a value up among distinct
+/// entries first.
 type Table =
     Direct(u64, List[u32])
     | Hashed(List[Slot])
-    | Strings(List[Slot], Shared[Body])
+    | Strings(List[StrSlot], List[u32], Shared[Body])
     | Inner(Box[Index], List[u32])
 
 type Index {
@@ -345,45 +352,103 @@ fn mix(w: u64) -> u64 noalloc {
     hi ^ lo
 }
 
-fn hash_bytes(b: View[Bytes]) -> u64 noalloc {
-    let n = list.len(b)
+fn hash_span(chars: List[u8], start: u64, end: u64) -> u32 noalloc {
+    let n = end - start
     let mut h = mix(n)
-    let mut at = 0u64
-    while n - at >= 8 {
-        let w: u64 = list.word_le(b, at)
+    let mut at = start
+    let limit = if n >= 8 {
+        end - 7
+    } else {
+        start
+    }
+    while at < limit {
+        let w: u64 = list.word_le(chars, at)
         h = mix(h ^ w)
         at += 8
     }
-    if at < n {
+    if at < end {
         let tail: u64 = if n >= 8 {
-            list.word_le(b, n - 8)
+            list.word_le(chars, end - 8)
         } else {
             let mut t = 0u64
-            for i in at .. n {
-                t = (t << 8) | int.widen(b[i])
+            while at < end {
+                t = (t << 8) | int.widen(chars[at])
+                at += 1
             }
             t
         }
         h = mix(h ^ tail)
     }
-    h
+    int.truncate(h ^ (h >> 32))
+}
+
+fn spans_equal(
+    a_chars: List[u8],
+    a0: u64,
+    a1: u64,
+    b_chars: List[u8],
+    b0: u64,
+    b1: u64,
+) -> bool noalloc {
+    let n = a1 - a0
+    if n != b1 - b0 {
+        return false
+    }
+    let mut k = 0u64
+    let limit = if n >= 8 {
+        n - 7
+    } else {
+        0
+    }
+    while k < limit {
+        let wa: u64 = list.word_le(a_chars, a0 + k)
+        let wb: u64 = list.word_le(b_chars, b0 + k)
+        if wa != wb {
+            return false
+        }
+        k += 8
+    }
+    if k < n {
+        if n >= 8 {
+            let wa: u64 = list.word_le(a_chars, a1 - 8)
+            let wb: u64 = list.word_le(b_chars, b1 - 8)
+            return wa == wb
+        }
+        while k < n {
+            if a_chars[a0 + k] != b_chars[b0 + k] {
+                return false
+            }
+            k += 1
+        }
+    }
+    true
 }
 
 fn is_known(known: List[u64], i: u64) -> bool noalloc {
     (known[i / 64] >> (i % 64)) & 1 == 1
 }
 
-fn grown(slots: List[Slot], strings: bool) -> List[Slot] {
-    let mut next: List[Slot] = list.filled(list.len(slots) * 4, EMPTY)
+fn grown(slots: List[Slot]) -> List[Slot] {
+    let mut next: List[Slot] = list.filled(list.len(slots) * 2, EMPTY)
     let mask = list.len(next) - 1
     for s in slots {
         if s.id != NONE {
-            let mut at = if strings {
-                s.word
-            } else {
-                mix(s.word)
+            let mut at = mix(s.word) & mask
+            while next[at].id != NONE {
+                at = (at + 1) & mask
             }
-                & mask
+            next[at] = s
+        }
+    }
+    take next
+}
+
+fn grown_strings(slots: List[StrSlot]) -> List[StrSlot] {
+    let mut next: List[StrSlot] = list.filled(list.len(slots) * 2, EMPTY_STR)
+    let mask = list.len(next) - 1
+    for s in slots {
+        if s.id != NONE {
+            let mut at = int.widen(s.hash32) & mask
             while next[at].id != NONE {
                 at = (at + 1) & mask
             }
@@ -755,7 +820,7 @@ fn factorize_words(src: Source, rows: Rows, group_nulls: bool) -> Keys {
             },
             Hashed(mut slots) => {
                 while (list.len(firsts) + (hi - lo)) * 2 > list.len(slots) {
-                    slots = grown(slots, false)
+                    slots = grown(slots)
                 }
                 let mask = list.len(slots) - 1
                 if list.len(slots) > BLOCK * 16 {
@@ -776,7 +841,7 @@ fn factorize_words(src: Source, rows: Rows, group_nulls: bool) -> Keys {
                     let mut id = slots[at].id
                     if id == NONE {
                         id = int.narrow(list.len(firsts))
-                        slots[at] = Slot(word, id, row: 0)
+                        slots[at] = Slot(word, id)
                         list.push(mut firsts, int.narrow(lo + i))
                     }
                     list.push(mut ids, id)
@@ -816,76 +881,149 @@ fn string_at(b: Body, row: u64) -> View[Bytes] in b noalloc {
     }
 }
 
-/// The slot of `s` or the empty slot where it belongs.
-fn string_slot(slots: List[Slot], owner: Body, hash: u64, s: View[Bytes]) -> u64 noalloc {
+/// The slot of `chars[start .. end]` or the empty slot where it belongs.
+fn string_slot_vars(
+    slots: List[StrSlot],
+    reps: List[u32],
+    o_offsets: List[u64],
+    o_chars: List[u8],
+    hash32: u32,
+    chars: List[u8],
+    start: u64,
+    end: u64,
+) -> u64 noalloc {
     let mask = list.len(slots) - 1
-    let mut at = hash & mask
+    let mut at = int.widen(hash32) & mask
     while true {
         let slot = slots[at]
-        if slot.id == NONE || (slot.word == hash && string_at(owner, int.widen(slot.row)) == s) {
+        if slot.id == NONE {
             break
+        }
+        if slot.hash32 == hash32 {
+            let rep: u64 = int.widen(reps[int.widen(slot.id)])
+            if spans_equal(o_chars, o_offsets[rep], o_offsets[rep + 1], chars, start, end) {
+                break
+            }
         }
         at = (at + 1) & mask
     }
     at
 }
 
-/// Hashes of the visited strings `lo .. hi`, zero for a null.
-fn string_hashes(b: Body, rows: Rows, lo: u64, hi: u64, mut w: List[u64]) {
-    list.clear(mut w)
-    for i in lo .. hi {
-        let row = row_at(rows, i)
-        list.push(
-            mut w,
-            if mask_is_valid(b.nulls, row) {
-                hash_bytes(string_at(b, row))
-            } else {
-                0
-            },
-        )
+fn fill_string_hashes(
+    offsets: List[u64],
+    chars: List[u8],
+    nulls: NullMask,
+    rows: Rows,
+    lo: u64,
+    hi: u64,
+    mut w: List[u32],
+) noalloc {
+    let count = hi - lo
+    let has_null = nulls.nulls != 0
+    match rows {
+        All(_) => {
+            let mut i = 0u64
+            while i < count {
+                let row = lo + i
+                if i + 16 < count {
+                    list.prefetch(chars, offsets[row + 16])
+                }
+                w[i] = if !has_null || mask_is_valid(nulls, row) {
+                    hash_span(chars, offsets[row], offsets[row + 1])
+                } else {
+                    0
+                }
+                i += 1
+            }
+        },
+        Listed(rs) => {
+            let mut i = 0u64
+            while i < count {
+                if i + 16 < count {
+                    list.prefetch(chars, offsets[int.widen(rs[lo + i + 16])])
+                }
+                let row: u64 = int.widen(rs[lo + i])
+                w[i] = if !has_null || mask_is_valid(nulls, row) {
+                    hash_span(chars, offsets[row], offsets[row + 1])
+                } else {
+                    0
+                }
+                i += 1
+            }
+        },
     }
 }
 
 fn factorize_strings(b: Shared[Body], rows: Rows, group_nulls: bool) -> Keys {
+    let Vars(offsets, chars) = view b.data else {
+        fail("factorize_strings: not a Vars column")
+    }
     let n = row_total(rows)
-    let mut slots: List[Slot] = list.filled(BLOCK, EMPTY)
+    let mut init_cap = BLOCK
+    let target = order.min(n, 65536)
+    while init_cap < target {
+        init_cap = init_cap * 2
+    }
+    let mut slots: List[StrSlot] = list.filled(init_cap, EMPTY_STR)
     let mut null_id = NONE
     let mut ids: List[u32] = list.with_capacity(n)
     let mut firsts: List[u32] = list.new()
-    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut reps: List[u32] = list.new()
+    let mut w: List[u32] = list.filled(BLOCK, 0u32)
+    let has_null = b.nulls.nulls != 0
     let mut lo = 0u64
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
-        string_hashes(b, rows, lo, hi, mut w)
-        while (list.len(firsts) + (hi - lo)) * 2 > list.len(slots) {
-            slots = grown(slots, true)
+        let chunk = hi - lo
+        fill_string_hashes(offsets, chars, b.nulls, rows, lo, hi, mut w)
+        while (list.len(firsts) + chunk) * 10 > list.len(slots) * 7 {
+            slots = grown_strings(slots)
         }
         let mask = list.len(slots) - 1
-        if list.len(slots) > BLOCK * 16 {
-            for hash in w {
-                list.prefetch(slots, hash & mask)
+        let prefetch_slots = list.len(slots) > BLOCK * 8
+        for i in 0u64 .. chunk {
+            if prefetch_slots && i + 16 < chunk {
+                list.prefetch(slots, int.widen(w[i + 16]) & mask)
             }
-        }
-        for i in 0u64 .. hi - lo {
             let row = row_at(rows, lo + i)
-            if !mask_is_valid(b.nulls, row) {
-                list.push(mut ids, null_row(group_nulls, lo + i, mut null_id, mut firsts))
+            if has_null && !mask_is_valid(b.nulls, row) {
+                let prev = list.len(firsts)
+                let id = null_row(group_nulls, lo + i, mut null_id, mut firsts)
+                if list.len(firsts) != prev {
+                    list.push(mut reps, NONE)
+                }
+                list.push(mut ids, id)
                 continue
             }
-            let hash = w[i]
-            let at = string_slot(slots, b, hash, string_at(b, row))
+            let hash32 = w[i]
+            let at = string_slot_vars(
+                slots,
+                reps,
+                offsets,
+                chars,
+                hash32,
+                chars,
+                offsets[row],
+                offsets[row + 1],
+            )
             let mut id = slots[at].id
             if id == NONE {
                 id = int.narrow(list.len(firsts))
-                slots[at] = Slot(word: hash, id, row: int.narrow(row))
+                slots[at] = StrSlot(hash32, id)
                 list.push(mut firsts, int.narrow(lo + i))
+                list.push(mut reps, int.narrow(row))
             }
             list.push(mut ids, id)
         }
         lo = hi
     }
     Keys(
-        index: Index(table: Strings(take slots, shared.share(b)), count: list.len(firsts), null_id),
+        index: Index(
+            table: Strings(take slots, take reps, shared.share(b)),
+            count: list.len(firsts),
+            null_id,
+        ),
         ids: take ids,
         firsts: take firsts,
     )
@@ -934,23 +1072,44 @@ fn find_values(index: Index, b: Shared[Body], rows: Rows) -> List[u32] {
             }
             take ids
         },
-        Strings(slots, owner) => {
+        Strings(slots, reps, owner) => {
+            let (
+                Vars(o_offsets, o_chars),
+                Vars(offsets, chars),
+            ) = (view owner.data, view b.data) else {
+                fail("find_values: not a Vars column")
+            }
             let n = row_total(rows)
             let mut ids: List[u32] = list.with_capacity(n)
-            let mut w: List[u64] = list.with_capacity(BLOCK)
+            let mut w: List[u32] = list.filled(BLOCK, 0u32)
+            let mask = list.len(slots) - 1
+            let has_null = b.nulls.nulls != 0
             let mut lo = 0u64
             while lo < n {
                 let hi = order.min(lo + BLOCK, n)
-                string_hashes(b, rows, lo, hi, mut w)
-                for hash in w {
-                    list.prefetch(slots, hash & (list.len(slots) - 1))
-                }
-                for i in 0u64 .. hi - lo {
+                let chunk = hi - lo
+                fill_string_hashes(offsets, chars, b.nulls, rows, lo, hi, mut w)
+                for i in 0u64 .. chunk {
+                    if i + 16 < chunk {
+                        list.prefetch(slots, int.widen(w[i + 16]) & mask)
+                    }
                     let row = row_at(rows, lo + i)
                     list.push(
                         mut ids,
-                        if mask_is_valid(b.nulls, row) {
-                            slots[string_slot(slots, owner, w[i], string_at(b, row))].id
+                        if !has_null || mask_is_valid(b.nulls, row) {
+                            slots[
+                                string_slot_vars(
+                                    slots,
+                                    reps,
+                                    o_offsets,
+                                    o_chars,
+                                    w[i],
+                                    chars,
+                                    offsets[row],
+                                    offsets[row + 1],
+                                )
+                            ]
+                                .id
                         } else {
                             NONE
                         },

@@ -651,6 +651,51 @@ fn pick_mask(m: NullMask, rows: List[u32]) -> NullMask {
     mask_from_words(take words, n)
 }
 
+fn gather_vars_offsets(
+    offsets: List[u64],
+    rows: List[u32],
+    mut starts: List[u64],
+    mut ends: List[u64],
+) -> u64 noalloc {
+    let len = list.len(rows)
+    let mut size = 0u64
+    let mut i = 0u64
+    while i < len {
+        if i + 24 < len {
+            let next_r = rows[i + 24]
+            if next_r != NONE {
+                list.prefetch(offsets, int.widen(next_r))
+            }
+        }
+        let r = rows[i]
+        if r != NONE {
+            let r: u64 = int.widen(r)
+            let s = offsets[r]
+            starts[i] = s
+            size += offsets[r + 1] - s
+        }
+        ends[i + 1] = size
+        i += 1
+    }
+    size
+}
+
+fn gather_vars_bytes(chars: List[u8], starts: List[u64], ends: List[u64], mut out: List[u8]) {
+    let len = list.len(starts)
+    let mut i = 0u64
+    while i < len {
+        if i + 24 < len && ends[i + 25] > ends[i + 24] {
+            list.prefetch(chars, starts[i + 24])
+        }
+        let n = ends[i + 1] - ends[i]
+        if n != 0 {
+            let s = starts[i]
+            list.append(mut out, list.slice(chars, s, s + n))
+        }
+        i += 1
+    }
+}
+
 /// The values at `rows`, where `NONE` gives a null. A dictionary is shared, and runs picked in
 /// ascending order stay runs.
 fn gather(b: Body, rows: List[u32]) -> Body {
@@ -664,23 +709,11 @@ fn gather(b: Body, rows: List[u32]) -> Body {
         F32s(xs) => F32s(pick(xs, rows, 0.0f32)),
         F64s(xs) => F64s(pick(xs, rows, 0.0f64)),
         Vars(offsets, chars) => {
-            let mut ends: List[u64] = list.with_capacity(len + 1)
-            list.push(mut ends, 0u64)
-            let mut size = 0u64
-            for r in rows {
-                if r != NONE {
-                    let r: u64 = int.widen(r)
-                    size += offsets[r + 1] - offsets[r]
-                }
-                list.push(mut ends, size)
-            }
+            let mut ends: List[u64] = list.filled(len + 1, 0u64)
+            let mut starts: List[u64] = list.filled(len, 0u64)
+            let size = gather_vars_offsets(offsets, rows, mut starts, mut ends)
             let mut out: List[u8] = list.with_capacity(size)
-            for r in rows {
-                if r != NONE {
-                    let r: u64 = int.widen(r)
-                    list.append(mut out, list.slice(chars, offsets[r], offsets[r + 1]))
-                }
-            }
+            gather_vars_bytes(chars, starts, ends, mut out)
             Vars(take ends, take out)
         },
         Coded(
