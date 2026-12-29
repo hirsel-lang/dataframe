@@ -36,7 +36,7 @@ a filter hid. A frame has at most 4294967294 rows.
 - `SumOverflow` refuses a filter whose integer arithmetic overflows for a row still in the frame,
   and an integer `Sum` whose total does not fit its type.
 
-`frame_join` builds its table from the right frame, so put the smaller one there. The result
+`frame_join` builds its table from the smaller frame. The result
 leaves out the right frame's keys. Every operation that allocates returns `Capacity` if the
 caller's memory bound refuses it, and changes nothing.
 
@@ -81,28 +81,28 @@ floating-point sums. Best query times are bold.
 
 | Query | Rows | Engine | Query ms | Load ms | Peak MB |
 | --- | --- | --- | ---: | ---: | ---: |
-| `count` | 10M | Hirsel | 12.8 | 123 | 83 |
-| | | DuckDB | 13.2 | 173 | 104 |
-| | | Polars | **2.9** | 20 | 90 |
-| `sums` | 10M | Hirsel | 18.2 | 201 | 124 |
-| | | DuckDB | 10.9 | 280 | 128 |
-| | | Polars | **8.0** | 46 | 111 |
-| `models` | 10M | Hirsel | **19.4** | 103 | 83 |
-| | | DuckDB | 81.2 | 297 | 128 |
-| | | Polars | 30.7 | 80 | 227 |
-| `phrases` | 10M | Hirsel | 1897 | 3042 | 2038 |
-| | | DuckDB | 1509 | 2082 | 1700 |
-| | | Polars | **1146** | 1383 | 1819 |
-| `inner` | 6M and 1.5M | Hirsel | **85.2** | 352 | 214 |
-| | | DuckDB | 101.4 | 338 | 398 |
-| | | Polars | 122.1 | 166 | 370 |
-| `left` | 1.5M and 6M | Hirsel | 123.6 | 350 | 245 |
-| | | DuckDB | **65.2** | 331 | 335 |
-| | | Polars | 95.9 | 152 | 391 |
+| `count` | 10M | Hirsel | **0.6** | 38 | 26 |
+| | | DuckDB | 6.4 | 91 | 105 |
+| | | Polars | 1.7 | 9 | 91 |
+| `sums` | 10M | Hirsel | **3.7** | 85 | 50 |
+| | | DuckDB | 6.0 | 163 | 130 |
+| | | Polars | 4.2 | 23 | 111 |
+| `models` | 10M | Hirsel | **3.2** | 39 | 26 |
+| | | DuckDB | 37.8 | 116 | 130 |
+| | | Polars | 16.4 | 49 | 228 |
+| `phrases` | 10M | Hirsel | **373** | 1702 | 2036 |
+| | | DuckDB | 652 | 1113 | 1729 |
+| | | Polars | 412 | 721 | 1866 |
+| `inner` | 6M and 1.5M | Hirsel | **22.1** | 204 | 168 |
+| | | DuckDB | 54.8 | 203 | 401 |
+| | | Polars | 65.3 | 97 | 373 |
+| `left` | 1.5M and 6M | Hirsel | **30.6** | 208 | 182 |
+| | | DuckDB | 37.2 | 202 | 336 |
+| | | Polars | 45.0 | 97 | 398 |
 
-Hirsel wins the low-cardinality group-by and the inner join. It loses the other four queries,
-`count` by four times and `phrases` by 1.7 times against Polars. Its load is slower than that of
-Polars everywhere and two times slower on `phrases`.
+Hirsel wins all six queries in this run, from 1.1 times faster than Polars on `phrases` and `sums`
+to 5.1 times on `models`, and uses less memory than either peer on five of the six. Its Parquet
+load is still slower than Polars on five of the six queries and 2.4 times slower on `phrases`.
 
 The first four queries use the first ten files of the partitioned ClickBench dataset, 10 million
 rows. `phrases` is ClickBench Q23 without its `LIKE`, which `Expr` does not have, and with every
