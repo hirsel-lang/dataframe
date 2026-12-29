@@ -8,16 +8,6 @@ type Matches {
     rows: List[u32],
 }
 
-fn match_count(m: Matches, id: u32) -> u64 noalloc {
-    if id == NONE {
-        0
-    } else if list.is_empty(m.starts) {
-        1
-    } else {
-        int.widen(m.starts[int.widen(id) + 1] - m.starts[int.widen(id)])
-    }
-}
-
 fn group_matches(
     ids: List[u32],
     take unique_firsts: Option[List[u32]],
@@ -97,12 +87,14 @@ fn join_output(
     rs: List[u64],
     take from_left: List[u32],
     take from_right: List[u32],
+    right_dense: bool,
 ) -> Result[Frame, Fault] {
-    let from_left = Listed(take from_left)
-    let from_right = Listed(take from_right)
     let mut cols: List[Column] = list.new()
     for c in left.cols {
-        list.push(mut cols, gather_column(c, from_left))
+        list.push(
+            mut cols,
+            Column(name: clone(c.name), body: shared.new(gather_dense(c.body, from_left))),
+        )
     }
     for i in 0u64 .. list.len(right.cols) {
         let mut is_key = false
@@ -110,10 +102,103 @@ fn join_output(
             is_key = is_key || r == i
         }
         if !is_key {
-            list.push(mut cols, gather_column(right.cols[i], from_right))
+            let c = view right.cols[i]
+            let body = if right_dense {
+                gather_dense(c.body, from_right)
+            } else {
+                gather(c.body, from_right)
+            }
+            list.push(mut cols, Column(name: clone(c.name), body: shared.new(take body)))
         }
     }
     frame_new(take cols)
+}
+
+fn fill_joined_rows(
+    lids: List[u32],
+    lrows: Rows,
+    starts: List[u32],
+    mrows: List[u32],
+    unique: bool,
+    keep_unmatched: bool,
+    mut from_left: List[u32],
+    mut from_right: List[u32],
+) noalloc {
+    let n = list.len(lids)
+    let mut out = 0u64
+    let mut i = 0u64
+    match lrows {
+        All(_) => while i < n {
+            let row: u32 = int.narrow(i)
+            let id = lids[i]
+            if id == NONE {
+                if keep_unmatched {
+                    from_left[out] = row
+                    from_right[out] = NONE
+                    out += 1
+                }
+            } else if unique {
+                from_left[out] = row
+                from_right[out] = mrows[int.widen(id)]
+                out += 1
+            } else {
+                let idx: u64 = int.widen(id)
+                let first: u64 = int.widen(starts[idx])
+                let end: u64 = int.widen(starts[idx + 1])
+                if first == end {
+                    if keep_unmatched {
+                        from_left[out] = row
+                        from_right[out] = NONE
+                        out += 1
+                    }
+                } else {
+                    let mut k = first
+                    while k < end {
+                        from_left[out] = row
+                        from_right[out] = mrows[k]
+                        out += 1
+                        k += 1
+                    }
+                }
+            }
+            i += 1
+        },
+        Listed(rs) => while i < n {
+            let row = rs[i]
+            let id = lids[i]
+            if id == NONE {
+                if keep_unmatched {
+                    from_left[out] = row
+                    from_right[out] = NONE
+                    out += 1
+                }
+            } else if unique {
+                from_left[out] = row
+                from_right[out] = mrows[int.widen(id)]
+                out += 1
+            } else {
+                let idx: u64 = int.widen(id)
+                let first: u64 = int.widen(starts[idx])
+                let end: u64 = int.widen(starts[idx + 1])
+                if first == end {
+                    if keep_unmatched {
+                        from_left[out] = row
+                        from_right[out] = NONE
+                        out += 1
+                    }
+                } else {
+                    let mut k = first
+                    while k < end {
+                        from_left[out] = row
+                        from_right[out] = mrows[k]
+                        out += 1
+                        k += 1
+                    }
+                }
+            }
+            i += 1
+        },
+    }
 }
 
 fn emit_joined_rows(
@@ -123,41 +208,82 @@ fn emit_joined_rows(
     kind: JoinKind,
 ) -> Result[(List[u32], List[u32]), Fault] {
     let mut total = 0u64
-    for id in lids {
-        let n = match_count(matches, id)
-        total += if n == 0 && kind == Left {
-            1
-        } else {
-            n
+    let keep_unmatched = kind == Left
+    let unique = list.is_empty(matches.starts)
+    if unique {
+        for id in lids {
+            if id != NONE || keep_unmatched {
+                total += 1
+            }
+        }
+    } else {
+        for id in lids {
+            let n: u64 = if id == NONE {
+                0
+            } else {
+                let idx: u64 = int.widen(id)
+                int.widen(matches.starts[idx + 1] - matches.starts[idx])
+            }
+            total += if n == 0 && keep_unmatched {
+                1
+            } else {
+                n
+            }
         }
     }
     if total > MAX_ROWS {
         return Error(LengthMismatch(total, MAX_ROWS))
     }
-    let mut from_left: List[u32] = list.with_capacity(total)
-    let mut from_right: List[u32] = list.with_capacity(total)
-    for i in 0u64 .. list.len(lids) {
-        let row: u32 = int.narrow(row_at(lrows, i))
-        let id = lids[i]
-        let n = match_count(matches, id)
-        if n == 0 {
-            if kind == Left {
-                list.push(mut from_left, row)
-                list.push(mut from_right, NONE)
+    let mut from_left: List[u32] = list.filled(total, 0u32)
+    let mut from_right: List[u32] = list.filled(total, 0u32)
+    fill_joined_rows(
+        lids,
+        lrows,
+        matches.starts,
+        matches.rows,
+        unique,
+        keep_unmatched,
+        mut from_left,
+        mut from_right,
+    )
+    Ok((take from_left, take from_right))
+}
+
+fn fill_matched_inner(
+    hit_lrows: List[u32],
+    hit_ids: List[u32],
+    starts: List[u32],
+    mrows: List[u32],
+    unique: bool,
+    mut from_left: List[u32],
+    mut from_right: List[u32],
+) noalloc {
+    let n = list.len(hit_ids)
+    let mut out = 0u64
+    let mut i = 0u64
+    if unique {
+        while i < n {
+            from_left[out] = hit_lrows[i]
+            from_right[out] = mrows[int.widen(hit_ids[i])]
+            out += 1
+            i += 1
+        }
+    } else {
+        while i < n {
+            let row = hit_lrows[i]
+            let id: u64 = int.widen(hit_ids[i])
+            let first: u64 = int.widen(starts[id])
+            let end: u64 = int.widen(starts[id + 1])
+            let mut k = first
+            while k < end {
+                from_left[out] = row
+                from_right[out] = mrows[k]
+                out += 1
+                k += 1
             }
-            continue
-        }
-        let first: u64 = if list.is_empty(matches.starts) {
-            int.widen(id)
-        } else {
-            int.widen(matches.starts[int.widen(id)])
-        }
-        for k in first .. first + n {
-            list.push(mut from_left, row)
-            list.push(mut from_right, matches.rows[k])
+            i += 1
         }
     }
-    Ok((take from_left, take from_right))
 }
 
 fn emit_matched_inner(
@@ -165,31 +291,30 @@ fn emit_matched_inner(
     hit_ids: List[u32],
     matches: Matches,
 ) -> Result[(List[u32], List[u32]), Fault] {
+    let unique = list.is_empty(matches.starts)
     let mut total = 0u64
-    for id in hit_ids {
-        total += match_count(matches, id)
+    if unique {
+        total = list.len(hit_ids)
+    } else {
+        for id in hit_ids {
+            let idx: u64 = int.widen(id)
+            total += int.widen(matches.starts[idx + 1] - matches.starts[idx])
+        }
     }
     if total > MAX_ROWS {
         return Error(LengthMismatch(total, MAX_ROWS))
     }
-    let mut from_left: List[u32] = list.with_capacity(total)
-    let mut from_right: List[u32] = list.with_capacity(total)
-    let unique = list.is_empty(matches.starts)
-    for i in 0u64 .. list.len(hit_ids) {
-        let row = hit_lrows[i]
-        let id: u64 = int.widen(hit_ids[i])
-        if unique {
-            list.push(mut from_left, row)
-            list.push(mut from_right, matches.rows[id])
-        } else {
-            let first: u64 = int.widen(matches.starts[id])
-            let end: u64 = int.widen(matches.starts[id + 1])
-            for k in first .. end {
-                list.push(mut from_left, row)
-                list.push(mut from_right, matches.rows[k])
-            }
-        }
-    }
+    let mut from_left: List[u32] = list.filled(total, 0u32)
+    let mut from_right: List[u32] = list.filled(total, 0u32)
+    fill_matched_inner(
+        hit_lrows,
+        hit_ids,
+        matches.starts,
+        matches.rows,
+        unique,
+        mut from_left,
+        mut from_right,
+    )
     Ok((take from_left, take from_right))
 }
 
@@ -222,9 +347,8 @@ pub fn frame_join(
                 list.push(mut ls, l)
                 list.push(mut rs, r)
             }
-            let lrows = live_rows(left)
-            let rrows = live_rows(right)
-            if row_total(lrows) < row_total(rrows) {
+            if frame_rows(left) < frame_rows(right) {
+                let lrows = live_rows(left)
                 let mut keys = factorize(left.cols[ls[0]].body, lrows, Keyed, false)
                 if list.len(on) == 1 {
                     let rbody = view right.cols[rs[0]].body
@@ -236,7 +360,7 @@ pub fn frame_join(
                             let (
                                 hit_rrows,
                                 hit_ids,
-                            ) = probe_direct_i64_matched(xs, rrows, low ^ SIGN, by_value)
+                            ) = probe_direct_i64_mask(xs, right.live, low ^ SIGN, by_value)
                             let Keys(index: index, ids: take lids, ..) = take keys
                             if kind == Semi || kind == Anti {
                                 let mut matched: List[bool] = list.filled(index.count, false)
@@ -266,10 +390,18 @@ pub fn frame_join(
                                 take from_left,
                                 take from_right,
                             ) = emit_joined_rows(lids, lrows, matches, kind)?
-                            return join_output(left, right, rs, take from_left, take from_right)
+                            return join_output(
+                                left,
+                                right,
+                                rs,
+                                take from_left,
+                                take from_right,
+                                kind == Inner,
+                            )
                         }
                     }
                 }
+                let rrows = live_rows(right)
                 let mut rids = find_values(keys.index, right.cols[rs[0]].body, rrows)
                 for k in 1u64 .. list.len(on) {
                     let more = factorize(left.cols[ls[k]].body, lrows, Keyed, false)
@@ -317,8 +449,9 @@ pub fn frame_join(
                     take from_left,
                     take from_right,
                 ) = emit_joined_rows(lids, lrows, matches, kind)?
-                return join_output(left, right, rs, take from_left, take from_right)
+                return join_output(left, right, rs, take from_left, take from_right, kind == Inner)
             }
+            let rrows = live_rows(right)
             let mut keys = factorize(right.cols[rs[0]].body, rrows, Keyed, false)
             if list.len(on) == 1 && kind == Inner {
                 let lbody = view left.cols[ls[0]].body
@@ -330,17 +463,18 @@ pub fn frame_join(
                         let (
                             hit_lrows,
                             hit_ids,
-                        ) = probe_direct_i64_matched(xs, lrows, low ^ SIGN, by_value)
+                        ) = probe_direct_i64_mask(xs, left.live, low ^ SIGN, by_value)
                         let Keys(index: index, ids: take rids, firsts: take firsts) = take keys
                         let matches = group_matches(rids, Some(take firsts), index.count, rrows)
                         let (
                             take from_left,
                             take from_right,
                         ) = emit_matched_inner(hit_lrows, hit_ids, matches)?
-                        return join_output(left, right, rs, take from_left, take from_right)
+                        return join_output(left, right, rs, take from_left, take from_right, true)
                     }
                 }
             }
+            let lrows = live_rows(left)
             let mut ids = find_values(keys.index, left.cols[ls[0]].body, lrows)
             for k in 1u64 .. list.len(on) {
                 let more = factorize(right.cols[rs[k]].body, rrows, Keyed, false)
@@ -377,7 +511,7 @@ pub fn frame_join(
             let Keys(index: index, ids: take rids, firsts: take firsts) = take keys
             let matches = group_matches(rids, Some(take firsts), index.count, rrows)
             let (take from_left, take from_right) = emit_joined_rows(ids, lrows, matches, kind)?
-            join_output(left, right, rs, take from_left, take from_right)
+            join_output(left, right, rs, take from_left, take from_right, kind == Inner)
         },
     ))
 }

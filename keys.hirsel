@@ -665,48 +665,128 @@ fn find_i64_direct_listed(
     }
 }
 
-/// Returns `(row_numbers, matched_ids)` for rows in `rows` whose `i64` key hits `by_value`.
-fn probe_direct_i64_matched(
+fn probe_direct_i64_chunk_all(
     xs: List[i64],
-    rows: Rows,
+    lo: u64,
+    hi: u64,
+    base: u64,
+    by_value: List[u32],
+    mut out_rows: List[u32],
+    mut out_ids: List[u32],
+) -> u64 noalloc {
+    let size = list.len(by_value)
+    let mut cnt = 0u64
+    let mut i = lo
+    while i < hi {
+        if i + 24 < hi {
+            let pat = int.wrapping_sub(bits_of(xs[i + 24]), base)
+            if pat < size {
+                list.prefetch(by_value, pat)
+            }
+        }
+        let at = int.wrapping_sub(bits_of(xs[i]), base)
+        if at < size {
+            let id = by_value[at]
+            if id != NONE {
+                out_rows[cnt] = int.narrow(i)
+                out_ids[cnt] = id
+                cnt += 1
+            }
+        }
+        i += 1
+    }
+    cnt
+}
+
+fn probe_direct_i64_chunk_mask(
+    xs: List[i64],
+    words: List[u64],
+    w_lo: u64,
+    w_hi: u64,
+    base: u64,
+    by_value: List[u32],
+    mut out_rows: List[u32],
+    mut out_ids: List[u32],
+) -> u64 noalloc {
+    let size = list.len(by_value)
+    let mut cnt = 0u64
+    let mut w = w_lo
+    while w < w_hi {
+        let mut bits = words[w]
+        let row_base = w * 64
+        while bits != 0 {
+            let tz: u64 = int.widen(int.trailing_zeros(bits))
+            let r = row_base + tz
+            let at = int.wrapping_sub(bits_of(xs[r]), base)
+            if at < size {
+                let id = by_value[at]
+                if id != NONE {
+                    out_rows[cnt] = int.narrow(r)
+                    out_ids[cnt] = id
+                    cnt += 1
+                }
+            }
+            bits &= bits - 1
+        }
+        w += 1
+    }
+    cnt
+}
+
+/// Returns `(row_numbers, matched_ids)` for live rows of `live` whose `i64` key hits `by_value`.
+fn probe_direct_i64_mask(
+    xs: List[i64],
+    live: NullMask,
     base: u64,
     by_value: List[u32],
 ) -> (List[u32], List[u32]) {
-    let n = row_total(rows)
-    let size = list.len(by_value)
-    let cap = order.min(n, 4096)
-    let mut hit_rows: List[u32] = list.with_capacity(cap)
-    let mut hit_ids: List[u32] = list.with_capacity(cap)
-    match rows {
-        All(m) => {
-            let mut i = 0u64
-            while i < m {
-                let at = int.wrapping_sub(bits_of(xs[i]), base)
-                if at < size {
-                    let id = by_value[at]
-                    if id != NONE {
-                        list.push(mut hit_rows, int.narrow(i))
-                        list.push(mut hit_ids, id)
-                    }
-                }
-                i += 1
+    let n = live.len - live.nulls
+    let chunk = order.min(n, BLOCK)
+    let mut hit_rows: List[u32] = list.with_capacity(chunk)
+    let mut hit_ids: List[u32] = list.with_capacity(chunk)
+    let mut buf_rows: List[u32] = list.filled(BLOCK, 0u32)
+    let mut buf_ids: List[u32] = list.filled(BLOCK, 0u32)
+    if live.nulls == 0 {
+        let mut lo = 0u64
+        while lo < live.len {
+            let hi = order.min(lo + BLOCK, live.len)
+            let cnt = probe_direct_i64_chunk_all(
+                xs,
+                lo,
+                hi,
+                base,
+                by_value,
+                mut buf_rows,
+                mut buf_ids,
+            )
+            if cnt != 0 {
+                list.append(mut hit_rows, list.slice(buf_rows, 0, cnt))
+                list.append(mut hit_ids, list.slice(buf_ids, 0, cnt))
             }
-        },
-        Listed(rs) => {
-            let mut i = 0u64
-            while i < n {
-                let r = rs[i]
-                let at = int.wrapping_sub(bits_of(xs[int.widen(r)]), base)
-                if at < size {
-                    let id = by_value[at]
-                    if id != NONE {
-                        list.push(mut hit_rows, r)
-                        list.push(mut hit_ids, id)
-                    }
-                }
-                i += 1
-            }
-        },
+            lo = hi
+        }
+        return (take hit_rows, take hit_ids)
+    }
+    let total_words = list.len(live.words)
+    let words_per_chunk = BLOCK / 64
+    let mut w_lo = 0u64
+    while w_lo < total_words {
+        let w_hi = order.min(w_lo + words_per_chunk, total_words)
+        let cnt = probe_direct_i64_chunk_mask(
+            xs,
+            live.words,
+            w_lo,
+            w_hi,
+            base,
+            by_value,
+            mut buf_rows,
+            mut buf_ids,
+        )
+        if cnt != 0 {
+            list.append(mut hit_rows, list.slice(buf_rows, 0, cnt))
+            list.append(mut hit_ids, list.slice(buf_ids, 0, cnt))
+        }
+        w_lo = w_hi
     }
     (take hit_rows, take hit_ids)
 }

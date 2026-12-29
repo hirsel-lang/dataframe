@@ -828,32 +828,90 @@ fn fill_coded32_two(
     valid
 }
 
+fn fill_coded8_chunk(
+    codes: List[u8],
+    truth_of: List[u8],
+    base: u64,
+    mut buf: List[u8],
+    count: u64,
+) noalloc {
+    let mut i = 0u64
+    let limit = if count >= 4 {
+        count - 3
+    } else {
+        0
+    }
+    while i < limit {
+        buf[i] = truth_of[int.widen(codes[base + i])]
+        buf[i + 1] = truth_of[int.widen(codes[base + i + 1])]
+        buf[i + 2] = truth_of[int.widen(codes[base + i + 2])]
+        buf[i + 3] = truth_of[int.widen(codes[base + i + 3])]
+        i += 4
+    }
+    while i < count {
+        buf[i] = truth_of[int.widen(codes[base + i])]
+        i += 1
+    }
+}
+
+fn fill_coded16_chunk(
+    codes: List[u16],
+    truth_of: List[u8],
+    base: u64,
+    mut buf: List[u8],
+    count: u64,
+) noalloc {
+    let mut i = 0u64
+    let limit = if count >= 4 {
+        count - 3
+    } else {
+        0
+    }
+    while i < limit {
+        buf[i] = truth_of[int.widen(codes[base + i])]
+        buf[i + 1] = truth_of[int.widen(codes[base + i + 1])]
+        buf[i + 2] = truth_of[int.widen(codes[base + i + 2])]
+        buf[i + 3] = truth_of[int.widen(codes[base + i + 3])]
+        i += 4
+    }
+    while i < count {
+        buf[i] = truth_of[int.widen(codes[base + i])]
+        i += 1
+    }
+}
+
+fn pack_flag_chunk(buf: List[u8], mut words: List[u64], w_lo: u64, w_count: u64) -> u64 noalloc {
+    let zero: Simd[u8, 32] = simd.splat(0u8)
+    let mut valid = 0u64
+    let mut k = 0u64
+    while k < w_count {
+        let off = k * 64
+        let v0: Simd[u8, 32] = list.lanes(buf, off)
+        let v1: Simd[u8, 32] = list.lanes(buf, off + 32)
+        let word = (simd.bitmask(simd.eq(v0, zero)) | (simd.bitmask(simd.eq(v1, zero)) << 32))
+            ^ int.U64_MAX
+        words[w_lo + k] = word
+        valid += int.widen(int.count_ones(word))
+        k += 1
+    }
+    valid
+}
+
 fn fill_coded8_table(
     codes: List[u8],
     truth_of: List[u8],
     mut words: List[u64],
     full_words: u64,
-) -> u64 noalloc {
+) -> u64 {
+    let mut buf: List[u8] = list.filled(BLOCK, 0u8)
+    let words_per_chunk = BLOCK / 64
     let mut valid = 0u64
     let mut w = 0u64
     while w < full_words {
-        let base = w * 64
-        let mut yes = 0u64
-        for g in 0u64 .. 8 {
-            let p = base + g * 8
-            let eight: u64 = int.widen(truth_of[int.widen(codes[p])])
-                | (int.widen(truth_of[int.widen(codes[p + 1])]) << 8)
-                | (int.widen(truth_of[int.widen(codes[p + 2])]) << 16)
-                | (int.widen(truth_of[int.widen(codes[p + 3])]) << 24)
-                | (int.widen(truth_of[int.widen(codes[p + 4])]) << 32)
-                | (int.widen(truth_of[int.widen(codes[p + 5])]) << 40)
-                | (int.widen(truth_of[int.widen(codes[p + 6])]) << 48)
-                | (int.widen(truth_of[int.widen(codes[p + 7])]) << 56)
-            yes |= packed_bits(eight, 0) << (g * 8)
-        }
-        words[w] = yes
-        valid += int.widen(int.count_ones(yes))
-        w += 1
+        let take_w = order.min(words_per_chunk, full_words - w)
+        fill_coded8_chunk(codes, truth_of, w * 64, mut buf, take_w * 64)
+        valid += pack_flag_chunk(buf, mut words, w, take_w)
+        w += take_w
     }
     valid
 }
@@ -863,27 +921,16 @@ fn fill_coded16_table(
     truth_of: List[u8],
     mut words: List[u64],
     full_words: u64,
-) -> u64 noalloc {
+) -> u64 {
+    let mut buf: List[u8] = list.filled(BLOCK, 0u8)
+    let words_per_chunk = BLOCK / 64
     let mut valid = 0u64
     let mut w = 0u64
     while w < full_words {
-        let base = w * 64
-        let mut yes = 0u64
-        for g in 0u64 .. 8 {
-            let p = base + g * 8
-            let eight: u64 = int.widen(truth_of[int.widen(codes[p])])
-                | (int.widen(truth_of[int.widen(codes[p + 1])]) << 8)
-                | (int.widen(truth_of[int.widen(codes[p + 2])]) << 16)
-                | (int.widen(truth_of[int.widen(codes[p + 3])]) << 24)
-                | (int.widen(truth_of[int.widen(codes[p + 4])]) << 32)
-                | (int.widen(truth_of[int.widen(codes[p + 5])]) << 40)
-                | (int.widen(truth_of[int.widen(codes[p + 6])]) << 48)
-                | (int.widen(truth_of[int.widen(codes[p + 7])]) << 56)
-            yes |= packed_bits(eight, 0) << (g * 8)
-        }
-        words[w] = yes
-        valid += int.widen(int.count_ones(yes))
-        w += 1
+        let take_w = order.min(words_per_chunk, full_words - w)
+        fill_coded16_chunk(codes, truth_of, w * 64, mut buf, take_w * 64)
+        valid += pack_flag_chunk(buf, mut words, w, take_w)
+        w += take_w
     }
     valid
 }

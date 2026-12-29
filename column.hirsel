@@ -268,6 +268,14 @@ fn decode_codes(cs: Codes) -> List[u32] {
     }
 }
 
+fn gather_codes_dense(cs: Codes, rows: List[u32]) -> Codes {
+    match cs {
+        Codes8(xs) => Codes8(pick_dense(xs, rows, NONE8)),
+        Codes16(xs) => Codes16(pick_dense(xs, rows, NONE16)),
+        Codes32(xs) => Codes32(pick_dense(xs, rows, NONE)),
+    }
+}
+
 fn gather_codes(cs: Codes, rows: List[u32]) -> Codes {
     match cs {
         Codes8(xs) => Codes8(pick(xs, rows, NONE8)),
@@ -611,10 +619,34 @@ fn decoded(b: Shared[Body]) -> Shared[Body] {
     }
 }
 
+fn fill_pick_dense[T: plain](xs: List[T], rows: List[u32], mut out: List[T]) noalloc {
+    let n = list.len(rows)
+    let mut i = 0u64
+    while i < n {
+        if i + 16 < n {
+            list.prefetch(xs, int.widen(rows[i + 16]))
+        }
+        out[i] = xs[int.widen(rows[i])]
+        i += 1
+    }
+}
+
+fn pick_dense[T: plain](xs: List[T], rows: List[u32], absent: T) -> List[T] {
+    let mut out: List[T] = list.filled(list.len(rows), absent)
+    fill_pick_dense(xs, rows, mut out)
+    take out
+}
+
 fn fill_pick[T: plain](xs: List[T], rows: List[u32], mut out: List[T]) noalloc {
     let n = list.len(rows)
     let mut i = 0u64
     while i < n {
+        if i + 16 < n {
+            let nr = rows[i + 16]
+            if nr != NONE {
+                list.prefetch(xs, int.widen(nr))
+            }
+        }
         let r = rows[i]
         if r != NONE {
             out[i] = xs[int.widen(r)]
@@ -694,6 +726,40 @@ fn gather_vars_bytes(chars: List[u8], starts: List[u64], ends: List[u64], mut ou
         }
         i += 1
     }
+}
+
+/// The values at `rows`, where no entry of `rows` is `NONE`.
+fn gather_dense(b: Body, rows: List[u32]) -> Body {
+    let len = list.len(rows)
+    let nulls = if b.nulls.nulls == 0 {
+        mask_all_valid(len)
+    } else {
+        pick_mask(b.nulls, rows)
+    }
+    let data = match b.data {
+        Flags(xs) => Flags(pick_dense(xs, rows, 0u8)),
+        I32s(xs) => I32s(pick_dense(xs, rows, 0i32)),
+        I64s(xs) => I64s(pick_dense(xs, rows, 0i64)),
+        U32s(xs) => U32s(pick_dense(xs, rows, 0u32)),
+        U64s(xs) => U64s(pick_dense(xs, rows, 0u64)),
+        F32s(xs) => F32s(pick_dense(xs, rows, 0.0f32)),
+        F64s(xs) => F64s(pick_dense(xs, rows, 0.0f64)),
+        Vars(..) | Runs(..) => return gather(b, rows),
+        Coded(codes, entries, distinct) => {
+            let gathered = gather_codes_dense(codes, rows)
+            return if b.nulls.nulls == 0 {
+                Body(
+                    dtype: b.dtype,
+                    len,
+                    nulls: mask_all_valid(len),
+                    data: Coded(take gathered, shared.share(entries), distinct),
+                )
+            } else {
+                coded_from(take gathered, shared.share(entries), distinct)
+            }
+        },
+    }
+    Body(dtype: b.dtype, len, nulls: take nulls, data: take data)
 }
 
 /// The values at `rows`, where `NONE` gives a null. A dictionary is shared, and runs picked in
