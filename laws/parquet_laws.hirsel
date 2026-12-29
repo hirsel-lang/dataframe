@@ -117,11 +117,500 @@ fn accepts(p: parquet.Pred, row: Row) -> bool {
     }
 }
 
+fn stored_bytes(scratch: Dir, raw: Bytes) -> HostFile waits {
+    result.unwrap(std.file.write(scratch, "f.parquet", raw))
+    result.unwrap(std.file.open(scratch, "f.parquet", Read))
+}
+
+fn dict_float(k: u64) -> f64 {
+    match k {
+        0 => 0.0,
+        1 => float.from_bits64(0x8000000000000000u64),
+        2 => float.from_bits64(0x7ff8000000000001u64),
+        3 => float.from_bits64(0x7ff8000000000002u64),
+        4 => 1.5,
+        5 => -2.5,
+        6 => 1.0 / 0.0,
+        7 => -1.0 / 0.0,
+        _ => {
+            let ki: i64 = int.narrow(k)
+            float.from_int(ki) + 0.25
+        },
+    }
+}
+
+fn push_dict_group(
+    mut w: parquet.Writer,
+    ints: List[i64],
+    texts: List[String],
+    reals: List[f64],
+    null_kind: u64,
+    mut want: List[Row],
+) {
+    let n = 60u64
+    let mut iv: List[i64] = list.with_capacity(n)
+    let mut fv: List[f64] = list.with_capacity(n)
+    let mut offsets: List[u64] = [0]
+    let mut chars: Bytes = list.new()
+    let mut valid: Bytes = list.new()
+    let has_null = null_kind != 0
+    for i in 0u64 .. n {
+        let is_null = null_kind == 2 || (null_kind == 1 && (i == 0 || i == n - 1 || i % 7 == 3))
+        if has_null {
+            list.push(
+                mut valid,
+                if is_null {
+                    0
+                } else {
+                    1
+                },
+            )
+        }
+        if is_null {
+            list.push(mut iv, 0)
+            list.push(mut fv, 0.0)
+            list.push(mut offsets, list.len(chars))
+            list.push(mut want, [Missing, Missing, Missing])
+        } else {
+            let k = i % list.len(ints)
+            let x = ints[k]
+            let s = clone(texts[k])
+            let f = reals[k]
+            list.push(mut iv, x)
+            list.push(mut fv, f)
+            list.append(mut chars, string.as_bytes(s))
+            list.push(mut offsets, list.len(chars))
+            list.push(mut want, [Signed(x), Chars(take s), Real(f)])
+        }
+    }
+    let inputs: List[
+        parquet.ColumnInput,
+    ] = [
+        Int64Col(take iv, clone(valid)),
+        TextCol(result.unwrap(string.from_utf8(take chars)), take offsets, clone(valid)),
+        Float64Col(take fv, take valid),
+    ]
+    result.unwrap(parquet.push_column_group(mut w, inputs))
+}
+
+fn dict_schema() -> List[parquet.Column] {
+    [
+        parquet.Column(name: "n", kind: Int(64), nullable: true),
+        parquet.Column(name: "s", kind: Text, nullable: true),
+        parquet.Column(name: "x", kind: Double, nullable: true),
+    ]
+}
+
+/// Multi-group same, overlapping, different, and last-entry-only-different dictionaries for
+/// integers, strings, and floats (with -0.0, 0.0, and two NaN bit patterns), with nulls in no
+/// group, some groups, or all of a group.
+fn check_dict_groups(scratch: Dir) -> Result[(), String] waits {
+    let names: List[String] = ["n", "s", "x"]
+    // Modes 0=same, 1=overlapping, 2=disjoint, 3=last-entry -0.0 vs 0.0, 4=last-entry NaN1 vs NaN2.
+    for mode in 0u64 .. 5 {
+        for null_pattern in 0u64 .. 3 {
+            if mode >= 3 && null_pattern == 2 {
+                continue
+            }
+            let mut w = result.unwrap(parquet.writer(dict_schema(), Uncompressed, 1000))
+            let mut want: List[Row] = list.new()
+            let groups = if mode >= 3 {
+                2u64
+            } else {
+                3u64
+            }
+            for g in 0u64 .. groups {
+                let null_kind = if null_pattern == 0 {
+                    0u64
+                } else if null_pattern == 1 {
+                    if g == 1 {
+                        1u64
+                    } else {
+                        0u64
+                    }
+                } else if g == 1 {
+                    2u64
+                } else {
+                    0u64
+                }
+                let (ints, texts, reals): (List[i64], List[String], List[f64]) = if mode == 0 {
+                    (
+                        [10, 20, 30, 40],
+                        ["a", "b", "c", "d"],
+                        [dict_float(0), dict_float(1), dict_float(2), dict_float(3)],
+                    )
+                } else if mode == 1 {
+                    let b: i64 = int.narrow(g * 2)
+                    (
+                        [b, b + 1, b + 2, b + 3],
+                        ["v\(g * 2)", "v\(g * 2 + 1)", "v\(g * 2 + 2)", "v\(g * 2 + 3)"],
+                        [
+                            dict_float(g * 2),
+                            dict_float(g * 2 + 1),
+                            dict_float(g * 2 + 2),
+                            dict_float(g * 2 + 3),
+                        ],
+                    )
+                } else if mode == 2 {
+                    let b: i64 = int.narrow(g * 4)
+                    (
+                        [b, b + 1, b + 2, b + 3],
+                        ["d\(g * 4)", "d\(g * 4 + 1)", "d\(g * 4 + 2)", "d\(g * 4 + 3)"],
+                        [
+                            dict_float(g * 4),
+                            dict_float(g * 4 + 1),
+                            dict_float(g * 4 + 2),
+                            dict_float(g * 4 + 3),
+                        ],
+                    )
+                } else if mode == 3 {
+                    // Identical prefix; last entry differs only in int/string and -0.0 vs 0.0.
+                    let last_i: i64 = if g == 0 {
+                        40
+                    } else {
+                        41
+                    }
+                    let last_s = if g == 0 {
+                        "d0"
+                    } else {
+                        "d1"
+                    }
+                    let last_f = if g == 0 {
+                        dict_float(0)
+                    } else {
+                        dict_float(1)
+                    }
+                    (
+                        [10, 20, 30, last_i],
+                        ["a", "b", "c", take last_s],
+                        [dict_float(4), dict_float(5), dict_float(2), last_f],
+                    )
+                } else {
+                    // Identical prefix; last entry differs only in NaN bit pattern.
+                    let last_f = if g == 0 {
+                        dict_float(2)
+                    } else {
+                        dict_float(3)
+                    }
+                    (
+                        [10, 20, 30, 40],
+                        ["a", "b", "c", "d"],
+                        [dict_float(4), dict_float(0), dict_float(1), last_f],
+                    )
+                }
+                push_dict_group(mut w, ints, texts, reals, null_kind, mut want)
+            }
+            let mut file = stored(scratch, take w)
+            let got = result.unwrap(read_parquet(mut file, None, None))
+            for name in names {
+                let col = result.unwrap(frame_column(got, name))
+                if null_pattern != 2 && col_encoding(col) != Dict {
+                    return Error("dict mode \(mode).\(null_pattern): \(name) not Dict")
+                }
+            }
+            match holds(got, names, want) {
+                Ok(_) => {},
+                Error(why) => return Error("dict mode \(mode).\(null_pattern): \(why)"),
+            }
+        }
+    }
+    // Patch an uncompressed multi-group float dictionary so two distinct NaN bit patterns
+    // (0x7ff8000000000001 and 0x7ff8000000000002) appear as separate dictionary entries on disk.
+    let mut nw = result
+        .unwrap(parquet.writer(
+        [parquet.Column(name: "x", kind: Double, nullable: true)],
+        Uncompressed,
+        1000,
+    ))
+    let sentinel_a: f64 = 12345.125
+    let sentinel_b: f64 = 67890.125
+    let mut nan_want: List[Row] = list.new()
+    for g in 0u64 .. 2 {
+        let mut fv: List[f64] = list.with_capacity(60)
+        let mut valid: Bytes = list.with_capacity(60)
+        for i in 0u64 .. 60 {
+            if i % 15 == 0 {
+                list.push(mut fv, 0.0)
+                list.push(mut valid, 0)
+                list.push(mut nan_want, [Missing])
+            } else {
+                list.push(mut valid, 1)
+                let v: f64 = match i % 5 {
+                    0 => -100.0,
+                    1 => 0.0,
+                    2 => float.from_bits64(0x8000000000000000u64),
+                    3 => if g == 0 {
+                        sentinel_a
+                    } else {
+                        sentinel_b
+                    },
+                    _ => 100000.0,
+                }
+                list.push(mut fv, v)
+                let exp: f64 = if float.eq(v, sentinel_a) || float.eq(v, sentinel_b) {
+                    0.0 / 0.0
+                } else {
+                    v
+                }
+                list.push(mut nan_want, [Real(exp)])
+            }
+        }
+        result.unwrap(parquet.push_column_group(mut nw, [Float64Col(take fv, take valid)]))
+    }
+    let mut raw_nan = parquet.finish(take nw)
+    let mut s_a: Bytes = list.new()
+    list.put_word_le(mut s_a, float.to_bits64(sentinel_a))
+    let mut s_b: Bytes = list.new()
+    list.put_word_le(mut s_b, float.to_bits64(sentinel_b))
+    let mut p_a: Bytes = list.new()
+    list.put_word_le(mut p_a, 0x7ff8000000000001u64)
+    let mut p_b: Bytes = list.new()
+    list.put_word_le(mut p_b, 0x7ff8000000000002u64)
+    raw_nan = replace_bytes_once(take raw_nan, s_a, p_a)?
+    raw_nan = replace_bytes_once(take raw_nan, s_b, p_b)?
+    let mut nfile = stored_bytes(scratch, raw_nan)
+    let ngot = result.unwrap(read_parquet(mut nfile, None, None))
+    if col_encoding(result.unwrap(frame_column(ngot, "x"))) != Dict {
+        return Error("nan bit patterns: expected Dict")
+    }
+    match holds(ngot, ["x"], nan_want) {
+        Ok(_) => {},
+        Error(why) => return Error("nan bit patterns: \(why)"),
+    }
+    Ok(())
+}
+
+fn replace_bytes_once(take raw: Bytes, needle: Bytes, with: Bytes) -> Result[Bytes, String] {
+    let mut raw = take raw
+    let n = list.len(needle)
+    let mut hits = 0u64
+    let mut at = 0u64
+    if list.len(raw) >= n {
+        for i in 0u64 .. list.len(raw) - n + 1 {
+            if list.slice(raw, i, i + n) == needle {
+                hits += 1
+                at = i
+            }
+        }
+    }
+    if hits != 1 {
+        return Error("expected 1 dict sentinel occurrence, found \(hits)")
+    }
+    for k in 0u64 .. n {
+        raw[at + k] = with[k]
+    }
+    Ok(take raw)
+}
+
+/// Patches an uncompressed dictionary page so one string appears twice as distinct dictionary
+/// entries; grouping and joining on that column must treat the two entries as one.
+fn check_duplicate_dict(scratch: Dir) -> Result[(), String] waits {
+    let schema: List[
+        parquet.Column,
+    ] = [
+        parquet.Column(name: "s", kind: Text, nullable: true),
+        parquet.Column(name: "v", kind: Int(64), nullable: false),
+    ]
+    for groups in [1u64, 2u64] {
+        let mut w = result.unwrap(parquet.writer(clone(schema), Uncompressed, 1000))
+        let mut want: List[Row] = list.new()
+        let mut alpha_cnt = 0i64
+        let mut alpha_sum = 0i64
+        let mut gamma_cnt = 0i64
+        let mut gamma_sum = 0i64
+        let mut null_cnt = 0i64
+        let mut null_sum = 0i64
+        for g in 0u64 .. groups {
+            let n = 60u64
+            let mut offsets: List[u64] = [0]
+            let mut chars: Bytes = list.new()
+            let mut valid: Bytes = list.with_capacity(n)
+            let mut vs: List[i64] = list.with_capacity(n)
+            for i in 0u64 .. n {
+                let v: i64 = int.narrow(g * 100 + i + 1)
+                list.push(mut vs, v)
+                if i % 10 == 9 {
+                    list.push(mut valid, 0)
+                    list.push(mut offsets, list.len(chars))
+                    list.push(mut want, [Missing, Signed(v)])
+                    null_cnt += 1
+                    null_sum += v
+                } else {
+                    list.push(mut valid, 1)
+                    let raw_s = if g == 0 {
+                        if i % 3 == 0 {
+                            "alpha001"
+                        } else if i % 3 == 1 {
+                            "beta0002"
+                        } else {
+                            "gamma003"
+                        }
+                    } else if i % 2 == 0 {
+                        "alpha001"
+                    } else {
+                        "gamma003"
+                    }
+                    let exp_s = if raw_s == "beta0002" {
+                        "alpha001"
+                    } else {
+                        clone(raw_s)
+                    }
+                    list.append(mut chars, string.as_bytes(raw_s))
+                    list.push(mut offsets, list.len(chars))
+                    list.push(mut want, [Chars(string.from(exp_s)), Signed(v)])
+                    if exp_s == "alpha001" {
+                        alpha_cnt += 1
+                        alpha_sum += v
+                    } else {
+                        gamma_cnt += 1
+                        gamma_sum += v
+                    }
+                }
+            }
+            let inputs: List[
+                parquet.ColumnInput,
+            ] = [
+                TextCol(result.unwrap(string.from_utf8(take chars)), take offsets, take valid),
+                Int64Col(take vs, []),
+            ]
+            result.unwrap(parquet.push_column_group(mut w, inputs))
+        }
+        let patched = replace_bytes_once(
+            parquet.finish(take w),
+            string.as_bytes("beta0002"),
+            string.as_bytes("alpha001"),
+        )?
+        let mut file = stored_bytes(scratch, patched)
+        let got = result.unwrap(read_parquet(mut file, None, None))
+        match holds(got, ["s", "v"], want) {
+            Ok(_) => {},
+            Error(why) => return Error("dup dict (\(groups)g): \(why)"),
+        }
+        let grouped = result
+            .unwrap(frame_group_by(got, ["s"], [("cnt", Count("v")), ("tot", Sum("v"))]))
+        if frame_rows(grouped) != 3 {
+            return Error("dup dict (\(groups)g): expected 3 groups, got \(frame_rows(grouped))")
+        }
+        let g_want: List[
+            Row,
+        ] = [
+            [Chars("alpha001"), Signed(alpha_cnt), Signed(alpha_sum)],
+            [Chars("gamma003"), Signed(gamma_cnt), Signed(gamma_sum)],
+            [Missing, Signed(null_cnt), Signed(null_sum)],
+        ]
+        match holds(grouped, ["s", "cnt", "tot"], g_want) {
+            Ok(_) => {},
+            Error(why) => return Error("dup dict group (\(groups)g): \(why)"),
+        }
+        let r_k = result
+            .unwrap(col_text("k", [0, 8, 16], clone(string.as_bytes("alpha001gamma003")), None))
+        let r_tag = result.unwrap(col_i64("tag", [100, 200], None))
+        let right = result.unwrap(frame_new([take r_k, take r_tag]))
+        let joined = result.unwrap(frame_join(got, right, [("s", "k")], Inner))
+        let mut j_want: List[Row] = list.new()
+        for row in want {
+            if let Chars(t) = row[0] {
+                let tag: i64 = if t == "alpha001" {
+                    100
+                } else {
+                    200
+                }
+                list.push(mut j_want, [Chars(clone(t)), clone(row[1]), Signed(tag)])
+            }
+        }
+        match holds(joined, ["s", "v", "tag"], j_want) {
+            Ok(_) => {},
+            Error(why) => return Error("dup dict join (\(groups)g): \(why)"),
+        }
+    }
+    Ok(())
+}
+
+/// Checks an empty file, an empty surviving middle group, and an all-filtered-out file: columns
+/// and types must survive.
+fn check_empty_shapes(scratch: Dir) -> Result[(), String] waits {
+    let cols = typed_columns()
+    let mut names: List[String] = list.new()
+    let mut dtypes: List[DType] = list.new()
+    for c in cols {
+        list.push(mut names, clone(c.name))
+        list.push(mut dtypes, type_of_kind(c.kind))
+    }
+    // 1. All-empty file (0 row groups).
+    let w = result.unwrap(parquet.writer(typed_columns(), Uncompressed, 1000))
+    let mut file = stored(scratch, take w)
+    let empty_all = result.unwrap(read_parquet(mut file, None, None))
+    if frame_rows(empty_all) != 0 || frame_names(empty_all) != names {
+        return Error("empty file: wrong shape")
+    }
+    for i in 0u64 .. list.len(names) {
+        let col = result.unwrap(frame_column(empty_all, names[i]))
+        if col_dtype(col) != dtypes[i] {
+            return Error("empty file: wrong dtype for \(names[i])")
+        }
+    }
+    let sub_names: List[String] = ["f64", "text", "micros"]
+    let sub_types: List[DType] = [F64, Text, Micros]
+    let empty_sub = result.unwrap(read_parquet(mut file, Some(clone(sub_names)), None))
+    if frame_rows(empty_sub) != 0 || frame_names(empty_sub) != sub_names {
+        return Error("empty file subset: wrong shape")
+    }
+    for i in 0u64 .. list.len(sub_names) {
+        let col = result.unwrap(frame_column(empty_sub, sub_names[i]))
+        if col_dtype(col) != sub_types[i] {
+            return Error("empty file subset: wrong dtype for \(sub_names[i])")
+        }
+    }
+    // 2. Three groups where middle group has 0 surviving rows (both stats-pruned and row-filtered),
+    //    plus an all-filtered-out read where columns and types must still survive.
+    let mut w = result.unwrap(parquet.writer(dict_schema(), Uncompressed, 1000))
+    let mut all_rows: List[Row] = list.new()
+    push_dict_group(mut w, [1, 5], ["a", "b"], [0.0, 1.5], 0, mut all_rows)
+    // Middle group has values 1 and 10: stats [1, 10] contain 5, so it decodes and drops all rows!
+    push_dict_group(mut w, [1, 10], ["c", "d"], [-2.5, 1.5], 1, mut all_rows)
+    push_dict_group(mut w, [5, 10], ["b", "e"], [1.5, 0.0], 0, mut all_rows)
+    let mut file = stored(scratch, take w)
+    let pred_mid: parquet.Pred = Eq("n", Signed(5))
+    let mut want_mid: List[Row] = list.new()
+    for row in all_rows {
+        if let Signed(v) = row[0] {
+            if v == 5 {
+                list.push(mut want_mid, clone(row))
+            }
+        }
+    }
+    let got_mid = result.unwrap(read_parquet(mut file, None, Some(take pred_mid)))
+    match holds(got_mid, ["n", "s", "x"], want_mid) {
+        Ok(_) => {},
+        Error(why) => return Error("empty middle group: \(why)"),
+    }
+    // All-filtered-out (both stats-pruned and decoded-then-dropped).
+    let drop_preds: List[parquet.Pred] = [Gt("n", Signed(999)), Eq("n", Signed(7))]
+    let want_types: List[DType] = [I64, Text, F64]
+    let dnames: List[String] = ["n", "s", "x"]
+    for p in drop_preds {
+        let got_none = result.unwrap(read_parquet(mut file, None, Some(clone(p))))
+        if frame_rows(got_none) != 0 || frame_names(got_none) != dnames {
+            return Error("all-filtered-out: wrong shape")
+        }
+        for i in 0u64 .. 3 {
+            let col = result.unwrap(frame_column(got_none, dnames[i]))
+            if col_dtype(col) != want_types[i] {
+                return Error("all-filtered-out: wrong dtype for \(dnames[i])")
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Catches a dictionary code left unchanged when row groups with different dictionaries merge, a
 /// group without a dictionary beside one that has it, nulls moved by a group that ends inside a
 /// mask word, filtered rows written or read back, and columns returned out of their order.
 @test
 fn frames_survive_parquet(_fixtures: Dir, scratch: Dir) -> Result[(), String] waits {
+    check_dict_groups(scratch)?
+    check_duplicate_dict(scratch)?
+    check_empty_shapes(scratch)?
     for case in 0u64 .. 150 {
         let mut seed = case
         let mut every: List[Row] = list.new()
@@ -259,10 +748,101 @@ fn typed_cell(c: u64, k: u64) -> parquet.Cell {
     }
 }
 
+fn check_i32_boundary(
+    scratch: Dir,
+    ranges: List[(u64, u64)],
+    expect_dict: bool,
+    label: String,
+) -> Result[(), String] waits {
+    let mut w = result
+        .unwrap(parquet.writer(
+        [parquet.Column(name: "k", kind: Int(32), nullable: true)],
+        Uncompressed,
+        1048576,
+    ))
+    let mut want_vals: List[i32] = list.new()
+    let mut want_valid: Bytes = list.new()
+    for (lo, hi) in ranges {
+        let count = hi - lo
+        // Repeat each value 3x consecutively so dictionary encoding triggers up to 65,536 entries
+        // without hitting the writer's early-bailout check, and place nulls at start, middle, end.
+        let n = count * 3 + 3
+        let mut vals: List[i32] = list.with_capacity(n)
+        let mut valid: Bytes = list.with_capacity(n)
+        list.push(mut vals, 0i32)
+        list.push(mut valid, 0u8)
+        let mid = count / 2
+        for off in 0u64 .. count {
+            if off == mid {
+                list.push(mut vals, 0i32)
+                list.push(mut valid, 0u8)
+            }
+            let v: i32 = int.narrow(lo + off)
+            for _ in 0u64 .. 3 {
+                list.push(mut vals, v)
+                list.push(mut valid, 1u8)
+            }
+        }
+        list.push(mut vals, 0i32)
+        list.push(mut valid, 0u8)
+        list.append(mut want_vals, vals)
+        list.append(mut want_valid, valid)
+        result.unwrap(parquet.push_column_group(mut w, [Int32Col(take vals, take valid)]))
+    }
+    let mut file = stored(scratch, take w)
+    let got = result.unwrap(read_parquet(mut file, None, None))
+    let col = result.unwrap(frame_column(got, "k"))
+    if expect_dict && col_encoding(col) != Dict {
+        return Error("boundary \(label): expected Dict encoding")
+    }
+    let total = list.len(want_vals)
+    if col_len(col) != total {
+        return Error("boundary \(label): got \(col_len(col)) rows, want \(total)")
+    }
+    for i in 0u64 .. total {
+        let want: parquet.Cell = if want_valid[i] == 0 {
+            Missing
+        } else {
+            Signed(int.widen(want_vals[i]))
+        }
+        if !same_cell(col_cell(col, i), want) {
+            return Error("boundary \(label): differs at row \(i)")
+        }
+    }
+    Ok(())
+}
+
+/// Checks 254..257 and 65,534..65,537 distinct values with nulls, both within one group and
+/// across multiple groups (crossing Codes8 -> Codes16 -> Codes32).
+fn check_dict_boundaries(scratch: Dir) -> Result[(), String] waits {
+    // Within a single row group.
+    check_i32_boundary(scratch, [(0, 254)], true, "1g-254")?
+    check_i32_boundary(scratch, [(0, 255)], true, "1g-255")?
+    check_i32_boundary(scratch, [(0, 256)], true, "1g-256")?
+    check_i32_boundary(scratch, [(0, 257)], true, "1g-257")?
+    check_i32_boundary(scratch, [(0, 65534)], true, "1g-65534")?
+    check_i32_boundary(scratch, [(0, 65535)], true, "1g-65535")?
+    check_i32_boundary(scratch, [(0, 65536)], true, "1g-65536")?
+    check_i32_boundary(scratch, [(0, 65537)], false, "1g-65537")?
+    // Across multiple row groups.
+    check_i32_boundary(scratch, [(0, 128), (128, 254)], true, "2g-254")?
+    check_i32_boundary(scratch, [(0, 128), (128, 255)], true, "2g-255")?
+    check_i32_boundary(scratch, [(0, 128), (128, 256)], true, "2g-256")?
+    check_i32_boundary(scratch, [(0, 128), (128, 257)], true, "2g-257")?
+    check_i32_boundary(scratch, [(0, 256), (256, 270)], true, "2g-mixed-16-8")?
+    check_i32_boundary(scratch, [(0, 33000), (33000, 65534)], true, "2g-65534")?
+    check_i32_boundary(scratch, [(0, 33000), (33000, 65535)], true, "2g-65535")?
+    check_i32_boundary(scratch, [(0, 33000), (33000, 65536)], true, "2g-65536")?
+    check_i32_boundary(scratch, [(0, 33000), (33000, 65537)], true, "2g-65537")?
+    check_i32_boundary(scratch, [(0, 128), (128, 33000), (33000, 65536)], true, "3g-8-16-32")?
+    Ok(())
+}
+
 /// Catches a sign or the top bit lost on the way in or out, a type read as its neighbour, and
 /// values shifted by nulls, in dictionary pages and in plain ones.
 @test
 fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), String] waits {
+    check_dict_boundaries(scratch)?
     let kinds = typed_columns()
     let mut names: List[String] = list.new()
     for c in kinds {
