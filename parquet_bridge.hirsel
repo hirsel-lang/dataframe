@@ -733,14 +733,18 @@ type Target {
 }
 
 fn append_to_target(g: parquet.ColumnGroup, to: Target) -> Result[(), Fault] {
-    settle(isolate(
-        fn() -> Result[(), Fault] {
-            let mut loaded = cell.replace(to.loaded, loaded_none(0))
-            append_group(mut loaded, g, to.types, to.hints, to.rows)?
-            cell.set(to.loaded, take loaded)
-            Ok(())
-        },
-    ))
+    let mut loaded = cell.replace(to.loaded, loaded_none(0))
+    append_group(mut loaded, g, to.types, to.hints, to.rows)?
+    cell.set(to.loaded, take loaded)
+    Ok(())
+}
+
+type PreparedRead {
+    plan: parquet.Plan,
+    names: List[String],
+    max_group_bytes: u64,
+    to: Target,
+    decoder: parquet.ColumnGroupDecoder,
 }
 
 fn read_spans(
@@ -782,7 +786,8 @@ fn read_spans(
                     return Error(Parquet(Truncated))
                 }
                 let n = order.min(n, len - got)
-                list.append(mut data, list.slice(piece, 0, n))
+                list.truncate(mut piece, n)
+                list.append(mut data, piece)
                 got += n
             }
         }
@@ -807,98 +812,131 @@ pub fn read_parquet(
     limits.output_bytes = 1 << 40
     let mut piece: Bytes = list.new()
     let mut data: Bytes = list.new()
-    let mut spans: List[(u64, u64)] = list.new()
     let mut need: List[(u64, u64)] = list.new()
     let meta = loop {
-        match parquet.open_staged(size, data, spans, limits) ?=> |e| Parquet(e) {
+        let step = settle(isolate(
+            fn() -> Result[parquet.Opening, Fault] {
+                Ok(parquet.open_staged(size, data, need, limits) ?=> |e| Parquet(e))
+            },
+        ))?
+        match take step {
             Ready(take meta) => break take meta,
             Need(take more) => {
-                list.append(mut need, more)
-                spans = clone(need)
-                read_spans(mut file, size, spans, mut piece, mut data)?
+                need = settle(isolate(
+                    fn() -> Result[List[(u64, u64)], Fault] {
+                        let mut s = clone(need)
+                        list.append(mut s, more)
+                        Ok(take s)
+                    },
+                ))?
+                read_spans(mut file, size, need, mut piece, mut data)?
             },
         }
     }
     drop(take data)
-    let query = parquet.Query(columns: clone(cols), groups: None, filter: clone(pushdown))
-    let plan = parquet.plan(meta, query) ?=> |e| Parquet(e)
-    let mut names: List[String] = list.new()
-    let mut types: List[DType] = list.new()
-    for c in parquet.plan_columns(meta, plan) ?=> |e| Parquet(e) {
-        list.push(mut names, clone(c.name))
-        list.push(mut types, type_of_kind(c.kind))
-    }
-    // A filter leaves an unknown part of the rows, so nothing is set aside for them.
-    let mut rows = 0u64
-    let mut hints: List[ColHint] = list.new()
-    let mut max_group_bytes = 0u64
-    if option.is_none(pushdown) {
-        for g in plan.groups {
-            rows += meta.groups[g].rows
-            let mut gbytes = 0u64
-            for leaf in plan.columns {
-                if leaf < list.len(meta.groups[g].chunks) {
-                    gbytes += meta.groups[g].chunks[leaf].length
-                }
+    drop(take need)
+    let PreparedRead(
+        plan,
+        names,
+        max_group_bytes,
+        to,
+        decoder,
+    ) = settle(isolate(
+        fn() -> Result[PreparedRead, Fault] {
+            let query = parquet.Query(columns: clone(cols), groups: None, filter: clone(pushdown))
+            let plan = parquet.plan(meta, query) ?=> |e| Parquet(e)
+            let mut names: List[String] = list.new()
+            let mut types: List[DType] = list.new()
+            for c in parquet.plan_columns(meta, plan) ?=> |e| Parquet(e) {
+                list.push(mut names, clone(c.name))
+                list.push(mut types, type_of_kind(c.kind))
             }
-            if gbytes > max_group_bytes {
-                max_group_bytes = gbytes
-            }
-        }
-        if rows > MAX_ROWS {
-            return Error(LengthMismatch(rows, MAX_ROWS))
-        }
-        let ng_all = list.len(meta.groups)
-        for leaf in plan.columns {
-            let mut group_stored: List[u64] = list.filled(ng_all, 0u64)
-            let mut all_plain_codec = true
-            for g in plan.groups {
-                if leaf < list.len(meta.groups[g].chunks) {
-                    let ch = meta.groups[g].chunks[leaf]
-                    group_stored[g] = ch.length
-                    if ch.codec != 0 {
-                        all_plain_codec = false
+            // A filter leaves an unknown part of the rows, so nothing is set aside for them.
+            let mut rows = 0u64
+            let mut hints: List[ColHint] = list.new()
+            let mut max_group_bytes = 0u64
+            if option.is_none(pushdown) {
+                for g in plan.groups {
+                    rows += meta.groups[g].rows
+                    let mut gbytes = 0u64
+                    for leaf in plan.columns {
+                        if leaf < list.len(meta.groups[g].chunks) {
+                            gbytes += meta.groups[g].chunks[leaf].length
+                        }
+                    }
+                    if gbytes > max_group_bytes {
+                        max_group_bytes = gbytes
                     }
                 }
+                if rows > MAX_ROWS {
+                    return Error(LengthMismatch(rows, MAX_ROWS))
+                }
+                let ng_all = list.len(meta.groups)
+                for leaf in plan.columns {
+                    let mut group_stored: List[u64] = list.filled(ng_all, 0u64)
+                    let mut all_plain_codec = true
+                    for g in plan.groups {
+                        if leaf < list.len(meta.groups[g].chunks) {
+                            let ch = meta.groups[g].chunks[leaf]
+                            group_stored[g] = ch.length
+                            if ch.codec != 0 {
+                                all_plain_codec = false
+                            }
+                        }
+                    }
+                    list.push(mut hints, ColHint(all_plain_codec, group_stored: take group_stored))
+                }
             }
-            list.push(mut hints, ColHint(all_plain_codec, group_stored: take group_stored))
-        }
-    }
-    let to = Target(
-        types: take types,
-        hints: take hints,
-        rows,
-        loaded: cell.new(loaded_none(list.len(names))),
-    )
-    let load_err: Cell[Option[Fault]] = cell.new(None)
-    let folded = parquet.fold_column_groups_io(
-        meta,
-        plan,
-        limits,
-        to,
-        scoped fn(spans: parquet.Spans, mut buf: Bytes) -> Result[(), parquet.Fault] waits {
-            if max_group_bytes > 0 && list.capacity(buf) == 0 {
-                let _ = list.try_reserve(mut buf, max_group_bytes)
-            }
-            match read_spans(mut file, size, spans, mut piece, mut buf) {
-                Ok(()) => Ok(()),
-                Error(take err) => {
-                    cell.set(load_err, Some(take err))
-                    Error(Over("load"))
-                },
-            }
+            let to = Target(
+                types: take types,
+                hints: take hints,
+                rows,
+                loaded: cell.new(loaded_none(list.len(names))),
+            )
+            let decoder = parquet.column_group_decoder(meta, plan, limits) ?=> |e| Parquet(e)
+            Ok(PreparedRead(
+                plan: take plan,
+                names: take names,
+                max_group_bytes,
+                to: take to,
+                decoder: take decoder,
+            ))
         },
-        append_to_target,
-    )
+    ))?
+    let mut buf: Bytes = list.new()
+    for n in 0u64 .. list.len(plan.groups) {
+        let spans = settle(isolate(
+            fn() -> Result[parquet.Spans, Fault] {
+                Ok(parquet.group_ranges(meta, plan, n, limits) ?=> |e| Parquet(e))
+            },
+        ))?
+        if max_group_bytes > 0 && list.capacity(buf) == 0 {
+            let _ = list.try_reserve(mut buf, max_group_bytes)
+        }
+        read_spans(mut file, size, spans, mut piece, mut buf)?
+        settle(isolate(
+            fn() -> Result[(), Fault] {
+                let done = parquet.fold_column_group_with(
+                    decoder,
+                    meta,
+                    plan,
+                    n,
+                    buf,
+                    spans,
+                    limits,
+                    to,
+                    append_to_target,
+                )
+                    ?=> |e| Parquet(e)
+                done
+            },
+        ))?
+    }
+    drop(take buf)
+    drop(take decoder)
     drop(take piece)
     drop(take meta)
     drop(take plan)
-    if let Some(take err) = cell.replace(load_err, None) {
-        return Error(take err)
-    }
-    for done in folded ?=> |e| Parquet(e) {
-        done?
-    }
     settle(isolate(
         fn() -> Result[Frame, Fault] {
             let loaded = cell.replace(to.loaded, loaded_none(0))
