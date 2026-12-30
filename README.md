@@ -75,34 +75,37 @@ order, Parquet round trips with projection and pushdown, and refused memory.
 One thread each on one core of an i9-13900 that was also running other work, 29 December 2026. DuckDB
 2.0.1 and Polars 2.2.0 ran from Python. Each engine loaded the same Snappy Parquet file into
 memory and then ran the query three times in one process, in three rounds that alternated the
-engines. The table has the median of the nine query times, the median load time and the median
-peak resident memory of the process, which for DuckDB and Polars includes Python. The answers were the same apart from the last digits of
-floating-point sums. Best query times are bold.
+engines. The table has the median of the nine query times. The load times and the peak resident
+memory of the process, which for DuckDB and Polars includes Python, are medians of seven such rounds
+on 30 December 2026, when the machine was busier: DuckDB and Polars took 1.3 to 2.3 times as long to
+load as the day before. The answers were the same apart from the last digits of floating-point sums.
+Best query times are bold.
 
 | Query | Rows | Engine | Query ms | Load ms | Peak MB |
 | --- | --- | --- | ---: | ---: | ---: |
-| `count` | 10M | Hirsel | **0.6** | 38 | 26 |
-| | | DuckDB | 6.4 | 91 | 105 |
-| | | Polars | 1.7 | 9 | 91 |
-| `sums` | 10M | Hirsel | **3.7** | 85 | 50 |
-| | | DuckDB | 6.0 | 163 | 130 |
-| | | Polars | 4.2 | 23 | 111 |
-| `models` | 10M | Hirsel | **3.2** | 39 | 26 |
-| | | DuckDB | 37.8 | 116 | 130 |
-| | | Polars | 16.4 | 49 | 228 |
-| `phrases` | 10M | Hirsel | **373** | 1702 | 2036 |
-| | | DuckDB | 652 | 1113 | 1729 |
-| | | Polars | 412 | 721 | 1866 |
-| `inner` | 6M and 1.5M | Hirsel | **22.1** | 204 | 168 |
-| | | DuckDB | 54.8 | 203 | 401 |
-| | | Polars | 65.3 | 97 | 373 |
-| `left` | 1.5M and 6M | Hirsel | **30.6** | 208 | 182 |
-| | | DuckDB | 37.2 | 202 | 336 |
-| | | Polars | 45.0 | 97 | 398 |
+| `count` | 10M | Hirsel | **0.6** | 46 | 21 |
+| | | DuckDB | 6.4 | 127 | 104 |
+| | | Polars | 1.7 | 14 | 89 |
+| `sums` | 10M | Hirsel | **3.7** | 75 | 41 |
+| | | DuckDB | 6.0 | 225 | 128 |
+| | | Polars | 4.2 | 33 | 110 |
+| `models` | 10M | Hirsel | **3.2** | 46 | 22 |
+| | | DuckDB | 37.8 | 270 | 128 |
+| | | Polars | 16.4 | 63 | 227 |
+| `phrases` | 10M | Hirsel | **373** | 2339 | 1405 |
+| | | DuckDB | 652 | 1907 | 1698 |
+| | | Polars | 412 | 1341 | 1856 |
+| `inner` | 6M and 1.5M | Hirsel | **22.1** | 308 | 167 |
+| | | DuckDB | 54.8 | 353 | 397 |
+| | | Polars | 65.3 | 205 | 370 |
+| `left` | 1.5M and 6M | Hirsel | **30.6** | 312 | 181 |
+| | | DuckDB | 37.2 | 395 | 335 |
+| | | Polars | 45.0 | 197 | 367 |
 
-Hirsel wins all six queries in this run, from 1.1 times faster than Polars on `phrases` and `sums`
-to 5.1 times on `models`, and uses less memory than either peer on five of the six. Its Parquet
-load is still slower than Polars on five of the six queries and 2.4 times slower on `phrases`.
+Hirsel wins all six queries, from 1.1 times faster than Polars on `phrases` and `sums`
+to 5.1 times on `models`, and uses less memory than either peer on all six. Its Parquet load is
+faster than Polars on `models` and 1.5 to 3.3 times slower on the other five; it is faster than
+DuckDB on all but `phrases`.
 
 The first four queries use the first ten files of the partitioned ClickBench dataset, 10 million
 rows. `phrases` is ClickBench Q23 without its `LIKE`, which `Expr` does not have, and with every
