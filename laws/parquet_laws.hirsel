@@ -603,6 +603,82 @@ fn check_empty_shapes(scratch: Dir) -> Result[(), String] waits {
     Ok(())
 }
 
+/// Reproduces an over-reservation when the first row group has a few long strings and later
+/// groups have many short strings: the whole file fits comfortably inside a memory bound that
+/// the first-group mean * total_rows guess would exhaust.
+fn check_skewed_string_bound(scratch: Dir) -> Result[(), String] waits {
+    let cols: List[
+        parquet.Column,
+    ] = [
+        parquet.Column(name: "s", kind: Text, nullable: false),
+        parquet.Column(name: "y", kind: Text, nullable: false),
+    ]
+    let mut w = result.unwrap(parquet.writer(take cols, Uncompressed, 1048576))
+    // Group 0: 20 unique 2000-byte strings in "s" (~40 KB) and empty "y".
+    let mut s_chars = string.new()
+    let mut s_off: List[u64] = [0]
+    let mut y_chars = string.new()
+    let mut y_off: List[u64] = [0]
+    let mut pad = string.new()
+    for _ in 0u64 .. 1980 {
+        string.push(mut pad, "a")
+    }
+    for i in 0u64 .. 20 {
+        string.push(mut s_chars, "\(pad)-\(i)")
+        list.push(mut s_off, list.len(string.as_bytes(s_chars)))
+        list.push(mut y_off, 0)
+    }
+    result
+        .unwrap(parquet.push_column_group(
+        mut w,
+        [
+            TextCol(take s_chars, take s_off, list.new()),
+            TextCol(take y_chars, take y_off, list.new()),
+        ],
+    ))
+    // Group 1: 4000 unique short strings in "s" (~40 KB) and 4000 unique 400-byte strings in "y"
+    // (~1.6 MB). Total frame data is ~1.7 MB, while group 0's mean * 4020 rows would guess ~8 MB.
+    let mut s_chars2 = string.new()
+    let mut s_off2: List[u64] = [0]
+    let mut y_chars2 = string.new()
+    let mut y_off2: List[u64] = [0]
+    let mut ypad = string.new()
+    for _ in 0u64 .. 390 {
+        string.push(mut ypad, "b")
+    }
+    for i in 0u64 .. 4000 {
+        string.push(mut s_chars2, "s-\(i)")
+        list.push(mut s_off2, list.len(string.as_bytes(s_chars2)))
+        string.push(mut y_chars2, "\(ypad)-\(i)")
+        list.push(mut y_off2, list.len(string.as_bytes(y_chars2)))
+    }
+    result
+        .unwrap(parquet.push_column_group(
+        mut w,
+        [
+            TextCol(take s_chars2, take s_off2, list.new()),
+            TextCol(take y_chars2, take y_off2, list.new()),
+        ],
+    ))
+    let mut file = stored(scratch, take w)
+    // 9 MB fits the ~1.7 MB file + decode buffers easily, but fails if group 0 grabs ~8 MB.
+    let got = bound bytes 9437184 {
+        read_parquet(mut file, None, None)
+    }
+    if let Ok(Ok(f)) = got {
+        if frame_rows(f) != 4020 {
+            return Error("skewed string bound: got \(frame_rows(f)) rows, want 4020")
+        }
+    } else if let Ok(Error(Capacity(_))) = got {
+        return Error("skewed string bound: refused with Capacity")
+    } else if let Error(_) = got {
+        return Error("skewed string bound: outer bound refused")
+    } else {
+        return Error("skewed string bound: read_parquet failed")
+    }
+    Ok(())
+}
+
 /// Catches a dictionary code left unchanged when row groups with different dictionaries merge, a
 /// group without a dictionary beside one that has it, nulls moved by a group that ends inside a
 /// mask word, filtered rows written or read back, and columns returned out of their order.
@@ -611,6 +687,7 @@ fn frames_survive_parquet(_fixtures: Dir, scratch: Dir) -> Result[(), String] wa
     check_dict_groups(scratch)?
     check_duplicate_dict(scratch)?
     check_empty_shapes(scratch)?
+    check_skewed_string_bound(scratch)?
     for case in 0u64 .. 150 {
         let mut seed = case
         let mut every: List[Row] = list.new()
