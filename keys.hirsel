@@ -128,7 +128,7 @@ fn put_known(m: NullMask, rows: View[List[u32]], mut known: List[u64]) {
 fn inner_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
     let mut at: List[u32] = list.with_capacity(hi - lo)
     match b.data {
-        Coded(codes, _, _) => for i in lo .. hi {
+        Coded(codes, _) => for i in lo .. hi {
             list.push(mut at, code_at(codes, row_at(rows, i)))
         },
         Runs(ends, _) => {
@@ -165,7 +165,7 @@ fn load(b: Body, rows: Rows, lo: u64, hi: u64, mut w: List[u64], mut known: List
     list.clear(mut w)
     list.clear(mut known)
     match b.data {
-        Coded(_, inner, _)
+        Coded(_, inner)
             | Runs(_, inner) => load_rows(inner, inner_rows(b, rows, lo, hi), mut w, mut known),
         Flags(..)
             | I32s(..)
@@ -679,7 +679,7 @@ fn probe_direct_i64_mask(
 /// get `NONE` otherwise.
 fn factorize(b: Shared[Body], rows: Rows, eq: Equality, group_nulls: bool) -> Keys {
     match b.data {
-        Coded(_, inner, _) | Runs(_, inner) => {
+        Coded(_, inner) | Runs(_, inner) => {
             let entries = factorize(inner, All(inner.len), eq, group_nulls)
             through_entries(b, rows, take entries, group_nulls)
         },
@@ -996,7 +996,7 @@ fn factorize_strings(b: Shared[Body], rows: Rows, group_nulls: bool) -> Keys {
 /// The id of each visited value in an existing index, `NONE` where it is null or absent.
 fn find_values(index: Index, b: Shared[Body], rows: Rows) -> List[u32] {
     match b.data {
-        Coded(_, inner, _) | Runs(_, inner) => {
+        Coded(_, inner) | Runs(_, inner) => {
             let entries = find_values(index, inner, All(inner.len))
             let n = row_total(rows)
             let mut ids: List[u32] = list.with_capacity(n)

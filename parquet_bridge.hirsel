@@ -213,48 +213,6 @@ fn append_plain(mut onto: Body, b: Body) {
     onto.len += b.len
 }
 
-fn low_halves(v: Simd[u32, 8]) -> Simd[u16, 8] noalloc {
-    let lo: Simd[u16, 8] = simd.cast(simd.low(v))
-    let hi: Simd[u16, 8] = simd.cast(simd.high(v))
-    simd.shuffle(lo, hi, [0, 2, 4, 6, 8, 10, 12, 14])
-}
-
-/// The reader's IDs in the narrowest width. Cutting `NONE` gives `NONE8` and `NONE16`.
-fn narrow_ids(ids: List[u32], entries_len: u64) -> Codes {
-    let n = list.len(ids)
-    let mut i = 0u64
-    if entries_len <= 255 {
-        let mut out: List[u8] = list.with_capacity(n)
-        while n - i >= 16 {
-            let lo: Simd[u8, 16] = simd.cast(low_halves(list.lanes(ids, i)))
-            let hi: Simd[u8, 16] = simd.cast(low_halves(list.lanes(ids, i + 8)))
-            let low = simd.shuffle(
-                lo,
-                hi,
-                [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
-            )
-            list.put_lanes(mut out, low, 16)
-            i += 16
-        }
-        for id in list.slice(ids, i, n) {
-            list.push(mut out, int.truncate(id))
-        }
-        Codes8(take out)
-    } else if entries_len <= 65535 {
-        let mut out: List[u16] = list.with_capacity(n)
-        while n - i >= 8 {
-            list.put_lanes(mut out, low_halves(list.lanes(ids, i)), 8)
-            i += 8
-        }
-        for id in list.slice(ids, i, n) {
-            list.push(mut out, int.truncate(id))
-        }
-        Codes16(take out)
-    } else {
-        Codes32(clone(ids))
-    }
-}
-
 fn is_dict(g: parquet.ColumnGroup, c: u64) -> bool {
     match parquet.col_layout(g, c) {
         Dict32Layout | Dict64Layout | DictVarLayout => true,
@@ -272,7 +230,7 @@ fn coded_group(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
         append_strings(mut data, g, c, count, count)
     }
     let codes = narrow_ids(parquet.col_dict_ids(g, c), count)
-    coded_from(take codes, shared.new(full_body(t, count, take data)), false)
+    coded_from(take codes, shared.new(full_body(t, count, take data)))
 }
 
 /// Appends a plain column of a group. `rows` rows are expected in all.
@@ -344,10 +302,10 @@ fn same_values(a: Body, b: Body) -> bool noalloc {
 
 /// Appends coded rows to coded rows if both have the same dictionary.
 fn append_coded(mut onto: Body, b: Body) -> bool {
-    let Coded(more, entries, _) = b.data else {
+    let Coded(more, entries) = b.data else {
         return false
     }
-    if let Coded(mut codes, mine, _) = onto.data {
+    if let Coded(mut codes, mine) = onto.data {
         if !same_values(mine, entries) {
             return false
         }
@@ -422,7 +380,7 @@ fn recode[D: integer](take parts: List[Body], ids: List[u32], rows: u64, absent:
     let mut out: List[D] = list.with_capacity(rows)
     let mut base = 0u64
     for take b in take parts {
-        if let Coded(codes, entries, _) = b.data {
+        if let Coded(codes, entries) = b.data {
             // A map of every code that fits the width needs no check per row.
             let size = match codes {
                 Codes8(_) => 256u64,
@@ -454,7 +412,7 @@ fn joined(take parts: List[Body], t: DType) -> Body {
     if list.len(parts) > 1 {
         for b in parts {
             rows += b.len
-            if let Coded(_, entries, _) = b.data {
+            if let Coded(_, entries) = b.data {
                 append_plain(mut every, entries)
             }
         }
@@ -475,7 +433,7 @@ fn joined(take parts: List[Body], t: DType) -> Body {
     } else {
         Codes32(recode(take parts, ids, rows, NONE))
     }
-    coded_from(take codes, shared.new(gather(every, firsts)), true)
+    coded_from(take codes, shared.new(gather(every, firsts)))
 }
 
 /// The columns read so far, each in the parts that `append_part` keeps.
@@ -737,7 +695,7 @@ pub fn parquet_columns(f: Frame) -> List[parquet.Column] {
 /// Plain values of ascending `rows`.
 fn plain_rows(b: Body, rows: List[u32]) -> Body {
     match b.data {
-        Coded(codes, entries, _) => gather(entries, decode_codes(gather_codes(codes, rows))),
+        Coded(codes, entries) => gather(entries, decode_codes(gather_codes(codes, rows))),
         Runs(ends, values) => {
             let mut runs: List[u32] = list.with_capacity(list.len(rows))
             let mut run = 0u64

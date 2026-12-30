@@ -222,7 +222,7 @@ fn bind_test(cols: List[Column], e: Expr) -> Result[Test, Fault] {
         Ok(Some(name)) => for c in cols {
             if c.name == name {
                 match c.body.data {
-                    Coded(_, inner, _) => if inner.len <= c.body.len {
+                    Coded(_, inner) => if inner.len <= c.body.len {
                         let states = entry_answers(c, inner, e)?
                         let odd = odd_codes(states, c.body.nulls.nulls != 0)
                         return Ok(Answers(shared.share(c.body), take states, take odd))
@@ -516,7 +516,7 @@ fn stored_at(b: Body, row: u64) -> Option[View[Bytes]] in b noalloc {
         return None
     }
     match b.data {
-        Coded(codes, inner, _) => Some(string_at(inner, int.widen(code_at(codes, row)))),
+        Coded(codes, inner) => Some(string_at(inner, int.widen(code_at(codes, row)))),
         Runs(ends, inner) => {
             let run = run_of(ends, row)
             if mask_is_valid(inner.nulls, run) {
@@ -1182,7 +1182,7 @@ fn spread(
     let mut truth = no_bits(lo, hi)
     let mut known = no_bits(lo, hi)
     match b.data {
-        Coded(codes, _, _) => {
+        Coded(codes, _) => {
             let null = list.len(states) - 1
             for i in 0u64 .. list.len(truth) {
                 let mut yes = 0u64
@@ -1449,7 +1449,7 @@ pub fn frame_filter(f: Frame, pred: Expr) -> Result[Frame, Fault] {
                 }
             }
             if let Answers(b, states, odd) = view test {
-                if let Coded(codes, _, _) = view b.data {
+                if let Coded(codes, _) = view b.data {
                     let has_null = b.nulls.nulls != 0
                     let limit = if has_null {
                         list.len(states)

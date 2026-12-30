@@ -40,8 +40,8 @@ const MAX_ROWS: u64 = 0xfffffffe
 /// Dictionary codes stored in the narrowest unsigned width that keeps its null sentinel free.
 type Codes: shareable + cross = Codes8(List[u8]) | Codes16(List[u16]) | Codes32(List[u32])
 
-/// `Vars(offsets, bytes)` has one offset more than it has rows. `Coded(codes, entries, distinct)`
-/// has only plain, non-null entries. `distinct` records that no two are equal. `Runs(ends, values)`
+/// `Vars(offsets, bytes)` has one offset more than it has rows. `Coded(codes, entries)`
+/// has only plain, non-null entries. `Runs(ends, values)`
 /// has strictly ascending ends, and its nulls are those of its plain values.
 type Data: shareable + cross =
     Flags(List[u8])
@@ -52,7 +52,7 @@ type Data: shareable + cross =
     | F32s(List[f32])
     | F64s(List[f64])
     | Vars(List[u64], List[u8])
-    | Coded(Codes, Shared[Body], bool)
+    | Coded(Codes, Shared[Body])
     | Runs(List[u64], Shared[Body])
 
 type Body: shareable + cross {
@@ -169,7 +169,7 @@ pub fn col_dict(
             codes[i] = NONE
         }
     }
-    Ok(column(take name, coded(take codes, take entries, false)))
+    Ok(column(take name, coded(codes, take entries)))
 }
 
 fn codes_len(cs: Codes) -> u64 noalloc {
@@ -202,35 +202,45 @@ fn code_at(cs: Codes, row: u64) -> u32 noalloc {
     }
 }
 
-fn pack_codes(take codes: List[u32], entries_len: u64) -> Codes {
+fn low_halves(v: Simd[u32, 8]) -> Simd[u16, 8] noalloc {
+    let lo: Simd[u16, 8] = simd.cast(simd.low(v))
+    let hi: Simd[u16, 8] = simd.cast(simd.high(v))
+    simd.shuffle(lo, hi, [0, 2, 4, 6, 8, 10, 12, 14])
+}
+
+/// Codes in the narrowest width. Cutting `NONE` gives `NONE8` and `NONE16`.
+fn narrow_ids(ids: List[u32], entries_len: u64) -> Codes {
+    let n = list.len(ids)
+    let mut i = 0u64
     if entries_len <= 255 {
-        let mut out: List[u8] = list.with_capacity(list.len(codes))
-        for c in codes {
-            list.push(
-                mut out,
-                if c == NONE {
-                    NONE8
-                } else {
-                    int.truncate(c)
-                },
+        let mut out: List[u8] = list.with_capacity(n)
+        while n - i >= 16 {
+            let lo: Simd[u8, 16] = simd.cast(low_halves(list.lanes(ids, i)))
+            let hi: Simd[u8, 16] = simd.cast(low_halves(list.lanes(ids, i + 8)))
+            let low = simd.shuffle(
+                lo,
+                hi,
+                [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
             )
+            list.put_lanes(mut out, low, 16)
+            i += 16
+        }
+        for id in list.slice(ids, i, n) {
+            list.push(mut out, int.truncate(id))
         }
         Codes8(take out)
     } else if entries_len <= 65535 {
-        let mut out: List[u16] = list.with_capacity(list.len(codes))
-        for c in codes {
-            list.push(
-                mut out,
-                if c == NONE {
-                    NONE16
-                } else {
-                    int.truncate(c)
-                },
-            )
+        let mut out: List[u16] = list.with_capacity(n)
+        while n - i >= 8 {
+            list.put_lanes(mut out, low_halves(list.lanes(ids, i)), 8)
+            i += 8
+        }
+        for id in list.slice(ids, i, n) {
+            list.push(mut out, int.truncate(id))
         }
         Codes16(take out)
     } else {
-        Codes32(take codes)
+        Codes32(clone(ids))
     }
 }
 
@@ -359,28 +369,23 @@ fn mask_from_codes(cs: Codes) -> NullMask {
     }
 }
 
-fn coded_with_nulls(
-    take codes: Codes,
-    take entries: Shared[Body],
-    distinct: bool,
-    take nulls: NullMask,
-) -> Body {
+fn coded_with_nulls(take codes: Codes, take entries: Shared[Body], take nulls: NullMask) -> Body {
     Body(
         dtype: entries.dtype,
         len: codes_len(codes),
         nulls: take nulls,
-        data: Coded(take codes, take entries, distinct),
+        data: Coded(take codes, take entries),
     )
 }
 
-fn coded_from(take codes: Codes, take entries: Shared[Body], distinct: bool) -> Body {
+fn coded_from(take codes: Codes, take entries: Shared[Body]) -> Body {
     let nulls = mask_from_codes(codes)
-    coded_with_nulls(take codes, take entries, distinct, take nulls)
+    coded_with_nulls(take codes, take entries, take nulls)
 }
 
-fn coded(take codes: List[u32], take entries: Shared[Body], distinct: bool) -> Body {
-    let packed = pack_codes(take codes, entries.len)
-    coded_from(take packed, take entries, distinct)
+fn coded(codes: List[u32], take entries: Shared[Body]) -> Body {
+    let packed = narrow_ids(codes, entries.len)
+    coded_from(take packed, take entries)
 }
 
 /// Run `r` covers the rows from `run_ends[r - 1]`, or zero, up to `run_ends[r]`. Fails with
@@ -474,7 +479,7 @@ fn body_cell(b: Body, row: u64) -> parquet.Cell {
                 None | Some(_) => Octets(clone(raw)),
             }
         },
-        Coded(codes, entries, _) => body_cell(entries, int.widen(code_at(codes, row))),
+        Coded(codes, entries) => body_cell(entries, int.widen(code_at(codes, row))),
         Runs(ends, values) => body_cell(values, run_of(ends, row)),
     }
 }
@@ -519,7 +524,7 @@ fn dictionary(take plain: Shared[Body]) -> Body {
     let found = factorize(plain, All(plain.len), Exact, false)
     let entries = gather(plain, found.firsts)
     let Keys(ids: take ids, ..) = take found
-    coded(take ids, shared.new(take entries), true)
+    coded(ids, shared.new(take entries))
 }
 
 fn run_lengths(take plain: Shared[Body]) -> Body {
@@ -543,7 +548,7 @@ fn run_lengths(take plain: Shared[Body]) -> Body {
 /// `b` itself when it is plain, otherwise a plain copy.
 fn decoded(b: Shared[Body]) -> Shared[Body] {
     match b.data {
-        Coded(codes, entries, _) => shared.new(gather(entries, decode_codes(codes))),
+        Coded(codes, entries) => shared.new(gather(entries, decode_codes(codes))),
         Runs(ends, values) => {
             let mut runs: List[u32] = list.with_capacity(b.len)
             let mut lo = 0u64
@@ -690,17 +695,17 @@ fn gather_dense(b: Body, rows: List[u32]) -> Body {
         F32s(xs) => F32s(pick_dense(xs, rows, 0.0f32)),
         F64s(xs) => F64s(pick_dense(xs, rows, 0.0f64)),
         Vars(..) | Runs(..) => return gather(b, rows),
-        Coded(codes, entries, distinct) => {
+        Coded(codes, entries) => {
             let gathered = gather_codes_dense(codes, rows)
             return if b.nulls.nulls == 0 {
                 Body(
                     dtype: b.dtype,
                     len,
                     nulls: mask_all_valid(len),
-                    data: Coded(take gathered, shared.share(entries), distinct),
+                    data: Coded(take gathered, shared.share(entries)),
                 )
             } else {
-                coded_from(take gathered, shared.share(entries), distinct)
+                coded_from(take gathered, shared.share(entries))
             }
         },
     }
@@ -730,8 +735,7 @@ fn gather(b: Body, rows: List[u32]) -> Body {
         Coded(
             codes,
             entries,
-            distinct,
-        ) => return coded_from(gather_codes(codes, rows), shared.share(entries), distinct),
+        ) => return coded_from(gather_codes(codes, rows), shared.share(entries)),
         Runs(ends, values) => return gather_runs(ends, values, rows),
     }
     Body(dtype: b.dtype, len, nulls: pick_mask(b.nulls, rows), data: take data)

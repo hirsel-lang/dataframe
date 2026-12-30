@@ -129,7 +129,7 @@ fn positive_zeros(take b: Body) -> Body {
         return take b
     }
     let mut plain = match b.data {
-        Coded(codes, inner, _) => gather(inner, decode_codes(codes)),
+        Coded(codes, inner) => gather(inner, decode_codes(codes)),
         Flags(..)
             | I32s(..)
             | I64s(..)
@@ -622,7 +622,7 @@ fn totals(b: Body, rows: Rows, groups: Groups) -> List[Total] {
                     out[0] = sum_plain_f64(xs, b.nulls)
                     return take out
                 },
-                Coded(codes, inner, _) => match inner.data {
+                Coded(codes, inner) => match inner.data {
                     I32s(xs) => {
                         out[0] = sum_coded_i32(codes, xs, b.nulls.nulls != 0)
                         return take out
