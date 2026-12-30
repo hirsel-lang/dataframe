@@ -1,0 +1,699 @@
+/// One reduction per group. Only the distinct aggregate needs to remember the
+/// values themselves, and then only one copy per (group, non-null value).
+type Reduction: shareable + cross =
+    PerGroup(Shared[Body])
+    | Running(List[Total])
+    | UniqueValues(Shared[Body], List[u32])
+
+type Measure: shareable + cross {
+    name: String,
+    agg: Agg,
+    dtype: DType,
+    state: Reduction,
+}
+
+/// Lists of non-plain values cannot cross units. One link per column, never per row.
+type PartLink[T: shareable + cross]: shareable + cross {
+    head: T,
+    tail: Option[Shared[PartLink[T]]],
+}
+
+fn links[T: shareable + cross](take xs: List[T]) -> Option[Shared[PartLink[T]]] {
+    let mut xs = take xs
+    let mut tail: Option[Shared[PartLink[T]]] = None
+    while let Some(take head) = list.pop(mut xs) forever {
+        tail = Some(shared.new(PartLink(head: take head, tail: take tail)))
+    }
+    take tail
+}
+
+fn parts[T: shareable + cross](first: Option[Shared[PartLink[T]]]) -> List[Shared[PartLink[T]]] {
+    let mut out: List[Shared[PartLink[T]]] = list.new()
+    let mut at = clone(first)
+    while let Some(take link) = take at forever {
+        at = clone(link.tail)
+        list.push(mut out, take link)
+    }
+    take out
+}
+
+/// An immutable, mergeable group-by. Can travel between worker units.
+pub opaque type GroupPartial: shareable + cross {
+    rows: u64,
+    count: u64,
+    keys: Option[Shared[PartLink[Column]]],
+    metrics: Option[Shared[PartLink[Measure]]],
+}
+
+fn concat_bodies(a: Shared[Body], b: Shared[Body]) -> Result[Shared[Body], Fault] {
+    if a.dtype != b.dtype {
+        return Error(TypeMismatch(a.dtype, b.dtype))
+    }
+    let n = a.len + b.len
+    if n > MAX_ROWS {
+        return Error(LengthMismatch(n, MAX_ROWS))
+    }
+    if a.len == 0 {
+        return Ok(shared.share(b))
+    }
+    if b.len == 0 {
+        return Ok(shared.share(a))
+    }
+    let mut merged = full_body(a.dtype, 0, empty_data(a.dtype, n))
+    append_plain(mut merged, decoded(a))
+    append_plain(mut merged, decoded(b))
+    Ok(shared.new(take merged))
+}
+
+fn same_column(a: Column, b: Column) -> Result[(), Fault] {
+    if a.name != b.name {
+        return Error(BadColumn(clone(b.name)))
+    }
+    if a.body.dtype != b.body.dtype {
+        return Error(TypeMismatch(a.body.dtype, b.body.dtype))
+    }
+    Ok(())
+}
+
+fn concat_columns(a: Column, b: Column) -> Result[Column, Fault] {
+    same_column(a, b)?
+    Ok(Column(name: clone(a.name), body: concat_bodies(a.body, b.body)?))
+}
+
+/// Append two frames' visible rows, preserving their order. Column names, order and
+/// types must agree. The two sides can use different encodings and dictionaries.
+pub fn frame_concat(a: Frame, b: Frame) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            if list.len(a.cols) != list.len(b.cols) {
+                return Error(LengthMismatch(list.len(a.cols), list.len(b.cols)))
+            }
+            let left = live_rows(a)
+            let right = live_rows(b)
+            let mut cols: List[Column] = list.with_capacity(list.len(a.cols))
+            for i in 0u64 .. list.len(a.cols) {
+                let x = gather_column(a.cols[i], left)
+                let y = gather_column(b.cols[i], right)
+                list.push(mut cols, concat_columns(x, y)?)
+            }
+            frame_new(take cols)
+        },
+    ))
+}
+
+fn pair_firsts(take groups: List[u32], take values: List[u32], count: u64) -> List[u32] {
+    let rows = All(list.len(values))
+    let pairs = Pairs(take groups, take values, count)
+    let Keys(firsts: take unique, ..) = factorize_words(pairs, rows, false)
+    take unique
+}
+
+/// One live position for each (group, non-null value). A value's first group
+/// already has a representative. Only occurrences in *other* groups need a
+/// second pair lookup. Their order is irrelevant to a distinct count.
+fn distinct_rows(b: Shared[Body], rows: Rows, groups: Groups) -> List[u32] {
+    let Keys(ids: take ids, firsts: take firsts, ..) = factorize(b, rows, Keyed, false)
+    if groups.count < 2 || list.len(firsts) == list.len(ids) {
+        return take firsts
+    }
+    let n = list.len(ids)
+    let count = list.len(firsts)
+    // A dense direct-address table beats building and gathering a selection.
+    if groups.count * count <= direct_limit(n) {
+        return pair_firsts(clone(groups.ids), take ids, count)
+    }
+    let mut other: List[u32] = list.new()
+    for i in 0u64 .. n {
+        let value = ids[i]
+        if value != NONE && groups.ids[i] != groups.ids[int.widen(firsts[int.widen(value)])] {
+            list.push(mut other, int.narrow(i))
+            // At high overlap, a full pair pass uses less auxiliary storage.
+            if list.len(other) > n / 4 {
+                return pair_firsts(clone(groups.ids), take ids, count)
+            }
+        }
+    }
+    if list.is_empty(other) {
+        return take firsts
+    }
+    let unique = pair_firsts(
+        pick_dense(groups.ids, other, NONE),
+        pick_dense(ids, other, NONE),
+        count,
+    )
+    let mut out = take firsts
+    for row in unique {
+        list.push(mut out, other[int.widen(row)])
+    }
+    take out
+}
+
+fn distinct_totals(groups: Groups, firsts: List[u32]) -> Body {
+    let mut result = list.filled(groups.count, 0i64)
+    if groups.whole {
+        result[0] = int.narrow(list.len(firsts))
+    } else {
+        for row in firsts {
+            let g: u64 = int.widen(groups.ids[int.widen(row)])
+            result[g] += 1
+        }
+    }
+    full_body(I64, groups.count, I64s(take result))
+}
+
+fn unique_values(b: Shared[Body], rows: Rows, groups: Groups) -> Reduction {
+    let mut firsts = distinct_rows(b, rows, groups)
+    let mut owners: List[u32] = list.new()
+    if !groups.whole {
+        owners = pick_dense(groups.ids, firsts, NONE)
+    }
+    if let Listed(ids) = view rows {
+        for i in 0u64 .. list.len(firsts) {
+            firsts[i] = ids[int.widen(firsts[i])]
+        }
+    }
+    UniqueValues(decoded(shared.new(gather_dense(b, firsts))), take owners)
+}
+
+fn measure(b: Shared[Body], rows: Rows, live: NullMask, groups: Groups, a: Agg) -> Reduction {
+    match a {
+        Count(_) | CountValid(_) => {
+            let valid = if let CountValid(_) = a {
+                true
+            } else {
+                false
+            }
+            let ns = counts(b, rows, live, groups, valid)
+            PerGroup(shared.new(full_body(I64, groups.count, I64s(take ns))))
+        },
+        CountDistinct(_) => unique_values(b, rows, groups),
+        Min(_) | Max(_) => {
+            let most = if let Max(_) = a {
+                true
+            } else {
+                false
+            }
+            PerGroup(shared.new(gather(b, best_rows(b, rows, groups, most))))
+        },
+        Sum(_) | Mean(_) => Running(totals(b, rows, groups)),
+    }
+}
+
+fn complete_measure(state: Reduction, a: Agg, dtype: DType, n: u64) -> Result[Shared[Body], Fault] {
+    match state {
+        PerGroup(b) => Ok(shared.share(b)),
+        Running(ts) => if let Sum(name) = a {
+            Ok(shared.new(sums(name, dtype, ts)?))
+        } else {
+            Ok(shared.new(means(dtype, ts)))
+        },
+        UniqueValues(items, owners) => {
+            let mut ns = list.filled(n, 0i64)
+            if list.is_empty(owners) && items.len != 0 {
+                ns[0] = int.narrow(items.len)
+            } else {
+                count_groups(owners, mut ns)
+            }
+            Ok(shared.new(full_body(I64, n, I64s(take ns))))
+        },
+    }
+}
+
+fn reduce_batch(
+    keys: List[Column],
+    inputs: List[AggInput],
+    rows: Rows,
+    live: NullMask,
+) -> GroupPartial {
+    let (groups, take cols) = group_columns(keys, rows)
+    let mut retained: List[Column] = list.new()
+    for take c in take cols {
+        list.push(mut retained, Column(name: clone(c.name), body: decoded(c.body)))
+    }
+    let mut metrics: List[Measure] = list.new()
+    for src in inputs {
+        let raw = measure(src.body, rows, live, groups, src.agg)
+        let state = match take raw {
+            PerGroup(take b) => PerGroup(decoded(b)),
+            Running(take ts) => Running(take ts),
+            UniqueValues(take b, take gs) => UniqueValues(take b, take gs),
+        }
+        list.push(
+            mut metrics,
+            Measure(
+                name: clone(src.name),
+                agg: clone(src.agg),
+                dtype: src.body.dtype,
+                state: take state,
+            ),
+        )
+    }
+    GroupPartial(
+        rows: row_total(rows),
+        count: groups.count,
+        keys: links(take retained),
+        metrics: links(take metrics),
+    )
+}
+
+/// Compact a batch before discarding its columns. Integer sums stay wide until
+/// finish_groups. The retained order is the group's first occurrence.
+pub fn partial_group_by(
+    f: Frame,
+    keys: List[String],
+    aggs: List[(String, Agg)],
+) -> Result[GroupPartial, Fault] {
+    settle(isolate(
+        fn() -> Result[GroupPartial, Fault] {
+            let (take grouped, take inputs) = prepare_groups(f, keys, aggs)?
+            let rows = grouping_rows(f, grouped, inputs)
+            Ok(reduce_batch(grouped, inputs, rows, f.live))
+        },
+    ))
+}
+
+/// Form the output of a group-by without changing the state.
+pub fn finish_groups(state: GroupPartial) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let mut cols: List[Column] = list.new()
+            for link in parts(state.keys) {
+                list.push(mut cols, share_column(link.head))
+            }
+            for link in parts(state.metrics) {
+                let m = view link.head
+                let body = complete_measure(m.state, m.agg, m.dtype, state.count)?
+                list.push(mut cols, Column(name: clone(m.name), body: take body))
+            }
+            frame_new(take cols)
+        },
+    ))
+}
+
+fn merge_keys(left: GroupPartial, right: GroupPartial) -> Result[(Groups, List[Column]), Fault] {
+    let a = parts(left.keys)
+    let b = parts(right.keys)
+    if list.len(a) != list.len(b) {
+        return Error(LengthMismatch(list.len(a), list.len(b)))
+    }
+    let mut cols: List[Column] = list.with_capacity(list.len(a))
+    for k in 0u64 .. list.len(a) {
+        list.push(mut cols, concat_columns(a[k].head, b[k].head)?)
+    }
+    Ok(group_columns(cols, All(left.count + right.count)))
+}
+
+/// Left groups are already unique in first-seen order, so only the right IDs move.
+fn right_group(g: Groups, left: u64, i: u64) -> u64 noalloc {
+    if g.whole {
+        0
+    } else {
+        int.widen(g.ids[left + i])
+    }
+}
+
+fn add_total(mut left: Total, right: Total) noalloc {
+    add_halves(mut left, right.high, right.low)
+    left.seen += right.seen
+    left.real = left.real + right.real
+}
+
+fn merge_totals(a: List[Total], b: List[Total], g: Groups) -> Reduction {
+    let mut out: List[Total] = list.with_capacity(g.count)
+    list.append(mut out, a)
+    list.fill(mut out, g.count - list.len(a), total_from_i64(0, 0))
+    for i in 0u64 .. list.len(b) {
+        let j = right_group(g, list.len(a), i)
+        add_total(mut out[j], b[i])
+    }
+    Running(take out)
+}
+
+fn merge_counts(a: List[i64], b: List[i64], g: Groups) -> Reduction {
+    let mut out: List[i64] = list.with_capacity(g.count)
+    list.append(mut out, a)
+    list.fill(mut out, g.count - list.len(a), 0i64)
+    for i in 0u64 .. list.len(b) {
+        let j = right_group(g, list.len(a), i)
+        out[j] += b[i]
+    }
+    PerGroup(shared.new(full_body(I64, g.count, I64s(take out))))
+}
+
+fn merge_distinct(
+    x: Shared[Body],
+    owners: List[u32],
+    y: Shared[Body],
+    more: List[u32],
+    left: u64,
+    g: Groups,
+) -> Result[Reduction, Fault] {
+    let both = concat_bodies(x, y)?
+    let mut ids: List[u32] = list.with_capacity(list.len(owners) + list.len(more))
+    list.append(mut ids, owners)
+    for owner in more {
+        list.push(mut ids, g.ids[left + int.widen(owner)])
+    }
+    let by = Groups(whole: g.whole, count: g.count, ids: take ids, firsts: [])
+    Ok(unique_values(both, All(both.len), by))
+}
+
+fn same_measure(a: Measure, b: Measure) -> Result[(), Fault] {
+    if a.name != b.name || a.agg != b.agg {
+        return Error(BadColumn(clone(b.name)))
+    }
+    if a.dtype != b.dtype {
+        return Error(TypeMismatch(a.dtype, b.dtype))
+    }
+    Ok(())
+}
+
+fn merge_measure(a: Measure, b: Measure, left: u64, g: Groups) -> Result[Measure, Fault] {
+    same_measure(a, b)?
+    let state = match (a.state, b.state) {
+        (Running(xs), Running(ys)) => merge_totals(xs, ys, g),
+        (UniqueValues(x, xs), UniqueValues(y, ys)) => merge_distinct(x, xs, y, ys, left, g)?,
+        (PerGroup(x), PerGroup(y)) => match a.agg {
+            Count(_) | CountValid(_) => {
+                let (I64s(xs), I64s(ys)) = (x.data, y.data) else {
+                    return Error(BadColumn(clone(b.name)))
+                }
+                merge_counts(xs, ys, g)
+            },
+            Min(_) | Max(_) => {
+                let both = concat_bodies(x, y)?
+                let most = if let Max(_) = a.agg {
+                    true
+                } else {
+                    false
+                }
+                let winners = best_rows(both, All(both.len), g, most)
+                PerGroup(shared.new(gather(both, winners)))
+            },
+            CountDistinct(_) | Sum(_) | Mean(_) => return Error(BadColumn(clone(b.name))),
+        },
+        _ => return Error(BadColumn(clone(b.name))),
+    }
+    Ok(Measure(name: clone(a.name), agg: clone(a.agg), dtype: a.dtype, state: take state))
+}
+
+fn combined_rows(a: u64, b: u64) -> Result[u64, Fault] {
+    let rows = a + b
+    let limit_rows: u64 = int.narrow(int.I64_MAX)
+    if rows > limit_rows {
+        return Error(LengthMismatch(rows, limit_rows))
+    }
+    Ok(rows)
+}
+
+/// Combine adjacent batches in input order. For long streams use a GroupFold.
+/// Neither input changes on failure.
+pub fn merge_groups(left: GroupPartial, right: GroupPartial) -> Result[GroupPartial, Fault] {
+    settle(isolate(
+        fn() -> Result[GroupPartial, Fault] {
+            let rows = combined_rows(left.rows, right.rows)?
+            let a = parts(left.metrics)
+            let b = parts(right.metrics)
+            if list.len(a) != list.len(b) {
+                return Error(LengthMismatch(list.len(a), list.len(b)))
+            }
+            let (g, take cols) = merge_keys(left, right)?
+            let mut merged: List[Measure] = list.with_capacity(list.len(a))
+            for i in 0u64 .. list.len(a) {
+                let m = merge_measure(a[i].head, b[i].head, left.count, g)?
+                list.push(mut merged, take m)
+            }
+            Ok(GroupPartial(
+                rows,
+                count: g.count,
+                keys: links(take cols),
+                metrics: links(take merged),
+            ))
+        },
+    ))
+}
+
+/// At most one partial per power of two batches. The newest is always the smallest.
+type GroupLevel: shareable + cross {
+    level: u64,
+    value: GroupPartial,
+    older: Option[Shared[GroupLevel]],
+}
+
+/// An ordered stream of partial aggregates. Each batch participates in at most one
+/// merge per level, even when every key is unique.
+pub opaque type GroupFold: shareable + cross {
+    rows: u64,
+    top: Shared[GroupLevel],
+}
+
+fn first_fold(take partial: GroupPartial) -> GroupFold {
+    let rows = partial.rows
+    let top = shared.new(GroupLevel(level: 0, value: take partial, older: None))
+    GroupFold(rows, top: take top)
+}
+
+/// Start with the first batch. Use a typed empty batch for an empty stream.
+pub fn group_fold(first: GroupPartial) -> Result[GroupFold, Fault] {
+    settle(isolate(
+        fn() -> Result[GroupFold, Fault] {
+            Ok(first_fold(clone(first)))
+        },
+    ))
+}
+
+/// Check shape immediately, even when no levels need to merge yet.
+fn same_partial(a: GroupPartial, b: GroupPartial) -> Result[(), Fault] {
+    let ak = parts(a.keys)
+    let bk = parts(b.keys)
+    if list.len(ak) != list.len(bk) {
+        return Error(LengthMismatch(list.len(ak), list.len(bk)))
+    }
+    for i in 0u64 .. list.len(ak) {
+        same_column(ak[i].head, bk[i].head)?
+    }
+    let am = parts(a.metrics)
+    let bm = parts(b.metrics)
+    if list.len(am) != list.len(bm) {
+        return Error(LengthMismatch(list.len(am), list.len(bm)))
+    }
+    for i in 0u64 .. list.len(am) {
+        same_measure(am[i].head, bm[i].head)?
+    }
+    Ok(())
+}
+
+/// Append one partial. On error the caller can still finish or retry the prior fold.
+pub fn push_groups(fold: GroupFold, next: GroupPartial) -> Result[GroupFold, Fault] {
+    settle(isolate(
+        fn() -> Result[GroupFold, Fault] {
+            let rows = combined_rows(fold.rows, next.rows)?
+            if fold.top.level != 0 {
+                same_partial(fold.top.value, next)?
+            }
+            let mut older = Some(shared.share(fold.top))
+            let mut level = 0u64
+            let mut value = clone(next)
+            while let Some(take previous) = clone(older) forever {
+                if previous.level != level {
+                    break
+                }
+                value = merge_groups(previous.value, value)?
+                level += 1
+                older = clone(previous.older)
+            }
+            let top = shared.new(GroupLevel(level, value: take value, older: take older))
+            Ok(GroupFold(rows, top: take top))
+        },
+    ))
+}
+
+/// Merge from smallest to largest, keeping earlier batches on the left.
+pub fn folded_groups(fold: GroupFold) -> Result[GroupPartial, Fault] {
+    settle(isolate(
+        fn() -> Result[GroupPartial, Fault] {
+            let mut value = clone(fold.top.value)
+            let mut at = clone(fold.top.older)
+            while let Some(take previous) = take at forever {
+                value = merge_groups(previous.value, value)?
+                at = clone(previous.older)
+            }
+            Ok(take value)
+        },
+    ))
+}
+
+/// Block layout and maximum parallelism. Workers include the calling task.
+pub type GroupPlan = collections.reduce.Plan
+
+/// Invalid plans, resource refusals and worker failures stay distinct from a
+/// rejected aggregate (for example an out-of-range final integer sum).
+pub type GroupFault = collections.reduce.Fault[Fault]
+
+pub fn group_plan(block_rows: u64, max_partials: u64, workers: u64) -> GroupPlan {
+    collections.reduce.Plan(block_rows, max_partials, workers)
+}
+
+/// Only the selected column references and (for filtered frames) the visible
+/// indices cross the task boundary. A helper never copies the input column data.
+type GroupSource: shareable + cross {
+    keys: Option[Shared[PartLink[Column]]],
+    inputs: Option[Shared[PartLink[AggInput]]],
+    live: Shared[NullMask],
+    visible: List[u32],
+}
+
+fn group_source(
+    f: Frame,
+    keys: List[String],
+    aggs: List[(String, Agg)],
+) -> Result[Shared[GroupSource], Fault] {
+    settle(isolate(
+        fn() -> Result[Shared[GroupSource], Fault] {
+            let (take grouped, take inputs) = prepare_groups(f, keys, aggs)?
+            let visible: List[u32] = if f.live.nulls == 0 {
+                list.new()
+            } else {
+                valid_rows(f.live)
+            }
+            Ok(shared
+                .new(GroupSource(
+                keys: links(take grouped),
+                inputs: links(take inputs),
+                live: shared.share(f.live),
+                visible: take visible,
+            )))
+        },
+    ))
+}
+
+type GroupPiece = collections.reduce.Partial[Option[GroupFold], Capacity]
+
+/// Capacity is a typed rejection. Other task failures must keep their original causes.
+fn range_result[A: cross](
+    take isolated: Result[Result[A, Causes], Capacity],
+) -> collections.reduce.Partial[A, Capacity] {
+    match take isolated {
+        Ok(Ok(take state)) => Ready(take state),
+        Error(cap) => Stopped(cap),
+        Ok(Error(take why)) => {
+            let Capacity(cap) = refused(take why) else {
+                fail("expected capacity")
+            }
+            Stopped(cap)
+        },
+    }
+}
+
+fn reduce_range(take data: Shared[GroupSource], lo: u64, hi: u64) -> GroupPiece {
+    task.check_cancel()
+    let done = isolate(
+        fn() -> Option[GroupFold] {
+            let mut keys: List[Column] = list.new()
+            for link in parts(data.keys) {
+                list.push(mut keys, share_column(link.head))
+            }
+            let mut inputs: List[AggInput] = list.new()
+            for link in parts(data.inputs) {
+                list.push(mut inputs, clone(link.head))
+            }
+            let mut ids: List[u32] = list.with_capacity(hi - lo)
+            if data.live.nulls == 0 {
+                for i in lo .. hi {
+                    list.push(mut ids, int.narrow(i))
+                }
+            } else {
+                list.append(mut ids, list.slice(data.visible, lo, hi))
+            }
+            let partial = reduce_batch(keys, inputs, Listed(take ids), data.live)
+            Some(first_fold(take partial))
+        },
+    )
+    range_result(take done)
+}
+
+fn group_error(take e: Fault) -> GroupFault {
+    if let Capacity(cap) = e {
+        return Refused(cap)
+    }
+    Rejected(take e)
+}
+
+/// Partition the visible rows in input order. Changing just the worker count
+/// cannot change the reduction tree. worker_bytes bounds each spawned helper.
+/// The caller owns the source, the ordered merge, and the final result.
+pub fn parallel_group_by(
+    tasks: Tasks,
+    cores: Cores,
+    f: Frame,
+    keys: List[String],
+    aggs: List[(String, Agg)],
+    plan: GroupPlan,
+    worker_bytes: u64,
+) -> Result[Frame, GroupFault] waits {
+    if plan.block_rows == 0 || plan.max_partials == 0 || plan.workers == 0 {
+        return Error(InvalidPlan)
+    }
+    let n = frame_rows(f)
+    if n <= plan.block_rows || plan.max_partials == 1 {
+        return Ok(frame_group_by(f, keys, aggs) ?=> |e| group_error(take e))
+    }
+    let source = group_source(f, keys, aggs) ?=> |e| group_error(take e)
+    let mut merge_error: Option[Fault] = None
+    let mut layout = plan
+    layout.workers = order.min(layout.workers, 1u64 + int.widen(core.cores.available(cores)))
+    let result = collections.reduce.partition(
+        n,
+        layout,
+        None,
+        scoped fn(lo: u64, hi: u64) -> GroupPiece {
+            reduce_range(shared.share(source), lo, hi)
+        },
+        scoped fn(lo: u64, hi: u64) -> Result[Task[GroupPiece], Capacity] {
+            match task.try_spawn_unit_on(
+                tasks,
+                cores,
+                bytes worker_bytes,
+                shared.share(source),
+                lo,
+                hi,
+                reduce_range,
+            ) {
+                Ok(take handle) => Ok(take handle),
+                Error((cap, _)) => Error(cap),
+            }
+        },
+        fn(take handle: Task[GroupPiece]) -> Result[GroupPiece, JoinError] waits {
+            task.join(take handle)
+        },
+        scoped fn(mut current: Option[GroupFold], take next: Option[GroupFold]) {
+            if option.is_none(merge_error) {
+                if let (Some(a), Some(b)) = (view current, view next) {
+                    match push_groups(a, b.top.value) {
+                        Ok(take state) => {
+                            current = Some(take state)
+                        },
+                        Error(take e) => {
+                            merge_error = Some(take e)
+                        },
+                    }
+                } else {
+                    current = take next
+                }
+            }
+        },
+    )
+    if let Some(take err) = take merge_error {
+        return Error(group_error(take err))
+    }
+    match take result {
+        Error(InvalidPlan) => Error(InvalidPlan),
+        Error(Refused(cap)) | Error(Rejected(cap)) => Error(Refused(cap)),
+        Error(Worker(take e)) => Error(Worker(take e)),
+        Ok(None) => Ok(frame_group_by(f, keys, aggs) ?=> |e| group_error(take e)),
+        Ok(Some(take fold)) => {
+            let value = folded_groups(fold) ?=> |e| group_error(take e)
+            Ok(finish_groups(value) ?=> |e| group_error(take e))
+        },
+    }
+}

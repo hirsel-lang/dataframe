@@ -1,0 +1,372 @@
+pub type RunFault = Input(Fault) | Spill(spill.Fault)
+
+pub type JoinInputSide: key = LeftInput | RightInput
+
+type Projection {
+    names: List[String],
+    keys: List[(bool, NullOrder)],
+    types: List[DType],
+}
+
+type RecordBuffer {
+    data: Bytes,
+    limit: u64,
+    poisoned: bool,
+}
+
+pub opaque type OrderedRows {
+    source: Projection,
+    record: RecordBuffer,
+    sorter: spill.Sorter,
+}
+
+pub opaque type OrderedJoin {
+    left: Projection,
+    right: Projection,
+    record: RecordBuffer,
+    joiner: spill.Joiner,
+}
+
+fn projection(keys: List[(String, bool, NullOrder)], names: List[String]) -> Projection {
+    let mut fields: List[String] = []
+    let mut order: List[(bool, NullOrder)] = []
+    for (name, desc, nulls) in keys {
+        list.push(mut fields, clone(name))
+        list.push(mut order, (desc, nulls))
+    }
+    for name in names {
+        list.push(mut fields, clone(name))
+    }
+    Projection(names: take fields, keys: take order, types: [])
+}
+
+/// Stream visible rows in frame_sort order. Keys need not appear in the projection.
+pub fn external_order(
+    scratch: Dir,
+    memory_bytes: u64,
+    scratch_bytes: u64,
+    fan_in: u64,
+    keys: List[(String, bool, NullOrder)],
+    select: List[String],
+) -> Result[OrderedRows, RunFault] {
+    let config = spill.Config(memory_bytes, scratch_bytes, fan_in)
+    let limit = spill.max_record_bytes(config) ?=> |e| Spill(take e)
+    let source = settle(isolate(
+        fn() -> Result[Projection, Fault] {
+            Ok(projection(keys, select))
+        },
+    ))
+        ?=> |e| Input(take e)
+    let sorter = spill.open(scratch, config) ?=> |e| Spill(take e)
+    Ok(OrderedRows(
+        source: take source,
+        record: RecordBuffer(data: [], limit, poisoned: false),
+        sorter: take sorter,
+    ))
+}
+
+/// Ascending non-null keys. Key dtypes must agree exactly, even across sides.
+pub fn external_join(
+    scratch: Dir,
+    memory_bytes: u64,
+    scratch_bytes: u64,
+    fan_in: u64,
+    max_matches: u64,
+    on: List[(String, String)],
+    left: List[String],
+    right: List[String],
+) -> Result[OrderedJoin, RunFault] {
+    if list.is_empty(on) {
+        return Error(Input(LengthMismatch(0, 1)))
+    }
+    let config = spill.Config(memory_bytes, scratch_bytes, fan_in)
+    let limit = spill.max_join_record_bytes(config) ?=> |e| Spill(take e)
+    let (take l, take r) = settle(isolate(
+        fn() -> Result[(Projection, Projection), Fault] {
+            let mut a: List[(String, bool, NullOrder)] = []
+            let mut b: List[(String, bool, NullOrder)] = []
+            for (x, y) in on {
+                list.push(mut a, (clone(x), false, NullsLast))
+                list.push(mut b, (clone(y), false, NullsLast))
+            }
+            Ok((projection(a, left), projection(b, right)))
+        },
+    ))
+        ?=> |e| Input(take e)
+    let joiner = spill.open_join(scratch, config, max_matches) ?=> |e| Spill(take e)
+    Ok(OrderedJoin(
+        left: take l,
+        right: take r,
+        record: RecordBuffer(data: [], limit, poisoned: false),
+        joiner: take joiner,
+    ))
+}
+
+fn bind_projection(
+    source: Projection,
+    other: List[DType],
+    f: Frame,
+) -> Result[(List[u64], List[DType]), Fault] {
+    settle(isolate(
+        fn() -> Result[(List[u64], List[DType]), Fault] {
+            let mut indices: List[u64] = []
+            let fields = parts(run_fields(f, source.names, false, mut indices)?)
+            let mut types: List[DType] = []
+            for i in 0u64 .. list.len(fields) {
+                let t = fields[i].head.dtype
+                if !list.is_empty(source.types) && source.types[i] != t {
+                    return Error(TypeMismatch(source.types[i], t))
+                }
+                if i < list.len(source.keys) && !list.is_empty(other) && other[i] != t {
+                    return Error(TypeMismatch(other[i], t))
+                }
+                list.push(mut types, t)
+            }
+            Ok((take indices, take types))
+        },
+    ))
+}
+
+fn pack_order_field(
+    mut record: RecordBuffer,
+    b: Body,
+    row: u64,
+    last: bool,
+    payload: bool,
+) -> Result[(), spill.Fault] {
+    let left = record.limit - list.len(record.data)
+    let valid = body_valid(b, row)
+    let n = if !valid {
+        1u64
+    } else if family(b.dtype) == Chars {
+        let Some(raw) = stored_at(b, row) else {
+            fail("invalid string position")
+        }
+        if list.len(raw) >= left {
+            return Error(RecordLimit(record.limit))
+        }
+        if last {
+            1 + list.len(raw)
+        } else {
+            1 + std.codec.encoded_key_len(std.codec.key_bytes(), raw)
+        }
+    } else if b.dtype == I32 || b.dtype == U32 {
+        5u64
+    } else {
+        9u64
+    }
+    if n > left {
+        return Error(RecordLimit(record.limit))
+    }
+    list.try_reserve(mut record.data, n) ?=> |c| Allocation(c)
+    if payload && valid && family(b.dtype) == Real {
+        let Real(x) = body_cell(b, row) else {
+            fail("expected real")
+        }
+        if word_f64(x) == SIGN {
+            // float_key folds both zeros. Preserve negative zero in the value only.
+            list.push(mut record.data, 0)
+            list.put_word_be(mut record.data, SIGN - 1)
+            return Ok(())
+        }
+    }
+    pack_run_field(mut record.data, b, row, last)
+    Ok(())
+}
+
+fn stream_rows[A](
+    mut sink: A,
+    mut record: RecordBuffer,
+    mut source: Projection,
+    other: List[DType],
+    join: bool,
+    f: Frame,
+    push: scoped fn(mut A, Bytes, Bytes) -> Result[(), spill.Fault] waits,
+) -> Result[(), RunFault] waits {
+    if record.poisoned {
+        return Error(Spill(Poisoned))
+    }
+    let (take indices, take types) = bind_projection(source, other, f) ?=> |e| Input(take e)
+    source.types = take types
+    let k = list.len(source.keys)
+    record.poisoned = true
+    for row in 0u64 .. f.live.len {
+        if !mask_is_valid(f.live, row) {
+            continue
+        }
+        if join {
+            let mut missing = false
+            for i in 0u64 .. k {
+                if !body_valid(f.cols[indices[i]].body, row) {
+                    missing = true
+                    break
+                }
+            }
+            if missing {
+                continue
+            }
+        }
+        list.clear(mut record.data)
+        for i in 0u64 .. k {
+            let (desc, nulls) = source.keys[i]
+            let start = list.len(record.data)
+            let last = i + 1 == k && !desc
+            pack_order_field(mut record, f.cols[indices[i]].body, row, last, false)
+                ?=> |e| Spill(take e)
+            if nulls == NullsFirst {
+                record.data[start] ^= 1
+            }
+            if desc {
+                for j in start + 1 .. list.len(record.data) {
+                    record.data[j] ^= 255
+                }
+            }
+        }
+        let end = list.len(record.data)
+        for i in k .. list.len(indices) {
+            let last = i + 1 == list.len(indices)
+            pack_order_field(mut record, f.cols[indices[i]].body, row, last, true)
+                ?=> |e| Spill(take e)
+        }
+        push(
+            mut sink,
+            list.slice(record.data, 0, end),
+            list.slice(record.data, end, list.len(record.data)),
+        )
+            ?=> |e| Spill(take e)
+    }
+    record.poisoned = false
+    Ok(())
+}
+
+pub fn push_order(mut input: OrderedRows, f: Frame) -> Result[(), RunFault] waits {
+    stream_rows(mut input.sorter, mut input.record, mut input.source, [], false, f, spill.push)
+}
+
+pub fn push_join(
+    mut input: OrderedJoin,
+    side: JoinInputSide,
+    f: Frame,
+) -> Result[(), RunFault] waits {
+    match side {
+        LeftInput => stream_rows(
+            mut input.joiner,
+            mut input.record,
+            mut input.left,
+            input.right.types,
+            true,
+            f,
+            spill.push_left,
+        ),
+        RightInput => stream_rows(
+            mut input.joiner,
+            mut input.record,
+            mut input.right,
+            input.left.types,
+            true,
+            f,
+            spill.push_right,
+        ),
+    }
+}
+
+fn projected_row(
+    mut cells: List[parquet.Cell],
+    source: Projection,
+    raw: Bytes,
+) -> Result[(), spill.Fault] {
+    let n = list.len(source.types)
+    let k = list.len(source.keys)
+    list.clear(mut cells)
+    list.try_reserve(mut cells, n - k) ?=> |c| Allocation(c)
+    let mut at = 0u64
+    for i in k .. n {
+        let t = source.types[i]
+        if family(t) == Chars {
+            let start = at
+            let (take value, end) = settle(isolate(
+                fn() -> Result[(parquet.Cell, u64), Fault] {
+                    let mut pos = start
+                    let cell = read_run_field(raw, mut pos, t, i + 1 == n)
+                    Ok((take cell, pos))
+                },
+            ))
+                ?=> |e| if let Capacity(c) = e {
+                    Allocation(c)
+                } else {
+                    Corrupt
+                }
+            at = end
+            list.push(mut cells, take value)
+        } else {
+            list.push(mut cells, read_run_field(raw, mut at, t, i + 1 == n))
+        }
+    }
+    Ok(())
+}
+
+fn drain_result[T, E](
+    take result: Result[T, spill.DrainError[spill.DrainError[E]]],
+) -> Result[T, spill.DrainError[E]] {
+    match take result {
+        Ok(take stats) => Ok(take stats),
+        Error(Visit(take err)) => Error(take err),
+        Error(Sort(take err)) => Error(Sort(take err)),
+    }
+}
+
+/// Equal keys keep push order. The visitor borrows one projected row and may stop with Error.
+pub fn drain_order[A, E](
+    take input: OrderedRows,
+    mut state: A,
+    visit: scoped fn(mut A, List[parquet.Cell]) -> Result[(), E] waits,
+) -> Result[spill.Stats, spill.DrainError[E]] waits {
+    if input.record.poisoned {
+        return Error(Sort(Poisoned))
+    }
+    let OrderedRows(source: take source, sorter: take sorter, ..) = take input
+    let mut cells: List[parquet.Cell] = []
+    drain_result(spill.drain(
+        take sorter,
+        mut state,
+        scoped fn(
+            mut acc: A,
+            _key: Bytes,
+            value: Bytes,
+            _first: bool,
+        ) -> Result[(), spill.DrainError[E]] waits {
+            projected_row(mut cells, source, value) ?=> |e| Sort(take e)
+            visit(mut acc, cells) ?=> |e| Visit(take e)
+            Ok(())
+        },
+    ))
+}
+
+/// Each equal key visits left rows in insertion order, then matching right rows in insertion order.
+pub fn drain_join[A, E](
+    take input: OrderedJoin,
+    mut state: A,
+    visit: scoped fn(mut A, List[parquet.Cell], List[parquet.Cell]) -> Result[(), E] waits,
+) -> Result[spill.JoinStats, spill.DrainError[E]] waits {
+    if input.record.poisoned {
+        return Error(Sort(Poisoned))
+    }
+    let OrderedJoin(left: take l, right: take r, joiner: take joiner, ..) = take input
+    let mut left: List[parquet.Cell] = []
+    let mut right: List[parquet.Cell] = []
+    drain_result(spill.drain_join(
+        take joiner,
+        mut state,
+        scoped fn(
+            mut acc: A,
+            _key: Bytes,
+            a: Bytes,
+            b: Bytes,
+        ) -> Result[(), spill.DrainError[E]] waits {
+            projected_row(mut left, l, a) ?=> |e| Sort(take e)
+            projected_row(mut right, r, b) ?=> |e| Sort(take e)
+            visit(mut acc, left, right) ?=> |e| Visit(take e)
+            Ok(())
+        },
+    ))
+}

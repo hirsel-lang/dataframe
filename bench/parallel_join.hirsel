@@ -1,0 +1,70 @@
+/// Join the two filtered TPC-H tables used by the inner query. The timer
+/// includes result construction. Report the priority groups and totals.
+pub fn parallel_join_bench(
+    tasks: Tasks,
+    cores: Cores,
+    root: Dir,
+    hits: String,
+    repeats: u64,
+    workers: u64,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let order_rows = load(
+        root, "\(hits)/orders.parquet",
+        ["o_orderkey", "o_orderdate", "o_orderpriority"],
+    )
+    let detail = load(
+        root, "\(hits)/lineitem.parquet",
+        ["l_orderkey", "l_extendedprice", "l_shipdate"],
+    )
+    let left = lines(detail)
+    let right = orders(order_rows)
+    let on: List[(String, String)] = [("l_orderkey", "o_orderkey")]
+    let mut report = "workers \(workers) left \(dataframe.frame_rows(left)) right \(dataframe.frame_rows(right))\n"
+    if repeats == 0 {
+        return Error("repeats must be positive")
+    }
+    let mut last: Option[dataframe.Frame] = None
+    for _ in 0u64 .. repeats {
+        last = None
+        let start = host.mono_ns(clock)
+        let joined = dataframe.frame_join_parallel(
+            tasks,
+            cores,
+            workers,
+            0xfffffffe,
+            left,
+            right,
+            on,
+            Inner,
+        )
+        let Ok(take f) = take joined else {
+            return Error("join failed")
+        }
+        let elapsed = host.mono_ns(clock) - start
+        last = Some(take f)
+        string.push(mut report, "query \(elapsed)\n")
+    }
+    let f = option.unwrap(take last)
+    let aggs: List[
+        (String, dataframe.Agg),
+    ] = [("c", Count("l_orderkey")), ("s", Sum("l_extendedprice"))]
+    let groups = result.unwrap(dataframe.frame_group_by(f, ["o_orderpriority"], aggs))
+    let summary = result
+        .unwrap(dataframe.frame_sort(groups, [("o_orderpriority", false, NullsLast)]))
+    string.push(mut report, "rows \(dataframe.frame_rows(f))\n")
+    for i in 0u64 .. dataframe.frame_rows(summary) {
+        string.push(mut report, "|")
+        for name in dataframe.frame_names(summary) {
+            show(
+                dataframe.col_cell(result.unwrap(dataframe.frame_column(summary, name)), i),
+                mut report,
+            )
+            string.push(mut report, "|")
+        }
+        string.push(mut report, "\n")
+    }
+    stdout.write(out, report) ?=> |_| "output"
+    Ok(())
+}

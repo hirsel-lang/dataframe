@@ -1,10 +1,12 @@
 /// An aggregate over the named column. `Count` counts rows and `CountValid` the rows with a
-/// value. The others skip nulls and are null for a group without values. A sum keeps `U64` or
+/// value. `CountDistinct` counts different non-null values, using the same equality as a key.
+/// The others skip nulls and are null for a group without values. A sum keeps `U64` or
 /// widens to `I64` or `F64`, a mean is `F64`, and `Min` and `Max` keep the type and order NaN
 /// above infinity.
-pub type Agg: key =
+pub type Agg: key + shareable + cross =
     Count(String)
     | CountValid(String)
+    | CountDistinct(String)
     | Sum(String)
     | Min(String)
     | Max(String)
@@ -22,6 +24,7 @@ fn agg_column(a: Agg) -> View[String] in a {
     match a {
         Count(name)
             | CountValid(name)
+            | CountDistinct(name)
             | Sum(name)
             | Min(name)
             | Max(name)
@@ -29,20 +32,97 @@ fn agg_column(a: Agg) -> View[String] in a {
     }
 }
 
-fn group_rows(f: Frame, keys: List[u64], rows: Rows) -> Groups {
+fn group_rows(keys: List[Column], rows: Rows) -> Groups {
     if list.is_empty(keys) {
         return Groups(whole: true, count: 1, ids: list.new(), firsts: list.new())
     }
     let n = row_total(rows)
-    let mut found = factorize(f.cols[keys[0]].body, rows, Keyed, true)
+    let mut found = factorize(keys[0].body, rows, Keyed, true)
     for k in 1u64 .. list.len(keys) {
         let Keys(ids: take before, ..) = take found
-        let next = factorize(f.cols[keys[k]].body, rows, Keyed, true)
+        let next = factorize(keys[k].body, rows, Keyed, true)
         let Keys(index: index, ids: take ids, ..) = take next
         found = factorize_words(Pairs(take before, take ids, index.count), All(n), false)
     }
     let Keys(index: index, ids: take ids, firsts: take firsts) = take found
     Groups(whole: false, count: index.count, ids: take ids, firsts: take firsts)
+}
+
+fn check_numeric(dtype: DType) -> Result[(), Fault] {
+    match dtype {
+        I32 | I64 | U32 | U64 | F32 | F64 => Ok(()),
+        Bool | Bytes | Text | Micros => Error(TypeMismatch(I64, dtype)),
+    }
+}
+
+/// Resolve inputs once before visiting the rows or starting any helper.
+type AggInput: shareable + cross {
+    name: String,
+    agg: Agg,
+    body: Shared[Body],
+}
+
+fn prepare_groups(
+    f: Frame,
+    keys: List[String],
+    aggs: List[(String, Agg)],
+) -> Result[(List[Column], List[AggInput]), Fault] {
+    let mut names: Map[String, ()] = map.new()
+    let mut cols: List[Column] = list.with_capacity(list.len(keys))
+    for name in keys {
+        let c = view f.cols[column_index(f, name)?]
+        if option.is_some(map.get(names, name)) {
+            return Error(DuplicateName(clone(name)))
+        }
+        map.insert(mut names, clone(name), ())
+        list.push(mut cols, share_column(c))
+    }
+    let mut inputs: List[AggInput] = list.with_capacity(list.len(aggs))
+    for (name, a) in aggs {
+        let c = view f.cols[column_index(f, agg_column(a))?]
+        match a {
+            Sum(_) | Mean(_) => check_numeric(c.body.dtype)?,
+            Count(_) | CountValid(_) | CountDistinct(_) | Min(_) | Max(_) => {},
+        }
+        if option.is_some(map.get(names, name)) {
+            return Error(DuplicateName(clone(name)))
+        }
+        map.insert(mut names, clone(name), ())
+        list.push(
+            mut inputs,
+            AggInput(name: clone(name), agg: clone(a), body: shared.share(c.body)),
+        )
+    }
+    Ok((take cols, take inputs))
+}
+
+/// Whole-frame counts can read the masks directly, except for run encodings.
+fn grouping_rows(f: Frame, keys: List[Column], inputs: List[AggInput]) -> Rows {
+    if !list.is_empty(keys) {
+        return live_rows(f)
+    }
+    for source in inputs {
+        match source.agg {
+            Count(_) => {},
+            CountValid(_) => if let Runs(..) = source.body.data {
+                return live_rows(f)
+            },
+            Sum(_) | Min(_) | Max(_) | Mean(_) | CountDistinct(_) => return live_rows(f),
+        }
+    }
+    All(frame_rows(f))
+}
+
+fn group_columns(keys: List[Column], rows: Rows) -> (Groups, List[Column]) {
+    let mut groups = group_rows(keys, rows)
+    for i in 0u64 .. list.len(groups.firsts) {
+        groups.firsts[i] = int.narrow(row_at(rows, int.widen(groups.firsts[i])))
+    }
+    let mut cols: List[Column] = list.new()
+    for c in keys {
+        list.push(mut cols, column(clone(c.name), positive_zeros(gather(c.body, groups.firsts))))
+    }
+    (take groups, take cols)
 }
 
 /// One row for each distinct combination of `keys`, in order of first appearance, with the key
@@ -57,67 +137,20 @@ pub fn frame_group_by(
 ) -> Result[Frame, Fault] {
     settle(isolate(
         fn() -> Result[Frame, Fault] {
-            let mut at: List[u64] = list.new()
-            for name in keys {
-                list.push(mut at, column_index(f, name)?)
-            }
-            for i in 0u64 .. list.len(aggs) {
-                let c = f.cols[column_index(f, agg_column(aggs[i].1))?].body
-                match aggs[i].1 {
-                    Sum(_) | Mean(_) => match c.dtype {
-                        I32 | I64 | U32 | U64 | F32 | F64 => {},
-                        Bool | Bytes | Text | Micros => return Error(TypeMismatch(I64, c.dtype)),
-                    },
-                    Count(_) | CountValid(_) | Min(_) | Max(_) => {},
+            let (take grouped, take inputs) = prepare_groups(f, keys, aggs)?
+            let rows = grouping_rows(f, grouped, inputs)
+            let (groups, take start) = group_columns(grouped, rows)
+            let mut cols = take start
+            for c in inputs {
+                let a = view c.agg
+                let result = if let CountDistinct(_) = a {
+                    let firsts = distinct_rows(c.body, rows, groups)
+                    shared.new(distinct_totals(groups, firsts))
+                } else {
+                    let state = measure(c.body, rows, f.live, groups, a)
+                    complete_measure(state, a, c.body.dtype, groups.count)?
                 }
-            }
-            let mut need_rows = !list.is_empty(at)
-            if !need_rows {
-                for i in 0u64 .. list.len(aggs) {
-                    let c = f.cols[column_index(f, agg_column(aggs[i].1))?].body
-                    match aggs[i].1 {
-                        Count(_) => {},
-                        CountValid(_) => match c.data {
-                            Runs(..) => {
-                                need_rows = true
-                            },
-                            Flags(..)
-                                | I32s(..)
-                                | I64s(..)
-                                | U32s(..)
-                                | U64s(..)
-                                | F32s(..)
-                                | F64s(..)
-                                | Vars(..)
-                                | Coded(..) => {},
-                        },
-                        Sum(_) | Min(_) | Max(_) | Mean(_) => {
-                            need_rows = true
-                        },
-                    }
-                }
-            }
-            let rows = if need_rows {
-                live_rows(f)
-            } else {
-                All(frame_rows(f))
-            }
-            let mut groups = group_rows(f, at, rows)
-            for i in 0u64 .. list.len(groups.firsts) {
-                groups.firsts[i] = int.narrow(row_at(rows, int.widen(groups.firsts[i])))
-            }
-            let mut cols: List[Column] = list.new()
-            for k in at {
-                let c = view f.cols[k]
-                list.push(
-                    mut cols,
-                    column(clone(c.name), positive_zeros(gather(c.body, groups.firsts))),
-                )
-            }
-            for i in 0u64 .. list.len(aggs) {
-                let c = view f.cols[column_index(f, agg_column(aggs[i].1))?]
-                let body = aggregate(c, rows, f.live, groups, aggs[i].1)?
-                list.push(mut cols, column(clone(aggs[i].0), take body))
+                list.push(mut cols, Column(name: clone(c.name), body: take result))
             }
             frame_new(take cols)
         },
@@ -159,8 +192,8 @@ fn positive_zeros(take b: Body) -> Body {
     take plain
 }
 
-/// The exact total is `high * 2^32 + low`. At most 2^32 rows add to each half, so only the high
-/// half of an unsigned total can overflow. It saturates, which `sums` still refuses.
+/// A signed two-word total. Even I64_MAX copies of U64_MAX fit, so a merge can cancel
+/// an overflowing signed subtotal in another batch before the result is narrowed.
 type Total: plain {
     low: u64,
     high: i64,
@@ -174,24 +207,29 @@ fn add_word(mut t: Total, f: Family, w: u64) noalloc {
         Real => {
             t.real = t.real + float.from_bits64(w)
         },
-        Signed => {
-            t.low += w & 0xffffffff
-            t.high += signed_of(w) >> 32
-        },
-        Unsigned64 | Truth | Chars => {
-            t.low += w & 0xffffffff
-            t.high = int.saturating_add(t.high, signed_of(w >> 32))
-        },
+        Signed => add_halves(mut t, signed_of(w) >> 63, w),
+        Unsigned64 | Truth | Chars => add_halves(mut t, 0, w),
     }
+}
+
+fn add_halves(mut t: Total, high: i64, low: u64) noalloc {
+    let next = int.wrapping_add(t.low, low)
+    let carry: i64 = if next < low {
+        1
+    } else {
+        0
+    }
+    t.high = t.high + high + carry
+    t.low = next
 }
 
 fn total_from_i64(s: i64, seen: u64) -> Total noalloc {
     let w = bits_of(s)
-    Total(low: w & 0xffffffff, high: s >> 32, real: 0.0, seen)
+    Total(low: w, high: s >> 63, real: 0.0, seen)
 }
 
 fn total_from_u64(s: u64, seen: u64) -> Total noalloc {
-    Total(low: s & 0xffffffff, high: signed_of(s >> 32), real: 0.0, seen)
+    Total(low: s, high: 0, real: 0.0, seen)
 }
 
 /// Sums plain `i32`s without nulls in 8-wide SIMD. Exact for up to `MAX_ROWS` rows.
@@ -589,8 +627,9 @@ fn add_block(mut t: Total, f: Family, w: List[u64]) noalloc {
         }
     }
     t.seen += list.len(w)
-    t.low += low
-    t.high = int.saturating_add(t.high, high)
+    high += signed_of(low >> 32)
+    let word = int.wrapping_shl(bits_of(high), 32) | (low & 0xffffffff)
+    add_halves(mut t, high >> 32, word)
 }
 
 fn all_known(known: List[u64], rows: u64) -> bool noalloc {
@@ -697,14 +736,14 @@ fn counts(b: Body, rows: Rows, live: NullMask, groups: Groups, valid_only: bool)
     let mut out: List[i64] = list.filled(groups.count, 0i64)
     let whole = groups.whole
     if whole && !valid_only {
-        out[0] = int.narrow(live.len - live.nulls)
+        out[0] = int.narrow(n)
         return take out
     }
     if !whole && !valid_only {
         count_groups(groups.ids, mut out)
         return take out
     }
-    if whole && valid_only {
+    if whole && valid_only && n == live.len - live.nulls {
         match b.data {
             Runs(..) => {},
             Flags(..)
@@ -754,34 +793,34 @@ fn full_body(t: DType, len: u64, take data: Data) -> Body {
     Body(dtype: t, len, nulls: mask_all_valid(len), data: take data)
 }
 
-fn aggregate(c: Column, rows: Rows, live: NullMask, groups: Groups, a: Agg) -> Result[Body, Fault] {
-    let b = view c.body
-    match a {
-        Count(_) => Ok(full_body(I64, groups.count, I64s(counts(b, rows, live, groups, false)))),
-        CountValid(
-            _,
-        ) => Ok(full_body(I64, groups.count, I64s(counts(b, rows, live, groups, true)))),
-        Min(_) => Ok(gather(b, best_rows(b, rows, groups, false))),
-        Max(_) => Ok(gather(b, best_rows(b, rows, groups, true))),
-        Sum(_) => sums(c, totals(b, rows, groups)),
-        Mean(_) => {
-            let mut out: List[f64] = list.with_capacity(groups.count)
-            let ts = totals(b, rows, groups)
-            let f = family(b.dtype)
-            for t in ts {
-                let seen: f64 = float.from_int(t.seen)
-                let total = if f == Real {
-                    t.real
-                } else {
-                    let high: f64 = float.from_int(t.high)
-                    let low: f64 = float.from_int(t.low)
-                    high * 4294967296.0 + low
-                }
-                list.push(mut out, total / seen)
-            }
-            Ok(Body(dtype: F64, len: groups.count, nulls: seen_mask(ts), data: F64s(take out)))
-        },
+fn total_as_real(t: Total, f: Family) -> f64 noalloc {
+    if f == Real {
+        return t.real
     }
+    if t.high >= 0 {
+        let high: f64 = float.from_int(t.high)
+        let low: f64 = float.from_int(t.low)
+        return high * 18446744073709551616.0 + low
+    }
+    let high: f64 = float.from_int(
+        if t.low == 0 {
+            -t.high
+        } else {
+            -t.high - 1
+        },
+    )
+    let low: f64 = float.from_int(int.wrapping_neg(t.low))
+    -(high * 18446744073709551616.0 + low)
+}
+
+fn means(dtype: DType, ts: List[Total]) -> Body {
+    let mut out: List[f64] = list.with_capacity(list.len(ts))
+    let f = family(dtype)
+    for t in ts {
+        let seen: f64 = float.from_int(t.seen)
+        list.push(mut out, total_as_real(t, f) / seen)
+    }
+    Body(dtype: F64, len: list.len(ts), nulls: seen_mask(ts), data: F64s(take out))
 }
 
 fn seen_mask(ts: List[Total]) -> NullMask {
@@ -799,10 +838,10 @@ fn seen_mask(ts: List[Total]) -> NullMask {
     mask_from_byte_flags(flags)
 }
 
-fn sums(c: Column, ts: List[Total]) -> Result[Body, Fault] {
+fn sums(name: String, dtype: DType, ts: List[Total]) -> Result[Body, Fault] {
     let n = list.len(ts)
     let nulls = seen_mask(ts)
-    let (t, data) = match family(c.body.dtype) {
+    let (t, data) = match family(dtype) {
         Real => {
             let mut out: List[f64] = list.with_capacity(n)
             for t in ts {
@@ -813,26 +852,21 @@ fn sums(c: Column, ts: List[Total]) -> Result[Body, Fault] {
         Unsigned64 => {
             let mut out: List[u64] = list.with_capacity(n)
             for t in ts {
-                let high = bits_of(t.high) + (t.low >> 32)
-                if high >> 32 != 0 {
-                    return Error(SumOverflow(clone(c.name)))
+                if t.high != 0 {
+                    return Error(SumOverflow(string.from(name)))
                 }
-                list.push(mut out, (high << 32) | (t.low & 0xffffffff))
+                list.push(mut out, t.low)
             }
             (U64, U64s(take out))
         },
         Signed | Truth | Chars => {
             let mut out: List[i64] = list.with_capacity(n)
             for t in ts {
-                let high = t.high + signed_of(t.low >> 32)
-                let narrow: Option[i32] = int.try_narrow(high)
-                if option.is_none(narrow) {
-                    return Error(SumOverflow(clone(c.name)))
+                let v = signed_of(t.low)
+                if t.high != v >> 63 {
+                    return Error(SumOverflow(string.from(name)))
                 }
-                list.push(
-                    mut out,
-                    signed_of(int.wrapping_shl(bits_of(high), 32) | (t.low & 0xffffffff)),
-                )
+                list.push(mut out, v)
             }
             (I64, I64s(take out))
         },

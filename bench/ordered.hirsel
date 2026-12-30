@@ -1,0 +1,116 @@
+type OrderedAnswer: plain {
+    rows: u64,
+    checksum: u64,
+}
+
+fn ordered_answer(
+    mut result: OrderedAnswer,
+    time: parquet.Cell,
+    width: parquet.Cell,
+) -> Result[(), String] {
+    let (Signed(t), Signed(w)) = (time, width) else {
+        return Error("expected EventTime and ResolutionWidth")
+    }
+    result.rows += 1
+    let x = int.wrapping_add(
+        int.wrapping_mul(int.truncate::[i64, u64](t), 65537),
+        int.truncate::[i64, u64](w),
+    )
+    result.checksum = int.wrapping_add(result.checksum, int.wrapping_mul(result.rows, x))
+    Ok(())
+}
+
+pub fn ordered_bench(
+    q: String,
+    root: Dir,
+    hits: String,
+    repeats: u64,
+    budget: u64,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let ordering = q == "external-order"
+    let key = if ordering {
+        "RegionID"
+    } else {
+        "WatchID"
+    }
+    let batches = partial_batches(load(
+        root,
+        hits,
+        [take key, "UserID", "EventTime", "ResolutionWidth"],
+    ))
+    let mut previous = OrderedAnswer(rows: 0, checksum: 0)
+    for i in 0u64 .. order.max(1, repeats) {
+        let start = host.mono_ns(clock)
+        let mut answer = OrderedAnswer(rows: 0, checksum: 0)
+        let (io, replay, peak) = if ordering {
+            let mut rows = dataframe.external_order(
+                root,
+                budget,
+                64u64 << 30,
+                16,
+                [("RegionID", false, NullsLast), ("UserID", true, NullsLast)],
+                ["EventTime", "ResolutionWidth"],
+            )
+                ?=> |_| "cannot open sort"
+            for f in batches {
+                dataframe.push_order(mut rows, f) ?=> |_| "cannot queue sort batch"
+            }
+            let stats = dataframe.drain_order(
+                take rows,
+                mut answer,
+                scoped fn(
+                    mut a: OrderedAnswer,
+                    row: List[parquet.Cell],
+                ) -> Result[(), String] waits {
+                    ordered_answer(mut a, row[0], row[1])
+                },
+            )
+                ?=> |_| "cannot drain sort"
+            (stats, 0u64, stats.peak_scratch_bytes)
+        } else {
+            let mut rows = dataframe.external_join(
+                root,
+                budget,
+                64u64 << 30,
+                16,
+                1000000000,
+                [("WatchID", "WatchID"), ("UserID", "UserID")],
+                ["EventTime"],
+                ["ResolutionWidth"],
+            )
+                ?=> |_| "cannot open join"
+            for f in batches {
+                dataframe.push_join(mut rows, LeftInput, f) ?=> |_| "cannot queue left batch"
+                dataframe.push_join(mut rows, RightInput, f) ?=> |_| "cannot queue right batch"
+            }
+            let stats = dataframe.drain_join(
+                take rows,
+                mut answer,
+                scoped fn(
+                    mut a: OrderedAnswer,
+                    l: List[parquet.Cell],
+                    r: List[parquet.Cell],
+                ) -> Result[(), String] waits {
+                    ordered_answer(mut a, l[0], r[0])
+                },
+            )
+                ?=> |_| "cannot drain join"
+            (stats.sort, stats.replay_bytes_read, stats.peak_scratch_bytes)
+        }
+        let ns = host.mono_ns(clock) - start
+        if i > 0 && (answer.rows != previous.rows || answer.checksum != previous.checksum) {
+            return Error("ordered result changed")
+        }
+        previous = answer
+        if repeats > 0 {
+            stdout.write(
+                out, "query \(ns) runs \(io.runs) passes \(io.passes) write \(io.bytes_written) read \(io.bytes_read) replay \(replay) peak \(peak)\n",
+            )
+                ?=> |_| "write"
+        }
+    }
+    stdout.write(out, "rows \(previous.rows) checksum \(previous.checksum)\n") ?=> |_| "write"
+    Ok(())
+}

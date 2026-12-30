@@ -1,0 +1,303 @@
+fn frequency_input(d: Dir, budget: u64) -> FrequencyTable {
+    result.unwrap(frequencies(d, budget, 134217728, 3))
+}
+
+fn check_frequency_partition(
+    d: Dir,
+    c: SplitCase,
+    by: FrequencyOrder,
+    k: u64,
+    budget: u64,
+) -> Result[(), String] waits {
+    let source = sample_rows(c.input)
+    let whole = split_frame(source, c, 0)
+    let mut keys: List[String] = []
+    let mut sorting: List[(String, bool, NullOrder)] = []
+    match by {
+        MostRows => list.push(mut sorting, ("hits", true, NullsLast)),
+        MostDistinct => list.push(mut sorting, ("different", true, NullsLast)),
+        ByKey => {},
+    }
+    for i in c.keys {
+        list.push(mut keys, column_name(i))
+        list.push(mut sorting, (column_name(i), false, NullsLast))
+    }
+    if list.is_empty(keys) {
+        list.push(mut keys, "s")
+        list.push(mut sorting, ("s", false, NullsLast))
+    }
+    let metric = column_name(c.first % 4)
+    let expected = result
+        .unwrap(frame_group_by(
+        whole,
+        keys,
+        [("hits", Count("n")), ("different", CountDistinct(clone(metric))), ("sum", Sum("m"))],
+    ))
+    let sorted = result.unwrap(frame_sort(expected, sorting))
+    let mut t = frequency_input(d, budget)
+    let cuts = [0u64, c.first, c.second, list.len(source)]
+    for i in 0u64 .. 3 {
+        let f = split_frame(list.slice(source, cuts[i], cuts[i + 1]), c, i)
+        let batch = result.unwrap(frequency_batch(f, keys, Some(clone(metric)), ["m"]))
+        result.unwrap(push_frequencies(mut t, take batch))
+    }
+    let got = result.unwrap(finish_frequencies(take t, k, by))
+    if got.groups != frame_rows(expected) || list.len(got.top) != order.min(got.groups, k) {
+        return Error("wrong group count or limit")
+    }
+    for i in 0u64 .. list.len(got.top) {
+        let row = got.top[i]
+        for j in 0u64 .. list.len(keys) {
+            let value = col_cell(result.unwrap(frame_column(sorted, keys[j])), i)
+            if cell_order(row.key[j], value) != Equal {
+                return Error("key \(j) at \(i), seed \(c.input.seed)")
+            }
+        }
+        let Signed(count) = col_cell(result.unwrap(frame_column(sorted, "hits")), i) else {
+            fail("count")
+        }
+        let Signed(unique) = col_cell(result.unwrap(frame_column(sorted, "different")), i) else {
+            fail("distinct")
+        }
+        let sum = col_cell(result.unwrap(frame_column(sorted, "sum")), i)
+        if int.narrow::[i64, u64](count) != row.rows
+            || int.narrow::[i64, u64](unique) != row.distinct
+            || !same_cell(sum, row.sums[0]) {
+            return Error("aggregate \(i), seed \(c.input.seed)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn external_groups_match_resident_across_encodings_and_splits(
+    _fixtures: Dir,
+    scratch: Dir,
+) -> Result[(), String] waits {
+    let cfg = std.prop.config()
+    let gen = split_cases()
+    for i in 0u64 .. 128 {
+        let (take c, _) = option.unwrap(std.prop.seeded(cfg, gen, i))
+        let by: FrequencyOrder = match i % 3 {
+            0 => MostRows,
+            1 => MostDistinct,
+            _ => ByKey,
+        }
+        check_frequency_partition(scratch, c, by, i % 23, 8192)?
+    }
+    Ok(())
+}
+
+@test
+fn external_groups_count_across_runs_and_preserve_every_key_byte(
+    _fixtures: Dir,
+    scratch: Dir,
+) waits {
+    let f = result
+        .unwrap(frame_new([
+        text_case(
+            ["café", "a", "a\x00", "a\x00a", "", "a", "a\x00", "x"],
+            [1, 1, 1, 1, 1, 1, 1, 0],
+            2,
+        ),
+        result.unwrap(col_i64("x", [1, 0, 1, 2, -1, 0, 3, 7], None)),
+    ]))
+    for budget in [8192u64, 1048576u64] {
+        let mut t = frequency_input(scratch, budget)
+        for _ in 0u64 .. 129 {
+            let batch = result.unwrap(frequency_batch(f, ["s"], Some("x"), ["x"]))
+            result.unwrap(push_frequencies(mut t, take batch))
+        }
+        let got = result.unwrap(finish_frequencies(take t, 9, MostDistinct))
+        assert(got.groups == 6 && got.io.rows == 1032)
+        assert((got.io.runs > 1) == (budget == 8192))
+        let expected: List[
+            parquet.Cell,
+        ] = [Chars("a\x00"), Chars(""), Chars("a"), Chars("a\x00a"), Chars("café"), Missing]
+        for i in 0u64 .. 6 {
+            assert(same_cell(got.top[i].key[0], expected[i]))
+        }
+        assert(
+            got.top[0].rows == 258
+                && got.top[0].distinct == 2
+                && same_cell(got.top[0].sums[0], Signed(516)),
+        )
+        assert(got.top[2].rows == 258 && got.top[2].distinct == 1)
+    }
+}
+
+fn number_batch(take numbers: List[i64]) -> FrequencyBatch {
+    let f = result.unwrap(frame_new([result.unwrap(col_i64("n", take numbers, None))]))
+    result.unwrap(frequency_batch(f, [], Some("n"), ["n"]))
+}
+
+@test
+fn external_totals_cancel_before_narrowing_and_reject_bad_layout(
+    _fixtures: Dir,
+    scratch: Dir,
+) waits {
+    let mut t = frequency_input(scratch, 8192)
+    result.unwrap(push_frequencies(mut t, number_batch([int.I64_MAX, int.I64_MAX])))
+    let wrong = result.unwrap(frame_new([result.unwrap(col_i64("m", [1], None))]))
+    let batch = result.unwrap(frequency_batch(wrong, [], Some("m"), ["m"]))
+    let Error(DifferentLayout) = push_frequencies(mut t, take batch) else {
+        fail("accepted a different metric")
+    }
+    result.unwrap(push_frequencies(mut t, number_batch([int.I64_MIN, int.I64_MIN])))
+    let out = result.unwrap(finish_frequencies(take t, 1, MostRows))
+    assert(out.groups == 1 && out.top[0].distinct == 2 && out.top[0].rows == 4)
+    assert(same_cell(out.top[0].sums[0], Signed(-2)))
+    let mut bad = frequency_input(scratch, 8192)
+    result.unwrap(push_frequencies(mut bad, number_batch([int.I64_MAX, 1])))
+    let Error(Frame(SumOverflow("n"))) = finish_frequencies(take bad, 0, ByKey) else {
+        fail("overflow discarded by limit")
+    }
+}
+
+@test
+fn external_groups_refuse_spill_failure_without_partial_result(_fixtures: Dir, scratch: Dir) waits {
+    let mut t = result.unwrap(frequencies(scratch, 8192, 0, 3))
+    let batch = number_batch(list.filled(4096, 2i64))
+    let Error(Sort(ScratchLimit)) = push_frequencies(mut t, take batch) else {
+        fail("ignored scratch bound")
+    }
+    let Error(Sort(Poisoned)) = finish_frequencies(take t, 1, ByKey) else {
+        fail("accepted damaged stream")
+    }
+}
+
+fn repeated_rows(n: u64) -> Frame {
+    let mut keys: List[i32] = []
+    let mut ids: List[u32] = []
+    let mut measures: List[i32] = []
+    let mut live: List[i64] = []
+    let mut flags: Bytes = []
+    let mut seen: Bytes = []
+    for i in 0u64 .. n {
+        list.push(mut keys, int.narrow::[u64, i32](i % 5) - 2)
+        list.push(mut ids, int.U32_MAX - int.narrow::[u64, u32](i % 29))
+        list.push(mut measures, int.narrow::[u64, i32](i % 11) - 7)
+        list.push(mut live, int.narrow::[u64, i64](i % 3))
+        list.push(
+            mut flags,
+            if i % 7 == 0 {
+                0
+            } else {
+                1
+            },
+        )
+        list.push(
+            mut seen,
+            if i % 5 == 4 || i % 13 == 0 {
+                0
+            } else {
+                1
+            },
+        )
+    }
+    let k = column("k", full_body(I32, n, I32s(take keys)))
+    let h = column(
+        "u",
+        Body(dtype: U32, len: n, nulls: mask_from_byte_flags(flags), data: U32s(take ids)),
+    )
+    let m = column(
+        "v",
+        Body(dtype: I32, len: n, nulls: mask_from_byte_flags(seen), data: I32s(take measures)),
+    )
+    let f = result
+        .unwrap(frame_new([
+        encoded(take k, 1),
+        encoded(take h, 2),
+        take m,
+        result.unwrap(col_i64("live", take live, None)),
+    ]))
+    result.unwrap(frame_filter(f, Lt(box.new(LitI64(0)), box.new(Col("live")))))
+}
+
+@test
+fn external_groups_combine_weighted_and_individual_records(_fixtures: Dir, scratch: Dir) waits {
+    let f = repeated_rows(8192)
+    let short = repeated_rows(127)
+    for budget in [8192u64, 1048576u64] {
+        let mut table = frequency_input(scratch, budget)
+        for i in 0u64 .. 3 {
+            let frame = if i == 1 {
+                view short
+            } else {
+                view f
+            }
+            let batch = result.unwrap(frequency_batch(frame, ["k"], Some("u"), ["v", "u"]))
+            result.unwrap(push_frequencies(mut table, take batch))
+        }
+        let got = result.unwrap(finish_frequencies(take table, 5, ByKey))
+        assert(got.groups == 5 && list.len(got.top) == 5)
+        assert((got.io.runs > 1) == (budget == 8192))
+        for j in 0u64 .. 5 {
+            let mut rows = 0u64
+            let mut sum = 0i64
+            let mut positive = 0i64
+            for n in [8192u64, 127u64, 8192u64] {
+                for i in 0u64 .. n {
+                    if i % 3 == 0 || i % 5 != j {
+                        continue
+                    }
+                    rows += 1
+                    if j != 4 && i % 13 != 0 {
+                        sum += int.narrow::[u64, i64](i % 11) - 7
+                    }
+                    if i % 7 != 0 {
+                        positive += 4294967295i64 - int.narrow::[u64, i64](i % 29)
+                    }
+                }
+            }
+            let entry = got.top[j]
+            assert(same_cell(entry.key[0], Signed(int.narrow::[u64, i64](j) - 2)))
+            assert(entry.rows == rows && entry.distinct == 29)
+            assert(same_cell(
+                entry.sums[0],
+                if j == 4 {
+                    Missing
+                } else {
+                    Signed(sum)
+                },
+            ))
+            assert(same_cell(entry.sums[1], Signed(positive)))
+        }
+    }
+}
+
+@test
+fn sparse_keys_preserve_repeated_absent_and_reordered_positions() {
+    let mut words: List[String] = []
+    let mut ends: List[u64] = []
+    let mut flags: Bytes = []
+    for i in 0u64 .. 513 {
+        list.push(mut words, "v\(i % 100)")
+        list.push(mut ends, (i + 1) * 2)
+        list.push(
+            mut flags,
+            if i == 500 {
+                0
+            } else {
+                1
+            },
+        )
+    }
+    let c = result
+        .unwrap(col_dict(
+        "k",
+        [512, 100, NONE, 500, 12, 1],
+        text_case(words, flags, 0),
+        Some(mask_from_byte_flags([1, 1, 0, 1, 1, 1])),
+    ))
+    let runs = result.unwrap(col_rle("k", take ends, text_case(words, flags, 0)))
+    let build = factorize(c.body, All(6), Keyed, false)
+    let order = Listed([1025, 0, 25, 1000, 3, 0, 1024])
+    let ids = find_values(build.index, runs.body, order)
+    assert(ids == [0u32, 1, 0, NONE, 2, 1, 0])
+    let reversed = factorize(runs.body, order, Keyed, false)
+    assert(find_values(reversed.index, c.body, All(6)) == [0u32, 1, NONE, NONE, 0, 2])
+    let grouped = factorize(c.body, All(6), Keyed, true)
+    assert(grouped.firsts == [0u32, 1, 2, 5])
+    assert(grouped.ids == [0u32, 1, 2, 2, 0, 3])
+}

@@ -1,0 +1,217 @@
+/// UTC units of a fixed-width time bin.
+pub type TimeUnit: key = Minute | Hour | Day
+
+fn map_entries(
+    c: Column,
+    name: String,
+    apply: scoped[view] fn(Body) -> Result[(DType, Data), Fault],
+) -> Result[Column, Fault] {
+    settle(isolate(
+        fn() -> Result[Column, Fault] {
+            let b = view c.body
+            let inner = match b.data {
+                Coded(_, entries) | Runs(_, entries) => shared.share(entries),
+                Flags(..)
+                    | I32s(..)
+                    | I64s(..)
+                    | U32s(..)
+                    | U64s(..)
+                    | F32s(..)
+                    | F64s(..)
+                    | Vars(..) => shared.share(b),
+            }
+            let (dtype, take data) = apply(inner)?
+            let changed = Body(dtype, len: inner.len, nulls: clone(inner.nulls), data: take data)
+            let out = match b.data {
+                Coded(
+                    codes,
+                    _,
+                ) => coded_with_nulls(clone(codes), shared.new(take changed), clone(b.nulls)),
+                Runs(ends, _) => run_body(clone(ends), shared.new(take changed)),
+                Flags(..)
+                    | I32s(..)
+                    | I64s(..)
+                    | U32s(..)
+                    | U64s(..)
+                    | F32s(..)
+                    | F64s(..)
+                    | Vars(..) => take changed,
+            }
+            Ok(column(clone(name), take out))
+        },
+    ))
+}
+
+fn active_entries(c: Column, inner: Body) -> NullMask {
+    let Coded(codes, _) = view c.body.data else {
+        return clone(inner.nulls)
+    }
+    let mut words = no_bits(0, inner.len)
+    for i in 0u64 .. c.body.len {
+        let k = code_at(codes, i)
+        if k != NONE {
+            let j: u64 = int.widen(k)
+            words[j / 64] |= 1u64 << (j % 64)
+        }
+    }
+    mask_from_words(take words, inner.len)
+}
+
+/// The length in bytes of each non-null Text or Bytes value, as I64.
+pub fn col_byte_len(c: Column, name: String) -> Result[Column, Fault] {
+    map_entries(
+        c,
+        name,
+        scoped fn(b: Body) -> Result[(DType, Data), Fault] {
+            let Vars(offsets, _) = view b.data else {
+                return Error(TypeMismatch(Text, b.dtype))
+            }
+            let mut lengths: List[i64] = list.with_capacity(b.len)
+            for i in 0u64 .. b.len {
+                list.push(mut lengths, int.narrow(offsets[i + 1] - offsets[i]))
+            }
+            Ok((I64, I64s(take lengths)))
+        },
+    )
+}
+
+/// Apply a pure byte transformation to each stored non-null value. The callback
+/// can run once per dictionary entry or run. The result is a Bytes column.
+pub fn col_map_bytes(
+    c: Column,
+    name: String,
+    transform: scoped[view] fn(Bytes) -> Bytes,
+) -> Result[Column, Fault] {
+    map_entries(
+        c,
+        name,
+        scoped fn(b: Body) -> Result[(DType, Data), Fault] {
+            let Vars(offsets, chars) = view b.data else {
+                return Error(TypeMismatch(Text, b.dtype))
+            }
+            let active = active_entries(c, b)
+            let mut ends: List[u64] = list.with_capacity(b.len + 1)
+            let mut data: Bytes = list.new()
+            list.push(mut ends, 0)
+            for i in 0u64 .. b.len {
+                if mask_is_valid(active, i) {
+                    let cell = list.slice(chars, offsets[i], offsets[i + 1])
+                    list.append(mut data, transform(cell))
+                }
+                list.push(mut ends, list.len(data))
+            }
+            Ok((Bytes, Vars(take ends, take data)))
+        },
+    )
+}
+
+/// UTC bin start. I64 columns store Unix seconds and Micros store Unix microseconds.
+/// A boundary earlier than the smallest representable value gives SumOverflow.
+pub fn col_time_bin(c: Column, name: String, unit: TimeUnit) -> Result[Column, Fault] {
+    let factor = match unit {
+        Minute => 60i64,
+        Hour => 3600,
+        Day => 86400,
+    }
+    map_epoch(c, name, factor, false)
+}
+
+/// UTC minute of the hour (0..59), as I64. Accepts I64 Unix seconds or Micros.
+pub fn col_minute(c: Column, name: String) -> Result[Column, Fault] {
+    map_epoch(c, name, 60, true)
+}
+
+fn map_epoch(c: Column, name: String, seconds: i64, minute: bool) -> Result[Column, Fault] {
+    map_entries(
+        c,
+        name,
+        scoped fn(b: Body) -> Result[(DType, Data), Fault] {
+            let I64s(xs) = view b.data else {
+                return Error(TypeMismatch(I64, b.dtype))
+            }
+            let width = if b.dtype == Micros {
+                seconds * 1000000
+            } else {
+                seconds
+            }
+            let mut active = mask_all_valid(0)
+            let mut out: List[i64] = list.with_capacity(b.len)
+            for i in 0u64 .. b.len {
+                let k = int.div_floor(xs[i], width)
+                let v = if minute {
+                    int.rem_euclid(k, 60)
+                } else {
+                    match int.checked_mul(k, width) {
+                        Some(v) => v,
+                        None => {
+                            if active.len == 0 {
+                                active = active_entries(c, b)
+                            }
+                            if mask_is_valid(active, i) {
+                                return Error(SumOverflow(clone(c.name)))
+                            }
+                            0
+                        },
+                    }
+                }
+                list.push(mut out, v)
+            }
+            Ok((
+                if minute {
+                    I64
+                } else {
+                    b.dtype
+                },
+                I64s(take out),
+            ))
+        },
+    )
+}
+
+/// Use source bytes on true and a constant on false or unknown. A null source
+/// remains null where selected. Unselected frame rows have no output.
+pub fn frame_when_bytes(
+    f: Frame,
+    pred: Expr,
+    source: String,
+    otherwise: Bytes,
+    name: String,
+) -> Result[Column, Fault] {
+    let idx = column_index(f, source)?
+    let selected = frame_filter(f, pred)?
+    settle(isolate(
+        fn() -> Result[Column, Fault] {
+            let b = view f.cols[idx].body
+            if family(b.dtype) != Chars {
+                return Error(TypeMismatch(Text, b.dtype))
+            }
+            let n = frame_rows(f)
+            let mut offsets: List[u64] = list.with_capacity(n + 1)
+            list.push(mut offsets, 0)
+            let mut valid = list.filled(word_count(n), int.U64_MAX)
+            let mut data: Bytes = list.new()
+            for row in 0u64 .. b.len {
+                if mask_is_valid(f.live, row) {
+                    if mask_is_valid(selected.live, row) {
+                        if let Some(value) = stored_at(b, row) {
+                            list.append(mut data, value)
+                        } else {
+                            let at = list.len(offsets) - 1
+                            valid[at / 64] &= ~(1u64 << (at % 64))
+                        }
+                    } else {
+                        list.append(mut data, otherwise)
+                    }
+                    list.push(mut offsets, list.len(data))
+                }
+            }
+            let body = Body(
+                dtype: Bytes,
+                len: n,
+                nulls: mask_from_words(take valid, n),
+                data: Vars(take offsets, take data),
+            )
+            Ok(column(clone(name), take body))
+        },
+    ))
+}

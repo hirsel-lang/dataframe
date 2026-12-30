@@ -5,20 +5,86 @@ type Placed: plain {
     row: u32,
 }
 
+fn null_order(a: bool, nulls: NullOrder) -> Order noalloc {
+    if a == (nulls == NullsFirst) {
+        Less
+    } else {
+        Greater
+    }
+}
+
+fn order_number(b: Body, row: u64) -> u64 noalloc {
+    match b.data {
+        Flags(xs) => word_u8(xs[row]),
+        I32s(xs) => word_i32(xs[row]) ^ SIGN,
+        I64s(xs) => bits_of(xs[row]) ^ SIGN,
+        U32s(xs) => word_u32(xs[row]) ^ SIGN,
+        U64s(xs) => xs[row],
+        F32s(xs) => float_key(word_f32(xs[row])),
+        F64s(xs) => float_key(word_f64(xs[row])),
+        Coded(codes, inner) => order_number(inner, int.widen(code_at(codes, row))),
+        Runs(ends, inner) => order_number(inner, run_of(ends, row)),
+        Vars(..) => fail("expected numeric order key"),
+    }
+}
+
+fn compare_keys(
+    cols: List[Column],
+    at: List[u64],
+    keys: List[(String, bool, NullOrder)],
+    start: u64,
+    end: u64,
+    a: u64,
+    b: u64,
+) -> Order noalloc {
+    for k in start .. end {
+        let c = view cols[at[k]].body
+        let ord = if family(c.dtype) == Chars {
+            match (stored_at(c, a), stored_at(c, b)) {
+                (Some(x), Some(y)) => list.compare_bytes(x, y),
+                (Some(_), None) => return null_order(false, keys[k].2),
+                (None, Some(_)) => return null_order(true, keys[k].2),
+                (None, None) => Equal,
+            }
+        } else {
+            let av = body_valid(c, a)
+            let bv = body_valid(c, b)
+            if av != bv {
+                return null_order(!av, keys[k].2)
+            }
+            if av {
+                order.compare(order_number(c, a), order_number(c, b))
+            } else {
+                Equal
+            }
+        }
+        if ord != Equal {
+            return if keys[k].1 {
+                std.order.reverse(ord)
+            } else {
+                ord
+            }
+        }
+    }
+    Equal
+}
+
+fn sort_columns(f: Frame, keys: List[(String, bool, NullOrder)]) -> Result[List[u64], Fault] {
+    let mut at: List[u64] = list.with_capacity(list.len(keys))
+    for key in keys {
+        list.push(mut at, column_index(f, key.0)?)
+    }
+    Ok(take at)
+}
+
 /// Orders the rows by the keys `(column, descending, nulls)`, most significant first. Rows with
 /// equal keys keep their order. Strings order by bytes, both float zeros are equal, and NaN
 /// follows infinity. `descending` does not move the nulls.
 pub fn frame_sort(f: Frame, keys: List[(String, bool, NullOrder)]) -> Result[Frame, Fault] {
     settle(isolate(
         fn() -> Result[Frame, Fault] {
-            let mut at: List[u64] = list.new()
-            for i in 0u64 .. list.len(keys) {
-                list.push(mut at, column_index(f, keys[i].0)?)
-            }
-            let mut rows = valid_rows(f.live)
-            if !list.is_empty(keys) {
-                rows = sort_keys(f.cols, at, keys, 0, take rows)
-            }
+            let at = sort_columns(f, keys)?
+            let rows = sort_keys(f.cols, at, keys, 0, valid_rows(f.live))
             Ok(gather_frame(f, Listed(take rows)))
         },
     ))
@@ -319,6 +385,28 @@ fn sort_keys(
         return take rows
     }
     let b = view cols[at[k]].body
+    // Factorizing a dictionary or run column scans every entry, even for one small tie.
+    let sparse = match b.data {
+        Coded(_, inner) | Runs(_, inner) => family(b.dtype) == Chars && n < inner.len,
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => false,
+    }
+    if n <= 32 || sparse {
+        let mut tied = take rows
+        list.sort_stable(
+            mut tied,
+            scoped fn(a: u32, b: u32) -> Order {
+                compare_keys(cols, at, keys, k, list.len(keys), int.widen(a), int.widen(b))
+            },
+        )
+        return take tied
+    }
     let descending = keys[k].1
     let nulls = keys[k].2
     let has_more = k + 1 < list.len(keys)

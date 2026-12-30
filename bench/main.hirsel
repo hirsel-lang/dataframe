@@ -47,6 +47,12 @@ fn orders(f: dataframe.Frame) -> dataframe.Frame {
 }
 
 fn run(q: String, fs: List[dataframe.Frame]) -> dataframe.Frame {
+    if q == "contains" || q == "lengths" || q == "minutes" {
+        return expressions_bench(q, fs[0])
+    }
+    if q == "topk" || q == "sorted" || q == "window" || q == "moving" {
+        return rank_bench(q, fs[0])
+    }
     let on: List[(String, String)] = [("l_orderkey", "o_orderkey")]
     let back: List[(String, String)] = [("o_orderkey", "l_orderkey")]
     if q == "count" {
@@ -97,18 +103,51 @@ fn show(c: parquet.Cell, mut out: String) {
         Unsigned(x) => string.push(mut out, "\(x)"),
         Real(x) => string.push(mut out, "\(x)"),
         Chars(x) => string.push(mut out, x),
-        Octets(x) => string.push(mut out, "\(list.len(x)) bytes"),
+        Octets(x) => string.push(mut out, std.hex.encode_upper(x)),
     }
 }
 
 /// `QUERY FILE.. REPEATS`: prints the load time, each query time and the first ten rows.
-pub fn main(argv: Args, root: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    out: Stdout,
+    tasks: Tasks,
+    cores: Cores,
+) -> Result[(), String] waits {
     let q = string.from(option.unwrap(args.get(argv, 0)))
     let hits = string.from(option.unwrap(args.get(argv, 1)))
     let repeats: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))
+    let stream = q == "external-order" || q == "external-join"
+    if stream || q == "frequencies" || q == "frequent-values" || q == "frequent-pairs" {
+        let workspace: u64 = int.parse(option.unwrap(args.get(argv, 3)))
+            ?=> |_| "provide a workspace size in bytes"
+        if stream {
+            return ordered_bench(q, root, hits, repeats, workspace, clock, out)
+        }
+        return frequency_bench(q, root, hits, repeats, workspace, clock, out)
+    }
+    if q == "parallel-join" || q == "parallel-groups" {
+        let workers: u64 = int.parse(option.unwrap(args.get(argv, 3)))
+            ?=> |_| "provide a worker count"
+        if q == "parallel-groups" {
+            return parallel_group_bench(tasks, cores, root, hits, repeats, workers, clock, out)
+        }
+        return parallel_join_bench(tasks, cores, root, hits, repeats, workers, clock, out)
+    }
+    if q == "partial" {
+        return partial_bench(root, hits, repeats, clock, out)
+    }
     let start = host.mono_ns(clock)
     let mut fs: List[dataframe.Frame] = list.new()
-    if q == "count" {
+    if q == "contains" || q == "lengths" {
+        list.push(mut fs, load(root, hits, ["URL"]))
+    } else if q == "minutes" {
+        list.push(mut fs, load(root, hits, ["EventTime"]))
+    } else if q == "topk" || q == "sorted" || q == "window" || q == "moving" {
+        list.push(mut fs, load(root, hits, ["AdvEngineID", "SearchPhrase", "EventTime"]))
+    } else if q == "count" {
         list.push(mut fs, load(root, hits, ["AdvEngineID"]))
     } else if q == "sums" {
         list.push(mut fs, load(root, hits, ["AdvEngineID", "ResolutionWidth"]))
@@ -116,7 +155,7 @@ pub fn main(argv: Args, root: Dir, clock: Clock, out: Stdout) -> Result[(), Stri
         list.push(mut fs, load(root, hits, ["SearchPhrase", "URL"]))
     } else if q == "models" {
         list.push(mut fs, load(root, hits, ["MobilePhoneModel"]))
-    } else {
+    } else if q == "left" || q == "inner" {
         let line = load(
             root, "\(hits)/lineitem.parquet",
             ["l_orderkey", "l_extendedprice", "l_shipdate"],
@@ -127,6 +166,8 @@ pub fn main(argv: Args, root: Dir, clock: Clock, out: Stdout) -> Result[(), Stri
             ["o_orderkey", "o_orderdate", "o_orderpriority"],
         )
         list.push(mut fs, take order)
+    } else {
+        return Error("unknown workload")
     }
     let mut report = "load \(host.mono_ns(clock) - start)\n"
     let mut last: Option[dataframe.Frame] = None

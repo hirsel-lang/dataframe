@@ -1,0 +1,37 @@
+fn rank_bench(q: String, f: dataframe.Frame) -> dataframe.Frame {
+    let keys: List[
+        (String, bool, dataframe.NullOrder),
+    ] = [("EventTime", false, NullsLast), ("SearchPhrase", false, NullsLast)]
+    if q == "topk" {
+        result.unwrap(dataframe.frame_top_k(f, keys, 10, 0))
+    } else if q == "moving" {
+        result
+            .unwrap(dataframe.frame_window(
+            f,
+            ["AdvEngineID"],
+            keys,
+            [("average", MovingMean("EventTime", 31))],
+        ))
+    } else if q == "window" {
+        result
+            .unwrap(dataframe.frame_window(
+            f,
+            ["AdvEngineID"],
+            keys,
+            [
+                ("ordinal", RowNumber),
+                ("rank", Rank),
+                ("dense", DenseRank),
+                ("phrases", RunningCount("SearchPhrase")),
+                ("total", RunningSum("AdvEngineID")),
+            ],
+        ))
+    } else {
+        let sorted = result.unwrap(dataframe.frame_sort(f, keys))
+        let mut positions: List[u64] = list.new()
+        for row in 0u64 .. order.min(10, dataframe.frame_rows(sorted)) {
+            list.push(mut positions, row)
+        }
+        result.unwrap(dataframe.frame_take(sorted, positions))
+    }
+}

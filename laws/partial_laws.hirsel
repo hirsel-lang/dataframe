@@ -1,0 +1,494 @@
+type SplitCase {
+    input: Sample,
+    first: u64,
+    second: u64,
+    keys: List[u64],
+    filter: bool,
+}
+
+fn split_cases() -> std.prop.Gen[SplitCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> SplitCase {
+            let n = std.prop.below(mut s, 91)
+            let first = std.prop.below(mut s, n + 1)
+            let second = first + std.prop.below(mut s, n - first + 1)
+            let mut keys: List[u64] = list.new()
+            let mut encodings: List[u64] = list.new()
+            for k in 0u64 .. 4 {
+                if std.prop.weighted(mut s, 1, 3) {
+                    list.push(mut keys, k)
+                }
+                list.push(mut encodings, std.prop.below(mut s, 4))
+            }
+            SplitCase(
+                input: Sample(seed: std.prop.word(mut s), rows: n, encodings: take encodings),
+                first,
+                second,
+                keys: take keys,
+                filter: std.prop.weighted(mut s, 1, 2),
+            )
+        },
+        fn(c: SplitCase, mut out: String) {
+            string.push(
+                mut out, "seed \(c.input.seed) rows \(c.input.rows) cuts \(c.first) \(c.second) filter \(c.filter)",
+            )
+            for k in c.keys {
+                string.push(mut out, " key \(k)")
+            }
+            for e in c.input.encodings {
+                string.push(mut out, " encoding \(e)")
+            }
+        },
+    )
+}
+
+fn ref_unique(rows: List[Row], col: u64) -> parquet.Cell {
+    let mut n = 0i64
+    for i in 0u64 .. list.len(rows) {
+        if let Missing = rows[i][col] {
+            continue
+        }
+        let mut seen = false
+        for j in 0u64 .. i {
+            if cell_order(rows[j][col], rows[i][col]) == Equal {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            n += 1
+        }
+    }
+    Signed(n)
+}
+
+fn ref_split_groups(rows: List[Row], keys: List[u64]) -> List[Row] {
+    let mut groups: List[List[Row]] = list.new()
+    if list.is_empty(keys) {
+        list.push(mut groups, list.new())
+    }
+    for row in rows {
+        let mut at = list.len(groups)
+        for g in 0u64 .. list.len(groups) {
+            let mut same = true
+            for key in keys {
+                same = same && cell_order(row[key], groups[g][0][key]) == Equal
+            }
+            if same {
+                at = g
+                break
+            }
+        }
+        if at == list.len(groups) {
+            list.push(mut groups, list.new())
+        }
+        list.push(mut groups[at], clone(row))
+    }
+    let mut out: List[Row] = list.new()
+    for g in groups {
+        let mut answer: Row = list.new()
+        for key in keys {
+            list.push(mut answer, clone(g[0][key]))
+        }
+        for k in [0u64, 2u64, 3u64] {
+            list.push(mut answer, ref_unique(g, k))
+        }
+        let work: List[(u64, u64)] = [(0, 1), (1, 1), (4, 1), (5, 1), (2, 2), (3, 3)]
+        for (kind, col) in work {
+            let mut values: List[parquet.Cell] = list.new()
+            for row in g {
+                list.push(mut values, clone(row[col]))
+            }
+            list.push(mut answer, option.unwrap(expected_agg(kind, values)))
+        }
+        list.push(mut out, take answer)
+    }
+    take out
+}
+
+fn split_frame(rows: List[Row], c: SplitCase, shift: u64) -> Frame {
+    let mut enc: List[u64] = list.new()
+    for e in c.input.encodings {
+        list.push(mut enc, (e + shift) % 4)
+    }
+    let f = sample_frame(rows, enc)
+    if c.filter {
+        result.unwrap(frame_filter(f, Lt(box.new(Col("m")), box.new(LitI64(19)))))
+    } else {
+        take f
+    }
+}
+
+fn check_split(c: SplitCase) -> Result[(), String] {
+    let rows = sample_rows(c.input)
+    let mut visible: List[Row] = list.new()
+    for row in rows {
+        if c.filter {
+            let Signed(x) = row[1] else {
+                continue
+            }
+            if x >= 19 {
+                continue
+            }
+        }
+        list.push(mut visible, clone(row))
+    }
+    let a = split_frame(list.slice(rows, 0, c.first), c, 0)
+    let b = split_frame(list.slice(rows, c.first, c.second), c, 1)
+    let d = split_frame(list.slice(rows, c.second, list.len(rows)), c, 2)
+    let joined = result.unwrap(frame_concat(result.unwrap(frame_concat(a, b)), d))
+    holds(joined, all_names(), visible)?
+    let mut keys: List[String] = list.new()
+    for k in c.keys {
+        list.push(mut keys, column_name(k))
+    }
+    let aggs: List[
+        (String, Agg),
+    ] = [
+        ("users", CountDistinct("n")),
+        ("texts", CountDistinct("s")),
+        ("floats", CountDistinct("x")),
+        ("rows", Count("m")),
+        ("valid", CountValid("m")),
+        ("sum", Sum("m")),
+        ("mean", Mean("m")),
+        ("least", Min("s")),
+        ("most", Max("x")),
+    ]
+    let mut names = clone(keys)
+    for (name, _) in aggs {
+        list.push(mut names, clone(name))
+    }
+    let expected = ref_split_groups(visible, c.keys)
+    let x = result.unwrap(partial_group_by(a, keys, aggs))
+    let y = result.unwrap(partial_group_by(b, keys, aggs))
+    let z = result.unwrap(partial_group_by(d, keys, aggs))
+    let left = result.unwrap(merge_groups(result.unwrap(merge_groups(x, y)), z))
+    let right = result.unwrap(merge_groups(x, result.unwrap(merge_groups(y, z))))
+    by_cells(result.unwrap(finish_groups(left)), names, expected)?
+    by_cells(result.unwrap(finish_groups(right)), names, expected)?
+    let first = result.unwrap(group_fold(x))
+    let next = result.unwrap(push_groups(first, y))
+    let fold = result.unwrap(push_groups(next, z))
+    by_cells(result.unwrap(finish_groups(result.unwrap(folded_groups(fold)))), names, expected)?
+    by_cells(result.unwrap(frame_group_by(joined, keys, aggs)), names, expected)
+}
+
+@test
+fn merge_groups_agrees_with_rows_for_both_trees() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 300
+    cfg.case_bytes = 16 * 1024 * 1024
+    cfg.case_steps = 30000000
+    result_of(std.prop.check(cfg, split_cases(), check_split))
+}
+
+fn whole_ints(take xs: List[i64]) -> GroupPartial {
+    let f = result.unwrap(frame_new([result.unwrap(col_i64("x", take xs, None))]))
+    result
+        .unwrap(partial_group_by(
+        f,
+        [],
+        [("sum", Sum("x")), ("mean", Mean("x")), ("n", Count("x"))],
+    ))
+}
+
+@test
+fn partial_integer_totals_cancel_before_narrowing() -> Result[(), String] {
+    let pos = whole_ints([int.I64_MAX, int.I64_MAX])
+    let neg = whole_ints([int.I64_MIN, int.I64_MIN])
+    let Error(SumOverflow("x")) = finish_groups(pos) else {
+        return Error("positive overflow")
+    }
+    let Error(SumOverflow("x")) = finish_groups(neg) else {
+        return Error("negative overflow")
+    }
+    let mut p = result.unwrap(merge_groups(pos, neg))
+    holds(
+        result.unwrap(finish_groups(p)),
+        ["sum", "mean", "n"],
+        [[Signed(-2), Real(-0.5), Signed(4)]],
+    )?
+    for _ in 0u64 .. 34 {
+        p = result.unwrap(merge_groups(p, p))
+    }
+    holds(
+        result.unwrap(finish_groups(p)),
+        ["sum", "mean", "n"],
+        [[Signed(-34359738368), Real(-0.5), Signed(68719476736)]],
+    )?
+    let f = result
+        .unwrap(frame_new([column("x", full_body(U64, 2, U64s([int.U64_MAX, int.U64_MAX])))]))
+    let q = result.unwrap(partial_group_by(f, [], [("sum", Sum("x"))]))
+    let Error(SumOverflow("x")) = finish_groups(q) else {
+        return Error("unsigned overflow")
+    }
+    let mut m = result.unwrap(partial_group_by(f, [], [("mean", Mean("x"))]))
+    for _ in 0u64 .. 36 {
+        m = result.unwrap(merge_groups(m, m))
+    }
+    holds(result.unwrap(finish_groups(m)), ["mean"], [[Real(18446744073709551616.0)]])
+}
+
+fn partitioned_chunk(part: u64) -> GroupPartial {
+    let n = 100000u64
+    let mut groups: List[i64] = list.with_capacity(n)
+    let mut few: List[i64] = list.with_capacity(n)
+    let mut many: List[i64] = list.with_capacity(n)
+    for i in part * n .. (part + 1) * n {
+        list.push(mut groups, int.narrow(i % 5))
+        list.push(mut few, int.narrow(i % 100))
+        list.push(mut many, int.narrow(i % 100000))
+    }
+    let g = result.unwrap(col_i64("g", take groups, None))
+    let small = result.unwrap(col_i64("x", take few, None))
+    let large = result.unwrap(col_i64("y", take many, None))
+    let frame = result.unwrap(frame_new([
+        take g,
+        if part % 2 == 0 {
+            result.unwrap(col_encode(small, Dict))
+        } else {
+            take small
+        },
+        take large,
+    ]))
+    result
+        .unwrap(partial_group_by(
+        frame,
+        ["g"],
+        [("many", CountDistinct("y")), ("n", Count("x")), ("few", CountDistinct("x"))],
+    ))
+}
+
+/// DuckDB's partitioned_case.test_slow mixed aggregate case, split into ten
+/// input batches here. See PARTIAL.md for the source revision and MIT license.
+@test
+fn grouped_distinct_reconciles_one_million_partitioned_rows() -> Result[(), String] {
+    let mut fold = result.unwrap(group_fold(partitioned_chunk(0)))
+    for part in 1u64 .. 10 {
+        fold = result.unwrap(push_groups(fold, partitioned_chunk(part)))
+    }
+    let got = result.unwrap(finish_groups(result.unwrap(folded_groups(fold))))
+    let mut expected: List[Row] = list.new()
+    for i in 0i64 .. 5 {
+        list.push(mut expected, [Signed(i), Signed(20000), Signed(200000), Signed(20)])
+    }
+    holds(got, ["g", "many", "n", "few"], expected)
+}
+
+@test
+fn partial_refuses_incompatible_or_oversized_merges_atomically() -> Result[(), String] {
+    let x = whole_ints([1, 2, 3])
+    let f = result.unwrap(frame_new([result.unwrap(col_i64("x", [4, 5], None))]))
+    let Error(DuplicateName("x")) = partial_group_by(f, ["x"], [("x", Count("x"))]) else {
+        return Error("duplicate output")
+    }
+    let first = result.unwrap(group_fold(x))
+    let second = result.unwrap(push_groups(first, x))
+    let different = result
+        .unwrap(partial_group_by(
+        f,
+        [],
+        [("sum", Min("x")), ("mean", Mean("x")), ("n", Count("x"))],
+    ))
+    let Error(BadColumn("sum")) = push_groups(second, different) else {
+        return Error("incompatible aggregate queued for later merge")
+    }
+    let other = result.unwrap(frame_new([column("x", full_body(U64, 1, U64s([7])))]))
+    let unsigned = result
+        .unwrap(partial_group_by(
+        other,
+        [],
+        [("sum", Sum("x")), ("mean", Mean("x")), ("n", Count("x"))],
+    ))
+    let Error(TypeMismatch(I64, U64)) = merge_groups(x, unsigned) else {
+        return Error("mixed input types")
+    }
+    let key = result
+        .unwrap(partial_group_by(
+        f,
+        ["x"],
+        [("sum", Sum("x")), ("mean", Mean("x")), ("n", Count("x"))],
+    ))
+    let Error(LengthMismatch(0, 1)) = merge_groups(x, key) else {
+        return Error("mismatched keys")
+    }
+    let too_small = result.unwrap(
+        bound bytes 1024u64 {
+            push_groups(first, x)
+        },
+    )
+    let Error(Capacity(_)) = too_small else {
+        return Error("expected bounded merge refusal")
+    }
+    let again = result.unwrap(push_groups(first, x))
+    for fold in [take second, take again] {
+        holds(
+            result.unwrap(finish_groups(result.unwrap(folded_groups(fold)))),
+            ["sum", "mean", "n"],
+            [[Signed(12), Real(2.0), Signed(6)]],
+        )?
+    }
+    let mut many = whole_ints([0])
+    for _ in 0u64 .. 62 {
+        many = result.unwrap(merge_groups(many, many))
+    }
+    let Error(
+        LengthMismatch(9223372036854775808, 9223372036854775807),
+    ) = merge_groups(many, many) else {
+        return Error("input count beyond signed count range")
+    }
+    holds(
+        result.unwrap(finish_groups(many)),
+        ["sum", "mean", "n"],
+        [[Signed(0), Real(0.0), Signed(4611686018427387904)]],
+    )
+}
+
+/// 128 groups sharing zero, one or every value with the preceding group.
+/// Later repeats of a value must not create another distinct pair.
+@test
+fn distinct_handles_sparse_and_dense_group_overlap() -> Result[(), String] {
+    for overlap in [0u64, 128u64, 4096u64] {
+        let mut keys: List[i64] = list.new()
+        let mut data: List[i64] = list.new()
+        for i in 0u64 .. 12288 {
+            let item = i % 4096
+            let shift: u64 = if i >= 4096 && item < overlap {
+                1
+            } else {
+                0
+            }
+            list.push(mut keys, int.narrow((item + shift) % 128))
+            list.push(mut data, int.narrow(item))
+        }
+        let f = result
+            .unwrap(frame_new([
+            result.unwrap(col_i64("k", take keys, None)),
+            result.unwrap(col_i64("v", take data, None)),
+        ]))
+        let mut expected: List[Row] = list.new()
+        for g in 0i64 .. 128 {
+            list.push(mut expected, [Signed(g), Signed(int.narrow(32 + overlap / 128))])
+        }
+        let aggs: List[(String, Agg)] = [("n", CountDistinct("v"))]
+        holds(result.unwrap(frame_group_by(f, ["k"], aggs)), ["k", "n"], expected)?
+        let p = result.unwrap(partial_group_by(f, ["k"], aggs))
+        let merged = result.unwrap(merge_groups(p, p))
+        holds(result.unwrap(finish_groups(merged)), ["k", "n"], expected)?
+    }
+    Ok(())
+}
+
+@test
+fn parallel_groups_preserve_order_counts_and_worker_grants(
+    tasks: Tasks,
+    pool: Cores,
+) -> Result[(), String] waits {
+    let before = cores.available(pool)
+    assert(before >= 3)
+    let aggs: List[
+        (String, Agg),
+    ] = [
+        ("rows", Count("m")),
+        ("valid", CountValid("m")),
+        ("sum", Sum("m")),
+        ("avg", Mean("m")),
+        ("users", CountDistinct("n")),
+        ("labels", CountDistinct("s")),
+        ("small", Min("s")),
+        ("large", Max("x")),
+    ]
+    for n in [0u64, 1u64, 1307u64] {
+        let rows = sample_rows(Sample(seed: 843, rows: n, encodings: []))
+        let all = sample_frame(rows, [1, 2, 3, 1])
+        let filtered = result.unwrap(frame_filter(all, Lt(box.new(Col("m")), box.new(LitI64(19)))))
+        for f in [take all, take filtered] {
+            let variants: List[List[String]] = [[], ["x", "s"]]
+            for keys in variants {
+                let seq = result.unwrap(frame_group_by(f, keys, aggs))
+                let expected = cells(seq)
+                for workers in [1u64, 2u64, 4u64, 17u64] {
+                    let plan = group_plan(113, 7, workers)
+                    let got = parallel_group_by(tasks, pool, f, keys, aggs, plan, 8388608)
+                    let Ok(take answer) = take got else {
+                        return Error("parallel refusal at \(n) rows and \(workers) workers")
+                    }
+                    by_cells(answer, frame_names(seq), expected)?
+                    assert(cores.available(pool) == before)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn parallel_groups_surface_failures_without_partial_results(
+    tasks: Tasks,
+    pool: Cores,
+) -> Result[(), String] waits {
+    let initial = cores.available(pool)
+    let f = result.unwrap(frame_new([result.unwrap(col_i64("x", [int.I64_MAX, 1], None))]))
+    let sums: List[(String, Agg)] = [("s", Sum("x"))]
+    let plan = group_plan(1, 2, 2)
+    let Error(
+        Rejected(SumOverflow("x")),
+    ) = parallel_group_by(tasks, pool, f, [], sums, plan, 1048576) else {
+        return Error("final overflow")
+    }
+    let Error(
+        Rejected(BadColumn("bad")),
+    ) = parallel_group_by(tasks, pool, f, ["bad"], sums, plan, 1048576) else {
+        return Error("bad key")
+    }
+    let Error(
+        InvalidPlan,
+    ) = parallel_group_by(tasks, pool, f, [], sums, group_plan(0, 2, 2), 1048576) else {
+        return Error("invalid plan")
+    }
+    let Error(Refused(_)) = parallel_group_by(tasks, pool, f, [], sums, plan, 268435456) else {
+        return Error("helper allocation must be bounded")
+    }
+    assert(cores.available(pool) == initial)
+    holds(f, ["x"], [[Signed(int.I64_MAX)], [Signed(1)]])
+}
+
+/// Addition can round differently if operations move between partitions.
+/// With a fixed plan, helper availability alone must not change even the low bits.
+@test
+fn parallel_group_tree_is_independent_of_worker_count(
+    tasks: Tasks,
+    pool: Cores,
+) -> Result[(), String] waits {
+    let mut values: List[f64] = list.new()
+    for _ in 0u64 .. 555 {
+        list.append(mut values, [10000000000000000.0, 1.0, -10000000000000000.0, 2.0])
+    }
+    let f = result.unwrap(frame_new([result.unwrap(col_f64("x", take values, None))]))
+    let aggs: List[(String, Agg)] = [("sum", Sum("x")), ("avg", Mean("x"))]
+    let a = result
+        .unwrap(parallel_group_by(tasks, pool, f, [], aggs, group_plan(51, 11, 1), 1048576))
+    let b = result
+        .unwrap(parallel_group_by(tasks, pool, f, [], aggs, group_plan(51, 11, 4), 1048576))
+    for name in ["sum", "avg"] {
+        let Real(x) = col_cell(result.unwrap(frame_column(a, name)), 0) else {
+            return Error("missing sum")
+        }
+        let Real(y) = col_cell(result.unwrap(frame_column(b, name)), 0) else {
+            return Error("missing sum")
+        }
+        if float.to_bits64(x) != float.to_bits64(y) {
+            return Error("worker count changed rounding")
+        }
+    }
+    let before = cores.available(pool)
+    let refused = bound bytes 1024u64 {
+        parallel_group_by(tasks, pool, f, [], aggs, group_plan(51, 11, 4), 1048576)
+    }
+    let Ok(Error(Refused(_))) = refused else {
+        return Error("caller allocation must be bounded")
+    }
+    assert(before == cores.available(pool))
+    Ok(())
+}

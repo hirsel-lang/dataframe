@@ -1,0 +1,696 @@
+//! Oracle over row cells, independent of dataframe sort, masks, and aggregation.
+type RankCase {
+    sample: Sample,
+    keys: List[(u64, bool, bool)],
+    partitions: u64,
+    filtered: bool,
+    offset: u64,
+    k: u64,
+}
+
+fn rank_gen() -> std.prop.Gen[RankCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> RankCase {
+            let drawn = std.prop.draw(mut s, sample_gen())
+            let sample = Sample(
+                seed: drawn.seed,
+                rows: order.min(drawn.rows, 1100),
+                encodings: clone(drawn.encodings),
+            )
+            let mut keys: List[(u64, bool, bool)] = list.new()
+            let partitions = std.prop.below(mut s, 3)
+            let first = std.prop.below(mut s, 4)
+            for i in 0u64 .. partitions + std.prop.below(mut s, 4) {
+                let desc = i >= partitions && std.prop.weighted(mut s, 1, 2)
+                let nulls_first = i >= partitions && std.prop.weighted(mut s, 1, 2)
+                list.push(mut keys, ((first + i) % 4, desc, nulls_first))
+            }
+            RankCase(
+                sample: take sample,
+                keys: take keys,
+                partitions,
+                filtered: std.prop.weighted(mut s, 1, 2),
+                offset: if std.prop.weighted(mut s, 1, 16) {
+                    int.U64_MAX
+                } else {
+                    std.prop.below(mut s, 15)
+                },
+                k: if std.prop.weighted(mut s, 1, 8) {
+                    int.U64_MAX
+                } else {
+                    std.prop.below(mut s, 25)
+                },
+            )
+        },
+        fn(c: RankCase, mut out: String) {
+            let g = sample_gen()
+            g.show(c.sample, mut out)
+            string.push(
+                mut out, " filtered \(c.filtered), k \(c.k), offset \(c.offset), partition prefix \(c.partitions)",
+            )
+            for t in c.keys {
+                string.push(mut out, " [\(t.0), desc \(t.1), nulls first \(t.2)]")
+            }
+        },
+    )
+}
+
+fn rank_compare(a: Row, b: Row, keys: List[(u64, bool, bool)]) -> Order {
+    for t in keys {
+        let c = t.0
+        let ord = cell_order(a[c], b[c])
+        if ord != Equal {
+            let backwards = if same_cell(a[c], Missing) || same_cell(b[c], Missing) {
+                !t.2
+            } else {
+                t.1
+            }
+            return if backwards {
+                std.order.reverse(ord)
+            } else {
+                ord
+            }
+        }
+    }
+    Equal
+}
+
+fn rank_kept(c: RankCase, row: Row) -> bool {
+    if !c.filtered {
+        return true
+    }
+    if let Signed(x) = row[1] {
+        return x < 9
+    }
+    false
+}
+
+fn rank_rows(c: RankCase) -> Result[(), String] {
+    let rows = sample_rows(c.sample)
+    let mut f = sample_frame(rows, c.sample.encodings)
+    if c.filtered {
+        f = result.unwrap(frame_filter(f, Lt(box.new(Col("m")), box.new(LitI64(9)))))
+    }
+    let mut keys: List[(String, bool, NullOrder)] = list.new()
+    let mut partition: List[String] = list.new()
+    for t in c.keys {
+        list.push(
+            mut keys,
+            (
+                column_name(t.0),
+                t.1,
+                if t.2 {
+                    NullsFirst
+                } else {
+                    NullsLast
+                },
+            ),
+        )
+        if list.len(keys) <= c.partitions {
+            list.push(mut partition, column_name(t.0))
+        }
+    }
+    let mut ids: List[u64] = list.new()
+    for i in 0u64 .. list.len(rows) {
+        if rank_kept(c, rows[i]) {
+            list.push(mut ids, i)
+        }
+    }
+    let visible = clone(ids)
+    let cmp = scoped fn(a: u64, b: u64) -> Order {
+        assert(rank_kept(c, rows[a]) && rank_kept(c, rows[b]))
+        rank_compare(rows[a], rows[b], c.keys)
+    }
+    list.sort_stable(mut ids, cmp)
+    let indices = result
+        .unwrap(top_indices(
+        list.len(rows),
+        c.k,
+        c.offset,
+        scoped fn(i: u64) -> bool {
+            rank_kept(c, rows[i])
+        },
+        cmp,
+    ))
+    let mut expected: List[Row] = list.new()
+    for i in 0u64 .. list.len(ids) {
+        if i >= c.offset && i - c.offset < c.k {
+            if list.len(expected) >= list.len(indices) || indices[list.len(expected)] != ids[i] {
+                return Error("top_indices lost stable order at \(i)")
+            }
+            list.push(mut expected, clone(rows[ids[i]]))
+        }
+    }
+    if list.len(indices) != list.len(expected) {
+        return Error("top_indices count")
+    }
+    holds(result.unwrap(frame_top_k(f, keys, c.k, c.offset)), all_names(), expected)?
+    if !list.is_empty(visible) {
+        let last = list.len(visible) - 1
+        let selected = result.unwrap(frame_take(f, [last, 0, last]))
+        holds(
+            selected,
+            all_names(),
+            [clone(rows[visible[last]]), clone(rows[visible[0]]), clone(rows[visible[last]])],
+        )?
+    }
+    let preceding = c.sample.seed % 19
+    let sorted = result
+        .unwrap(frame_window(
+        f,
+        partition,
+        list.slice(keys, c.partitions, list.len(keys)),
+        [
+            ("rn", RowNumber),
+            ("rank", Rank),
+            ("dense", DenseRank),
+            ("count", RunningCount("m")),
+            ("sum", RunningSum("m")),
+            ("avg", MovingMean("m", preceding)),
+        ],
+    ))
+    let mut wanted: List[Row] = list.new()
+    let mut start = 0u64
+    let mut rank = 0i64
+    let mut dense = 0i64
+    let mut count = 0i64
+    let mut total = 0i64
+    for i in 0u64 .. list.len(ids) {
+        let mut row = clone(rows[ids[i]])
+        if i == 0
+            || rank_compare(row, rows[ids[i - 1]], list.slice(c.keys, 0, c.partitions)) != Equal {
+            start = i
+            dense = 0
+            count = 0
+            total = 0
+        }
+        let rn: i64 = int.narrow(i - start + 1)
+        if i == start || rank_compare(row, rows[ids[i - 1]], c.keys) != Equal {
+            rank = rn
+            dense += 1
+        }
+        if let Signed(x) = row[1] {
+            count += 1
+            total += x
+        }
+        list.push(mut row, Signed(rn))
+        list.push(mut row, Signed(rank))
+        list.push(mut row, Signed(dense))
+        list.push(mut row, Signed(count))
+        list.push(
+            mut row,
+            if count > 0 {
+                Signed(total)
+            } else {
+                Missing
+            },
+        )
+        let mut amount = 0i64
+        let mut valid = 0i64
+        let from = i - order.min(preceding, i - start)
+        for j in from .. i + 1 {
+            if let Signed(x) = rows[ids[j]][1] {
+                amount += x
+                valid += 1
+            }
+        }
+        let numerator: f64 = float.from_int(amount)
+        let denominator: f64 = float.from_int(valid)
+        list.push(
+            mut row,
+            if valid == 0 {
+                Missing
+            } else {
+                Real(numerator / denominator)
+            },
+        )
+        list.push(mut wanted, take row)
+    }
+    holds(sorted, ["n", "m", "s", "x", "rn", "rank", "dense", "count", "sum", "avg"], wanted)
+}
+
+@test
+fn rank_and_top_k_follow_visible_rows_under_all_encodings() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 300
+    cfg.case_bytes = 67108864
+    cfg.case_steps = 1000000000
+    result_of(std.prop.check(cfg, rank_gen(), rank_rows))
+}
+
+/// Cases adapted from DuckDB's top_n and top_n_nulls_small. See RANK.md for provenance.
+@test
+fn rank_duckdb_top_n_uses_offset_after_order_and_keeps_null_placement() -> Result[(), String] {
+    let three = result.unwrap(frame_new([result.unwrap(col_i64("b", [22, 2, 7], None))]))
+    let asc: List[(String, bool, NullOrder)] = [("b", false, NullsLast)]
+    let desc: List[(String, bool, NullOrder)] = [("b", true, NullsLast)]
+    holds(result.unwrap(frame_top_k(three, desc, 2, 0)), ["b"], [[Signed(22)], [Signed(7)]])?
+    holds(result.unwrap(frame_top_k(three, asc, 1, 1)), ["b"], [[Signed(7)]])?
+    holds(
+        result.unwrap(frame_top_k(three, asc, 10, 0)),
+        ["b"],
+        [[Signed(2)], [Signed(7)], [Signed(22)]],
+    )?
+    holds(
+        result.unwrap(frame_top_k(three, desc, 10, 0)),
+        ["b"],
+        [[Signed(22)], [Signed(7)], [Signed(2)]],
+    )?
+    holds(result.unwrap(frame_top_k(three, asc, 10, 1)), ["b"], [[Signed(7)], [Signed(22)]])?
+    holds(result.unwrap(frame_top_k(three, asc, 10, 10)), ["b"], [])?
+    holds(
+        result.unwrap(frame_top_k(three, desc, int.U64_MAX, 1)),
+        ["b"],
+        [[Signed(7)], [Signed(2)]],
+    )?
+    holds(result.unwrap(frame_top_k(three, desc, 1, int.U64_MAX)), ["b"], [])?
+    for first_null in [false, true] {
+        let mut values: List[i64] = list.new()
+        let mut valid: Bytes = list.new()
+        for i in 0u64 .. 2000 {
+            list.push(mut values, int.narrow(i % 1000))
+            list.push(
+                mut valid,
+                if (i < 1000) == first_null {
+                    0
+                } else {
+                    1
+                },
+            )
+        }
+        let f = result
+            .unwrap(frame_new([
+            result.unwrap(col_i64("i", clone(values), Some(mask_from_byte_flags(valid)))),
+            result.unwrap(col_i64("j", take values, None)),
+        ]))
+        for backwards in [false, true] {
+            for nulls in [NullsFirst, NullsLast] {
+                let key = ("i", backwards, nulls)
+                let tie = ("j", backwards, NullsLast)
+                let mut both: List[Row] = list.new()
+                for j in 0i64 .. 5 {
+                    let x = if backwards {
+                        999 - j / 2
+                    } else {
+                        j / 2
+                    }
+                    let null = (j % 2 == 0) == (nulls == NullsFirst)
+                    list.push(
+                        mut both,
+                        [
+                            if null {
+                                Missing
+                            } else {
+                                Signed(x)
+                            },
+                            Signed(x),
+                        ],
+                    )
+                }
+                holds(
+                    result.unwrap(frame_top_k(f, [clone(tie), clone(key)], 5, 0)),
+                    ["i", "j"],
+                    both,
+                )?
+                for half in 0u64 .. 2 {
+                    let mut only: List[Row] = list.new()
+                    let mut pair: List[Row] = list.new()
+                    for i in 0i64 .. 5 {
+                        let x = if backwards {
+                            999 - i
+                        } else {
+                            i
+                        }
+                        let null = (half == 0) == (nulls == NullsFirst)
+                        let cell: parquet.Cell = if null {
+                            Missing
+                        } else {
+                            Signed(x)
+                        }
+                        list.push(mut only, [clone(cell)])
+                        list.push(mut pair, [take cell, Signed(x)])
+                    }
+                    holds(result.unwrap(frame_top_k(f, [clone(key)], 5, half * 1000)), ["i"], only)?
+                    holds(
+                        result.unwrap(frame_top_k(f, [clone(key), clone(tie)], 5, half * 1000)),
+                        ["i", "j"],
+                        pair,
+                    )?
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DuckDB's rank and dense_rank cases, checked at each row rather than by group extrema.
+@test
+fn rank_duckdb_peers_and_partitions_cross_block_boundaries() -> Result[(), String] {
+    for size in [3000i64, 9000i64] {
+        let mut index: List[i64] = list.new()
+        let mut part: List[i64] = list.new()
+        let mut key: List[i64] = list.new()
+        for i in 0i64 .. size {
+            list.push(mut index, i)
+            list.push(mut part, i / 3000)
+            list.push(mut key, i % 50)
+        }
+        let f = result
+            .unwrap(frame_new([
+            result.unwrap(col_i64("i", take index, None)),
+            result.unwrap(col_i64("p", take part, None)),
+            result.unwrap(col_i64("k", take key, None)),
+        ]))
+        let partitions: List[String] = if size == 3000 {
+            []
+        } else {
+            ["p"]
+        }
+        let g = result
+            .unwrap(frame_window(
+            f,
+            partitions,
+            [("k", false, NullsLast)],
+            [("rn", RowNumber), ("r", Rank), ("d", DenseRank), ("s", RunningSum("i"))],
+        ))
+        let mut expected: List[Row] = list.new()
+        let mut total = 0i64
+        for i in 0i64 .. size {
+            let j = i % 3000
+            let id = (i / 3000) * 3000 + (j / 60) + 50 * (j % 60)
+            if j == 0 {
+                total = 0
+            }
+            total += id
+            list.push(
+                mut expected,
+                [
+                    Signed(id),
+                    Signed(j + 1),
+                    Signed((j / 60) * 60 + 1),
+                    Signed(j / 60 + 1),
+                    Signed(total),
+                ],
+            )
+        }
+        holds(g, ["i", "rn", "r", "d", "s"], expected)?
+    }
+    let xs = result.unwrap(col_i64("x", [1, 1, 1, 0], Some(mask_from_byte_flags([1, 1, 1, 0]))))
+    let f = result.unwrap(frame_new([take xs]))
+    let a = result.unwrap(frame_window(f, [], [("x", false, NullsFirst)], [("r", Rank)]))
+    let b = result.unwrap(frame_window(f, [], [("x", false, NullsLast)], [("r", Rank)]))
+    holds(a, ["r"], [[Signed(1)], [Signed(2)], [Signed(2)], [Signed(2)]])?
+    holds(b, ["r"], [[Signed(1)], [Signed(1)], [Signed(1)], [Signed(4)]])
+}
+
+/// Refining many small ties must not scan the entire dictionary once for each tie.
+@test
+fn rank_sparse_secondary_strings_do_work_proportional_to_visited_rows() -> Result[(), String] {
+    for width in [2u64, 64u64] {
+        let n = 4096u64
+        let mut keys: List[i64] = list.new()
+        let mut ids: List[i64] = list.new()
+        let mut offsets: List[u64] = [0]
+        let mut payload: Bytes = list.new()
+        for i in 0u64 .. n {
+            list.push(mut keys, int.narrow(i / width))
+            list.push(mut ids, int.narrow(i))
+            list.append(mut payload, string.as_bytes("common-prefix-\(10000 + n - i)"))
+            list.push(mut offsets, list.len(payload))
+        }
+        let text = result.unwrap(col_text("s", take offsets, take payload, None))
+        for encoding in [Dict, Rle] {
+            let f = result
+                .unwrap(frame_new([
+                result.unwrap(col_i64("i", clone(ids), None)),
+                result.unwrap(col_i64("k", clone(keys), None)),
+                result.unwrap(col_encode(text, encoding)),
+            ]))
+            let checked = bound steps(1024 * n) {
+                frame_sort(f, [("k", false, NullsLast), ("s", false, NullsLast)])
+            }
+            let Ok(Ok(g)) = checked else {
+                return Error("sorting width \(width) ran out of steps")
+            }
+            let id = result.unwrap(frame_column(g, "i"))
+            for i in 0u64 .. n {
+                let x: i64 = int.narrow(i / width * width + (width - 1 - i % width))
+                if !same_cell(col_cell(id, i), Signed(x)) {
+                    return Error("sparse secondary order differs at \(i)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn rank_rejects_bad_rows_names_types_and_overflowing_prefixes() -> Result[(), String] {
+    let c = result.unwrap(col_i64("n", [int.I64_MAX, 1, -1], None))
+    let t = result.unwrap(col_text("s", [0, 0, 1, 3], [0, 0, 0], None))
+    let f = result.unwrap(frame_new([take c, take t]))
+    let Error(SumOverflow(name)) = frame_window(f, [], [], [("sums", RunningSum("n"))]) else {
+        return Error("overflow masked by a later cancellation")
+    }
+    assert(name == "n")
+    let Error(DuplicateName(_)) = frame_window(f, [], [], [("n", RowNumber)]) else {
+        return Error("duplicate column")
+    }
+    let Error(TypeMismatch(I64, Text)) = frame_window(f, [], [], [("a", RunningSum("s"))]) else {
+        return Error("running sum on text")
+    }
+    let Error(BadColumn(_)) = frame_top_k(f, [("unknown", false, NullsLast)], 0, 0) else {
+        return Error("bad key despite zero limit")
+    }
+    let Error(BadRow(i, n)) = frame_take(f, [1, 3]) else {
+        return Error("invalid row")
+    }
+    assert(i == 3 && n == 3)
+    let top = result.unwrap(frame_top_k(f, [("s", true, NullsLast)], 1, 0))
+    holds(top, ["n"], [[Signed(-1)]])
+}
+
+@test
+fn rank_capacity_is_typed_and_input_survives() -> Result[(), String] {
+    let rows = sample_rows(Sample(seed: 11, rows: 1500, encodings: []))
+    let f = sample_frame(rows, [1, 2, 3, 0])
+    let keys: List[(String, bool, NullOrder)] = [("s", false, NullsLast)]
+    let args: List[
+        (String, Window),
+    ] = [("r", Rank), ("sums", RunningSum("m")), ("avg", MovingMean("m", 100))]
+    for i in 0u64 .. 3 {
+        let run = scoped fn() -> Result[Frame, Fault] {
+            if i == 0 {
+                frame_top_k(f, keys, 37, 12)
+            } else if i == 1 {
+                frame_window(f, ["x"], keys, args)
+            } else {
+                frame_take(f, [4, 3, 2, 1, 0])
+            }
+        }
+        let whole = result.unwrap(run())
+        let expected = cells(whole)
+        let mut refused = false
+        let mut succeeded = false
+        let mut limit = 128u64
+        while limit <= 8388608 {
+            let r = result.unwrap(
+                bound bytes limit {
+                    run()
+                },
+            )
+            if let Error(Capacity(_)) = r {
+                refused = true
+            } else {
+                holds(result.unwrap(r), frame_names(whole), expected)?
+                succeeded = true
+                break
+            }
+            limit *= 2
+        }
+        if !refused || !succeeded {
+            return Error("missing capacity or success for operation \(i)")
+        }
+    }
+    let r = result.unwrap(
+        bound bytes 256 {
+            top_indices(
+                5000,
+                1000,
+                0,
+                scoped fn(_: u64) -> bool {
+                    true
+                },
+                scoped fn(a: u64, b: u64) -> Order {
+                    order.compare(a, b)
+                },
+            )
+        },
+    )
+    let Error(Capacity(_)) = r else {
+        return Error("top_indices capacity")
+    }
+    holds(f, all_names(), rows)
+}
+
+/// Late improvements, equal prefixes, nulls, and surviving rows in the final partial word.
+@test
+fn rank_top_k_revises_the_cutoff_across_blocks() -> Result[(), String] {
+    for c in 0u64 .. 4 {
+        for descending in [false, true] {
+            for nulls_first in [false, true] {
+                rank_rows(RankCase(
+                    sample: Sample(seed: 60 + c, rows: 4097, encodings: [1, 2, 3, 0]),
+                    keys: [(c, descending, nulls_first), ((c + 1) % 4, !descending, !nulls_first)],
+                    partitions: 0,
+                    filtered: descending != nulls_first,
+                    offset: 3,
+                    k: 7,
+                ))?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DuckDB issue 965 adapted to averages. Each denominator and numerator can be
+/// computed directly, including across chunk boundaries and the last partial chunk.
+@test
+fn rank_duckdb_moving_mean_across_blocks() -> Result[(), String] {
+    let n = 10000u64
+    let mut values: List[i64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut values, int.narrow(i))
+    }
+    let f = result.unwrap(frame_new([result.unwrap(col_i64("x", take values, None))]))
+    let limits: List[u64] = [0, 1, 2, 31, 1024, 4095, 9998, int.U64_MAX]
+    for preceding in limits {
+        let done = bound steps(1024 * n) {
+            frame_window(f, [], [], [("avg", MovingMean("x", preceding))])
+        }
+        let Ok(Ok(out)) = done else {
+            return Error("mean exceeded the linear step bound at \(preceding)")
+        }
+        let avg = result.unwrap(frame_column(out, "avg"))
+        assert(col_dtype(avg) == F64 && col_len(avg) == n)
+        for i in 0u64 .. n {
+            let first = i - order.min(i, preceding)
+            let endpoints: f64 = float.from_int(first + i)
+            if !same_cell(col_cell(avg, i), Real(endpoints / 2.0)) {
+                return Error("wrong moving average at \(i), preceding \(preceding)")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn rank_moving_mean_widens_before_rounding_and_division() -> Result[(), String] {
+    let xs = result
+        .unwrap(col_i64("x", [int.I64_MAX, int.I64_MAX, int.I64_MIN, int.I64_MIN, 1, -1, 0], None))
+    let f = result.unwrap(frame_new([take xs]))
+    let g = result.unwrap(frame_window(f, [], [], [("avg", MovingMean("x", 1))]))
+    let high: f64 = float.from_int(int.I64_MAX)
+    let low: f64 = float.from_int(int.I64_MIN)
+    holds(
+        g,
+        ["avg"],
+        [
+            [Real(high)],
+            [Real(high)],
+            [Real(-0.5)],
+            [Real(low)],
+            [Real(low / 2.0)],
+            [Real(0.0)],
+            [Real(-0.5)],
+        ],
+    )?
+    let u = column("u", full_body(U64, 4, U64s([int.U64_MAX, int.U64_MAX, 0, 2])))
+    let fu = result.unwrap(frame_new([take u]))
+    let gu = result.unwrap(frame_window(fu, [], [], [("avg", MovingMean("u", 1))]))
+    let max: f64 = float.from_int(int.U64_MAX)
+    holds(gu, ["avg"], [[Real(max)], [Real(max)], [Real(max / 2.0)], [Real(1.0)]])
+}
+
+@test
+fn rank_moving_mean_nulls_use_positions_and_special_floats_expire() -> Result[(), String] {
+    let inf = 1.0f64 / 0.0
+    let nan = 0.0f64 / 0.0
+    let present: Bytes = [0, 0, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let xs: List[
+        f64,
+    ] = [9.0, 9.0, inf, 2.0, 4.0, 9.0, nan, 9.0, 6.0, 8.0, 1e308, 1e308, 10.0, 2.0, -inf, inf, 4.0]
+    let c = result.unwrap(col_f64("x", take xs, Some(mask_from_byte_flags(present))))
+    let f = result.unwrap(frame_new([encoded(take c, 2)]))
+    let g = result.unwrap(frame_window(f, [], [], [("avg", MovingMean("x", 1))]))
+    by_cells(
+        g,
+        ["avg"],
+        [
+            [Missing],
+            [Missing],
+            [Real(inf)],
+            [Real(inf)],
+            [Real(3.0)],
+            [Real(4.0)],
+            [Real(nan)],
+            [Real(nan)],
+            [Real(6.0)],
+            [Real(7.0)],
+            [Real(5e307)],
+            [Real(inf)],
+            [Real(5e307)],
+            [Real(6.0)],
+            [Real(-inf)],
+            [Real(nan)],
+            [Real(inf)],
+        ],
+    )?
+    let t = result.unwrap(col_text("s", [0], [], None))
+    let empty = result.unwrap(frame_new([take t]))
+    let Error(
+        TypeMismatch(I64, Text),
+    ) = frame_window(empty, [], [], [("a", MovingMean("s", 0))]) else {
+        return Error("accepted a moving mean on empty text")
+    }
+    Ok(())
+}
+
+/// DuckDB's empsalary example, sorted by department, salary and employee.
+@test
+fn rank_duckdb_department_means_reset_and_bound_each_partition() -> Result[(), String] {
+    let f = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("dept", [0, 2, 1, 2, 1, 0, 0, 2, 0, 0], None)),
+        result.unwrap(col_i64("id", [10, 1, 5, 4, 2, 7, 9, 3, 8, 11], None)),
+        result
+            .unwrap(col_i64(
+            "pay",
+            [5200, 5000, 3500, 4800, 3900, 4200, 4500, 4800, 6000, 5200],
+            None,
+        )),
+    ]))
+    let g = result
+        .unwrap(frame_window(
+        f,
+        ["dept"],
+        [("pay", false, NullsLast), ("id", false, NullsLast)],
+        [("prefix", MovingMean("pay", int.U64_MAX)), ("three", MovingMean("pay", 2))],
+    ))
+    holds(
+        g,
+        ["id", "prefix", "three"],
+        [
+            [Signed(7), Real(4200.0), Real(4200.0)],
+            [Signed(9), Real(4350.0), Real(4350.0)],
+            [Signed(10), Real(13900.0 / 3.0), Real(13900.0 / 3.0)],
+            [Signed(11), Real(4775.0), Real(14900.0 / 3.0)],
+            [Signed(8), Real(5020.0), Real(16400.0 / 3.0)],
+            [Signed(5), Real(3500.0), Real(3500.0)],
+            [Signed(2), Real(3700.0), Real(3700.0)],
+            [Signed(3), Real(4800.0), Real(4800.0)],
+            [Signed(4), Real(4800.0), Real(4800.0)],
+            [Signed(1), Real(14600.0 / 3.0), Real(14600.0 / 3.0)],
+        ],
+    )
+}

@@ -9,6 +9,7 @@ pub type Expr =
     | LitBool(bool)
     | LitText(String)
     | LitNull
+    | Contains(Box[Expr], Bytes)
     | Eq(Box[Expr], Box[Expr])
     | Lt(Box[Expr], Box[Expr])
     | Le(Box[Expr], Box[Expr])
@@ -40,6 +41,7 @@ type Test =
     | Unknown
     | Numbers(Compare, Family, Number, Number)
     | Texts(Compare, Letters, Letters)
+    | Includes(Letters, Bytes)
     | Both(Box[Test], Box[Test])
     | Either(Box[Test], Box[Test])
     | Negated(Box[Test])
@@ -92,6 +94,15 @@ fn bind(cols: List[Column], e: Expr) -> Result[Value, Fault] {
             LitBool(x) => Truths(Constant(x)),
             LitText(s) => Spelled(Text, Written(clone(s))),
             LitNull => Nothing,
+            Contains(a, needle) => {
+                let x = bind(cols, a)?
+                match take x {
+                    Spelled(_, take letters) => Truths(Includes(take letters, clone(needle))),
+                    Nothing => Truths(Unknown),
+                    Counted(t, _) => return Error(TypeMismatch(Text, t)),
+                    Truths(_) => return Error(TypeMismatch(Text, Bool)),
+                }
+            },
             Eq(a, b) => bind_compare(cols, Equal, a, b)?,
             Lt(a, b) => bind_compare(cols, Less, a, b)?,
             Le(a, b) => bind_compare(cols, AtMost, a, b)?,
@@ -212,7 +223,7 @@ fn only_column(e: Expr, seen: Option[String]) -> Result[Option[String], ()] {
             | Add(a, b)
             | Sub(a, b)
             | Mul(a, b) => only_column(b, only_column(a, seen)?),
-        Not(a) | IsNull(a) => only_column(a, seen),
+        Not(a) | IsNull(a) | Contains(a, _) => only_column(a, seen),
     }
 }
 
@@ -259,18 +270,26 @@ fn bind_test(cols: List[Column], e: Expr) -> Result[Test, Fault] {
     }
 }
 
-fn entry_answers(c: Column, inner: Body, e: Expr) -> Result[List[u8], Fault] {
-    let mut rows: List[u32] = list.with_capacity(inner.len + 1)
-    for i in 0u64 .. inner.len {
-        list.push(mut rows, int.narrow(i))
-    }
-    list.push(mut rows, NONE)
-    let cols: List[Column] = [Column(name: clone(c.name), body: shared.new(gather(inner, rows)))]
-    let test = bind_test(cols, e)?
+fn entry_answers(c: Column, inner: Shared[Body], e: Expr) -> Result[List[u8], Fault] {
+    let entries = Column(name: clone(c.name), body: shared.share(inner))
+    let test = bind_test([take entries], e)?
     let mut answers: List[u8] = list.with_capacity(inner.len + 1)
+    append_answers(mut answers, test, inner.len)
+    // Keep dictionary bytes in place. Only the sentinel needs its own row.
+    if c.body.nulls.nulls != 0 || inner.nulls.nulls != 0 {
+        let missing = column(clone(c.name), gather(inner, [NONE]))
+        let null_test = bind_test([take missing], e)?
+        append_answers(mut answers, null_test, 1)
+    } else {
+        list.push(mut answers, 0)
+    }
+    Ok(take answers)
+}
+
+fn append_answers(mut answers: List[u8], test: Test, n: u64) {
     let mut lo = 0u64
-    while lo <= inner.len {
-        let hi = order.min(lo + BLOCK, inner.len + 1)
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
         let mut over: List[u64] = list.filled(word_count(hi - lo), 0u64)
         let (truth, known) = answer(test, lo, hi, mut over)
         for i in 0u64 .. hi - lo {
@@ -288,7 +307,6 @@ fn entry_answers(c: Column, inner: Body, e: Expr) -> Result[List[u8], Fault] {
         }
         lo = hi
     }
-    Ok(take answers)
 }
 
 fn all_bits(lo: u64, hi: u64) -> List[u64] {
@@ -349,6 +367,22 @@ fn answer(t: Test, lo: u64, hi: u64, mut over: List[u64]) -> (List[u64], List[u6
                         if hit {
                             truth[at] = truth[at] | bit
                         }
+                    }
+                }
+            }
+            (take truth, take known)
+        },
+        Includes(a, needle) => {
+            let mut truth = no_bits(lo, hi)
+            let mut known = no_bits(lo, hi)
+            let search = list.prepare_bytes(needle)
+            for i in lo .. hi {
+                if let Some(x) = letters_at(a, i) {
+                    let at = (i - lo) / 64
+                    let bit = 1u64 << ((i - lo) % 64)
+                    known[at] |= bit
+                    if option.is_some(list.find_prepared(x, 0, search)) {
+                        truth[at] |= bit
                     }
                 }
             }
@@ -575,6 +609,8 @@ fn odd_codes(states: List[u8], has_null: bool) -> Option[(u8, List[(u32, u8)])] 
                         states[k],
                     ),
                 )
+            } else {
+                break
             }
         }
         if same + list.len(odd) == limit {
@@ -1286,7 +1322,7 @@ fn math_column(cols: List[Column], e: Expr, within: bool) -> Option[String] {
             Some(take name) => Some(take name),
             None => math_column(cols, b, true),
         },
-        Not(a) | IsNull(a) => math_column(cols, a, within),
+        Not(a) | IsNull(a) | Contains(a, _) => math_column(cols, a, within),
     }
 }
 
@@ -1379,6 +1415,7 @@ fn empty_vars_test(test: Test) -> Option[(Shared[Body], bool)] {
                 | Unknown
                 | Numbers(..)
                 | Texts(..)
+                | Includes(..)
                 | Both(..)
                 | Either(..)
                 | Negated(_)
@@ -1391,6 +1428,7 @@ fn empty_vars_test(test: Test) -> Option[(Shared[Body], bool)] {
             | Unknown
             | Numbers(..)
             | Texts(..)
+            | Includes(..)
             | Both(..)
             | Either(..)
             | NoLetters(_)

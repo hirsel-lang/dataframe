@@ -2,24 +2,40 @@ pkg_v1.Package(
     name: "local/dataframe_bench",
     version: "1.0.0",
     min_hirsel: "0.6.0",
-    sources: [("main.hirsel", "main")],
+    sources: [
+        ("main.hirsel", "main"),
+        ("expressions.hirsel", "main"),
+        ("rank.hirsel", "main"),
+        ("partial.hirsel", "main"),
+        ("frequencies.hirsel", "main"),
+        ("ordered.hirsel", "main"),
+        ("parallel_join.hirsel", "main"),
+    ],
     dependencies: [
-        ("dataframe", Path(package: "hirsel.ai/dataframe", major: 1, path: "..", authority: [Dir, Tasks])),
+        (
+            "dataframe",
+            Path(
+                package: "hirsel.ai/dataframe",
+                major: 1,
+                path: "..",
+                authority: [Dir, Tasks, Cores],
+            ),
+        ),
         (
             "parquet",
             Published(
                 package: "hirsel.ai/parquet",
                 major: 3,
-                root: "sha256:12db7143ed7890903f1f2d23ae44f64610c20cdfb5548e5368e996e8d7100a02",
+                root: "sha256:21c0e28761c978cf4e409853f4c38c452aa83819af87c21afdb070423f01ab7f",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/parquet",
-                    rev: "1b241106024cbfb787989067bd4a98c5d5c09189",
+                    rev: "11c20051fdab87b2181b915fc22dd511e9d5ef0b",
                 ),
                 authority: [Tasks],
             ),
         ),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
     ],
-    program: Some(Program(grants: Some([Args, Clock, Dir("."), Stdout]))),
+    program: Some(Program(grants: Some([Args, Clock, Dir("."), Stdout, Tasks, Cores(8)]))),
     build: Some(Build(root_limit: Some(34359738368))),
 )

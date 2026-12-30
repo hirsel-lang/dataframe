@@ -1,0 +1,261 @@
+/// DuckDB's matched ids in physical order, including encoded nulls and repeated dictionary entries.
+@test
+fn parallel_join_duckdb(tasks: Tasks, pool: Cores, fixtures: Dir) -> Result[(), String] waits {
+    let count = cores.available(pool)
+    assert(count >= 2)
+    let text = load_fixture(fixtures, "joins.txt")
+    let left = golden_rows(text, "left rows")
+    let right = golden_rows(text, "right rows")
+    let kinds: List[String] = ["inner", "left", "semi", "anti"]
+    for how in 0u64 .. 4 {
+        let l = key_frame(left, "id", "", how * 5)
+        let r = key_frame(right, "rid", "r", 15 - how * 5)
+        for key in 0u64 .. 3 {
+            let (on, title): (List[(String, String)], String) = if key == 0 {
+                ([("k", "kr")], "k")
+            } else if key == 1 {
+                ([("t", "tr")], "t")
+            } else {
+                ([("k", "kr"), ("t", "tr")], "k t")
+            }
+            for k in 0u64 .. 4 {
+                let want = golden_rows(text, "all | \(title) | \(kinds[k])")
+                for workers in 2u64 .. 5 {
+                    let got = result
+                        .unwrap(frame_join_parallel(
+                        tasks,
+                        pool,
+                        workers,
+                        list.len(want),
+                        l,
+                        r,
+                        on,
+                        kind_of(k),
+                    ))
+                    by_cells(got, joined_names(k), want)?
+                    assert(cores.available(pool) == count)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DuckDB test_join_duplicates.test and a skewed cross product too large to materialize.
+@test
+fn parallel_join_skew(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+    let count = cores.available(pool)
+    let l = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("a", [11, 12, 13], None)),
+        result.unwrap(col_i64("b", [1, 2, 3], None)),
+    ]))
+    let n = 10240u64
+    let r = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("b", list.filled(n, 1i64), None)),
+        result.unwrap(col_i64("c", list.filled(n, 10i64), None)),
+    ]))
+    let on: List[(String, String)] = [("b", "b")]
+    for w in 1u64 .. 5 {
+        let got = result.unwrap(frame_join_parallel(tasks, pool, w, n, l, r, on, Inner))
+        let a = result.unwrap(frame_column(got, "a"))
+        let c = result.unwrap(frame_column(got, "c"))
+        assert(frame_rows(got) == n)
+        for i in 0u64 .. n {
+            assert(same_cell(col_cell(a, i), Signed(11)))
+            assert(same_cell(col_cell(c, i), Signed(10)))
+        }
+        let huge = frame_join_parallel(tasks, pool, w, n, r, r, on, Inner)
+        let Error(JoinInput(LengthMismatch(actual, limit))) = huge else {
+            return Error("unbounded duplicate expansion")
+        }
+        assert(actual == n * n && limit == n)
+        assert(cores.available(pool) == count)
+    }
+    Ok(())
+}
+
+/// Polars test_semi_anti_join, with duplicate composite keys and a non-unique build side.
+@test
+fn parallel_join_semi_anti(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+    let left: List[
+        Row,
+    ] = [
+        [Signed(10), Signed(1), Chars("a")],
+        [Signed(20), Signed(2), Chars("b")],
+        [Signed(30), Signed(3), Chars("c")],
+        [Signed(40), Signed(1), Chars("a")],
+    ]
+    let right: List[
+        Row,
+    ] = [
+        [Signed(0), Signed(3), Chars("c")],
+        [Signed(1), Signed(3), Chars("c")],
+        [Signed(2), Signed(4), Chars("d")],
+        [Signed(3), Signed(5), Chars("e")],
+    ]
+    let none: List[Row] = []
+    let l = key_frame(left, "id", "", 13)
+    let r = key_frame(right, "rid", "r", 2)
+    let empty = key_frame(none, "rid", "r", 0)
+    let on: List[(String, String)] = [("k", "kr"), ("t", "tr")]
+    let names: List[String] = ["id", "k", "t"]
+    let semi = result.unwrap(frame_join_parallel(tasks, pool, 4, 1, l, r, on, Semi))
+    holds(semi, names, [clone(left[2])])?
+    let anti = result.unwrap(frame_join_parallel(tasks, pool, 4, 3, l, r, on, Anti))
+    holds(anti, names, [clone(left[0]), clone(left[1]), clone(left[3])])?
+    let unchanged = result.unwrap(frame_join_parallel(tasks, pool, 4, 4, l, empty, on, Anti))
+    holds(unchanged, names, left)?
+    let no_matches = result.unwrap(frame_join_parallel(tasks, pool, 4, 0, l, empty, on, Semi))
+    holds(no_matches, names, none)?
+    let Error(BadWorkers) = frame_join_parallel(tasks, pool, 0, 4, l, r, on, Anti) else {
+        return Error("accepted zero workers")
+    }
+    let Error(
+        JoinInput(TypeMismatch(..)),
+    ) = frame_join_parallel(tasks, pool, 2, 4, l, r, [("t", "kr")], Anti) else {
+        return Error("ignored mismatched keys")
+    }
+    let Error(
+        JoinInput(LengthMismatch(3, 2)),
+    ) = frame_join_parallel(tasks, pool, 4, 2, l, r, on, Anti) else {
+        return Error("anti exceeded its limit")
+    }
+    Ok(())
+}
+
+/// Check every cell including the payload columns. The inputs have live masks,
+/// dictionary and run encodings, signed zero, NaN and nulls on both sides.
+@test
+fn parallel_join_filtered(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+    let count = cores.available(pool)
+    let left = sample_rows(Sample(seed: 1234, rows: 5171, encodings: []))
+    let right = sample_rows(Sample(seed: 885, rows: 79, encodings: []))
+    let l = result
+        .unwrap(frame_filter(
+        sample_frame(left, [2, 0, 1, 3]),
+        Lt(box.new(Col("m")), box.new(LitI64(19))),
+    ))
+    let mut r = result
+        .unwrap(frame_filter(
+        sample_frame(right, [3, 1, 0, 2]),
+        Lt(box.new(Col("m")), box.new(LitI64(31))),
+    ))
+    for c in all_names() {
+        r = result.unwrap(frame_rename(r, c, "r\(c)"))
+    }
+    let keys: List[
+        List[(String, String)],
+    ] = [[("x", "rx")], [("x", "rx"), ("s", "rs")], [("s", "rs"), ("n", "rn"), ("m", "rm")]]
+    for on in keys {
+        for k in 0u64 .. 4 {
+            let serial = result.unwrap(frame_join(l, r, on, kind_of(k)))
+            let got = result
+                .unwrap(frame_join_parallel(
+                tasks,
+                pool,
+                4,
+                frame_rows(serial),
+                l,
+                r,
+                on,
+                kind_of(k),
+            ))
+            holds(got, frame_names(serial), cells(serial))?
+            assert(cores.available(pool) == count)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn parallel_join_bound(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+    let count = cores.available(pool)
+    let l = result.unwrap(frame_new([result.unwrap(col_i64("x", list.filled(7000, 3i64), None))]))
+    let r = result.unwrap(frame_new([result.unwrap(col_i64("y", [3, 2], None))]))
+    let on: List[(String, String)] = [("x", "y")]
+    let mut limit = 128u64
+    let mut refused = 0u64
+    while limit <= 524288 {
+        let join = result.unwrap(
+            bound bytes limit {
+                frame_join_parallel(tasks, pool, 3, 7000, l, r, on, Semi)
+            },
+        )
+        if let Error(JoinInput(Capacity(_))) = join {
+            refused += 1
+        } else {
+            let Ok(take f) = take join else {
+                return Error("unhandled failure at \(limit)")
+            }
+            holds(f, ["x"], cells(l))?
+        }
+        assert(cores.available(pool) == count)
+        limit += limit / 7
+    }
+    assert(refused > 5)
+    let got = result.unwrap(frame_join_parallel(tasks, pool, 3, 7000, l, r, on, Semi))
+    holds(got, ["x"], cells(l))
+}
+
+/// Live masks cross both 64-row words and probe blocks. The build side has
+/// holes in its physical row numbers. Matches straddle every helper boundary.
+@test
+fn parallel_join_ranges(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+    let count = cores.available(pool)
+    let mut keys: List[i64] = []
+    let mut payload: List[i64] = []
+    let mut expected: List[Row] = []
+    for i in 0u64 .. 6207 {
+        let v: i64 = int.narrow(i % 5)
+        let id: i64 = int.narrow(i)
+        list.push(mut keys, v)
+        list.push(mut payload, id)
+        if i >= 13 && (v == 1 || v == 3) {
+            list.push(mut expected, [Signed(v), Signed(id), Signed(100 + v)])
+        }
+    }
+    let left = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("x", take keys, None)),
+        result.unwrap(col_i64("id", take payload, None)),
+    ]))
+    let l = result.unwrap(frame_filter(left, Lt(box.new(LitI64(12)), box.new(Col("id")))))
+    let right = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("y", [0, 3, 7, 1, 8], None)),
+        result.unwrap(col_i64("value", [0, 103, 0, 101, 0], None)),
+    ]))
+    let r = result.unwrap(frame_filter(right, Lt(box.new(LitI64(0)), box.new(Col("value")))))
+    let on: List[(String, String)] = [("x", "y")]
+    for w in 1u64 .. 6 {
+        let got = result
+            .unwrap(frame_join_parallel(tasks, pool, w, list.len(expected), l, r, on, Inner))
+        holds(got, ["x", "id", "value"], expected)?
+        let reversed = result
+            .unwrap(frame_join_parallel(
+            tasks,
+            pool,
+            w,
+            list.len(expected),
+            r,
+            l,
+            [("y", "x")],
+            Inner,
+        ))
+        let mut i = 0u64
+        let c = result.unwrap(frame_column(reversed, "id"))
+        for key in [3i64, 1i64] {
+            for match_row in expected {
+                if same_cell(match_row[0], Signed(key)) {
+                    assert(same_cell(col_cell(c, i), match_row[1]))
+                    i += 1
+                }
+            }
+        }
+        assert(i == frame_rows(reversed))
+        assert(cores.available(pool) == count)
+    }
+    Ok(())
+}

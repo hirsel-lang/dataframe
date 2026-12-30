@@ -1,0 +1,471 @@
+/// The leading word of a sort key. Its tag places missing values outside every valid word.
+type Leading: plain {
+    tag: u8,
+    word: u64,
+    row: u32,
+}
+
+fn leading_order(
+    cols: List[Column],
+    at: List[u64],
+    keys: List[(String, bool, NullOrder)],
+    text: bool,
+    a: Leading,
+    b: Leading,
+) -> Order noalloc {
+    if a.tag != b.tag {
+        return order.compare(a.tag, b.tag)
+    }
+    if a.word != b.word {
+        return order.compare(a.word, b.word)
+    }
+    let from = if text && a.tag == 1 {
+        0u64
+    } else {
+        1u64
+    }
+    let rest = compare_keys(
+        cols,
+        at,
+        keys,
+        from,
+        list.len(keys),
+        int.widen(a.row),
+        int.widen(b.row),
+    )
+    if rest == Equal {
+        order.compare(a.row, b.row)
+    } else {
+        rest
+    }
+}
+
+fn finish_prefix[T: plain](mut best: List[T], n: u64, cmp: scoped fn(T, T) -> Order) {
+    list.sort(mut best, cmp)
+    if list.len(best) > n {
+        list.truncate(mut best, n)
+    }
+}
+
+/// Keep a sorted prefix of n and buffer up to n candidates better than its last row.
+fn offer_prefix[T: plain](mut best: List[T], n: u64, row: T, cmp: scoped fn(T, T) -> Order) {
+    if list.len(best) >= n && cmp(row, best[n - 1]) != Less {
+        return
+    }
+    list.push(mut best, row)
+    let size = list.len(best)
+    if size == n || (size > n && size - n == n) {
+        finish_prefix(mut best, n, cmp)
+    }
+}
+
+/// Select the first k surviving row indices after offset in stable comparator order.
+/// Callbacks receive indices below rows. The comparator only sees rows accepted by keep.
+pub fn top_indices(
+    rows: u64,
+    k: u64,
+    offset: u64,
+    keep: scoped fn(u64) -> bool,
+    cmp: scoped fn(u64, u64) -> Order,
+) -> Result[List[u64], Fault] {
+    let mut best: List[u64] = list.new()
+    if k == 0 || offset >= rows {
+        return Ok(take best)
+    }
+    let n = offset + order.min(k, rows - offset)
+    list.try_reserve(mut best, n + order.min(n, rows - n)) ?=> |c| Capacity(c)
+    let stable = scoped fn(a: u64, b: u64) -> Order {
+        std.order.then(cmp(a, b), order.compare(a, b))
+    }
+    for i in 0u64 .. rows {
+        if keep(i) {
+            offer_prefix(mut best, n, i, stable)
+        }
+    }
+    if list.len(best) <= offset {
+        return Ok(list.new())
+    }
+    if list.len(best) != n {
+        finish_prefix(mut best, n, stable)
+    }
+    if offset != 0 {
+        let size = list.len(best) - offset
+        list.copy_within(mut best, offset, 0, size)
+        list.truncate(mut best, size)
+    }
+    Ok(take best)
+}
+
+/// A word decides the first key except when two strings have a common prefix.
+fn leading_rows(
+    f: Frame,
+    at: List[u64],
+    keys: List[(String, bool, NullOrder)],
+    n: u64,
+    offset: u64,
+) -> List[u32] {
+    let b = view f.cols[at[0]].body
+    let kind = family(b.dtype)
+    let text = kind == Chars
+    let flip = if keys[0].1 {
+        int.U64_MAX
+    } else {
+        0u64
+    }
+    let absent = if keys[0].2 == NullsFirst {
+        0u8
+    } else {
+        2u8
+    }
+    let rows = All(f.live.len)
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut best: List[Leading] = list.with_capacity(n * 2)
+    let mut boundary: List[u64] = list.with_capacity(BLOCK)
+    let cmp = scoped fn(a: Leading, b: Leading) -> Order {
+        leading_order(f.cols, at, keys, text, a, b)
+    }
+    let mut lo = 0u64
+    while lo < f.live.len {
+        let hi = order.min(lo + BLOCK, f.live.len)
+        if text {
+            load_prefixes(b, rows, lo, hi, mut w, mut known)
+        } else {
+            load(b, rows, lo, hi, mut w, mut known)
+            order_words(kind, mut w)
+        }
+        // A block-start cutoff is conservative because each update only improves it.
+        // Include equal words for prefix collisions, later keys and stable row ties.
+        let cutoff = if list.len(best) >= n && best[n - 1].tag == 1 {
+            list.clear(mut boundary)
+            list.fill(mut boundary, hi - lo, best[n - 1].word ^ flip)
+            if flip == 0 {
+                compare_words(AtMost, w, boundary)
+            } else {
+                compare_words(AtMost, boundary, w)
+            }
+        } else {
+            list.new()
+        }
+        for j in 0u64 .. list.len(known) {
+            let mut candidates = mask_word(f.live, lo / 64 + j)
+            if !list.is_empty(cutoff) {
+                let allowed = known[j] & cutoff[j]
+                candidates &= if absent == 0 {
+                    allowed | ~known[j]
+                } else {
+                    allowed
+                }
+            }
+            while candidates != 0 {
+                let i: u64 = j * 64 + int.widen(int.trailing_zeros(candidates))
+                candidates &= candidates - 1
+                let row: u32 = int.narrow(lo + i)
+                let candidate = if is_known(known, i) {
+                    Leading(tag: 1, word: w[i] ^ flip, row)
+                } else {
+                    Leading(tag: absent, word: 0, row)
+                }
+                offer_prefix(mut best, n, candidate, cmp)
+            }
+        }
+        lo = hi
+    }
+    if list.len(best) > n {
+        finish_prefix(mut best, n, cmp)
+    }
+    let mut out: List[u32] = list.with_capacity(n - offset)
+    for i in offset .. n {
+        list.push(mut out, best[i].row)
+    }
+    take out
+}
+
+/// The same stable order as frame_sort. Skip offset rows, then take at most k.
+/// A small prefix uses O(k + offset) candidate space plus one block of scratch.
+pub fn frame_top_k(
+    f: Frame,
+    keys: List[(String, bool, NullOrder)],
+    k: u64,
+    offset: u64,
+) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let at = sort_columns(f, keys)?
+            let rows = frame_rows(f)
+            if k == 0 || offset >= rows {
+                return Ok(gather_frame(f, Listed(list.new())))
+            }
+            let n = offset + order.min(k, rows - offset)
+            let selected = if list.is_empty(keys) {
+                let mut out: List[u32] = list.with_capacity(n - offset)
+                let mut count = 0u64
+                for i in 0u64 .. f.live.len {
+                    if mask_is_valid(f.live, i) {
+                        if count >= offset {
+                            list.push(mut out, int.narrow(i))
+                        }
+                        count += 1
+                        if count == n {
+                            break
+                        }
+                    }
+                }
+                take out
+            } else if n > rows / 2 {
+                let sorted = sort_keys(f.cols, at, keys, 0, valid_rows(f.live))
+                clone(list.slice(sorted, offset, n))
+            } else {
+                leading_rows(f, at, keys, n, offset)
+            }
+            Ok(gather_frame(f, Listed(take selected)))
+        },
+    ))
+}
+
+/// Rankings start at one. RunningCount counts non-null values, and RunningSum skips
+/// nulls and returns null until its first value. MovingMean(name, preceding) averages
+/// non-null values in the current row and at most that many preceding rows of this
+/// partition. Its F64 result is null if the window contains only nulls.
+pub type Window: key =
+    RowNumber
+    | Rank
+    | DenseRank
+    | RunningCount(String)
+    | RunningSum(String)
+    | MovingMean(String, u64)
+
+/// Separate each new partition (2), new peer group (1) and equal key (0) once for all outputs.
+fn window_marks(
+    sorted: Frame,
+    at: List[u64],
+    keys: List[(String, bool, NullOrder)],
+    split: u64,
+    peers: bool,
+) -> Bytes {
+    let n = frame_rows(sorted)
+    let mut marks = list.filled(n, 0u8)
+    if n > 0 {
+        marks[0] = 2
+    }
+    for i in 1u64 .. n {
+        if compare_keys(sorted.cols, at, keys, 0, split, i - 1, i) != Equal {
+            marks[i] = 2
+        } else if peers
+            && compare_keys(sorted.cols, at, keys, split, list.len(at), i - 1, i) != Equal {
+            marks[i] = 1
+        }
+    }
+    take marks
+}
+
+/// Sliding windows straddle at most two chunks of width preceding + 1. Each completed
+/// chunk becomes suffix totals in place, then the new chunk overwrites one expired
+/// slot at a time. Avoiding subtraction lets infinities and NaNs leave the window.
+fn slide_total(
+    mut prefix: Total,
+    mut chunk: List[Total],
+    mut used: u64,
+    preceding: u64,
+    item: Total,
+) -> Total {
+    if used > preceding {
+        while used > 2 {
+            used -= 1
+            let tail = chunk[used]
+            add_total(mut chunk[used - 1], tail)
+        }
+        used = 0
+        prefix = total_from_i64(0, 0)
+    }
+    add_total(mut prefix, item)
+    if used == list.len(chunk) {
+        list.push(mut chunk, item)
+    } else {
+        chunk[used] = item
+    }
+    used += 1
+    let mut total = prefix
+    if used < list.len(chunk) {
+        add_total(mut total, chunk[used])
+    }
+    total
+}
+
+fn window_totals(c: Column, marks: Bytes, moving: Option[u64]) -> Result[Body, Fault] {
+    let b = view c.body
+    check_numeric(b.dtype)?
+    let sum_type: DType = match family(b.dtype) {
+        Unsigned64 => U64,
+        Real => F64,
+        Signed | Truth | Chars => I64,
+    }
+    let dtype: DType = if option.is_some(moving) {
+        F64
+    } else {
+        sum_type
+    }
+    let preceding = if let Some(back) = moving {
+        back
+    } else {
+        int.U64_MAX
+    }
+    let bounded = preceding > 0 && preceding < b.len && b.len - preceding > 1
+    let mut chunk: List[Total] = list.new()
+    let mut used = 0u64
+    let kind = family(b.dtype)
+    let mut result = full_body(dtype, 0, empty_data(dtype, b.len))
+    let mut partials: List[Total] = list.with_capacity(BLOCK)
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut total = total_from_i64(0, 0)
+    let mut lo = 0u64
+    while lo < b.len {
+        let hi = order.min(lo + BLOCK, b.len)
+        load(b, All(b.len), lo, hi, mut w, mut known)
+        list.clear(mut partials)
+        for i in 0u64 .. hi - lo {
+            if marks[lo + i] == 2 || preceding == 0 {
+                total = total_from_i64(0, 0)
+                list.clear(mut chunk)
+                used = 0
+            }
+            if bounded {
+                let mut item = total_from_i64(0, 0)
+                if is_known(known, i) {
+                    add_word(mut item, kind, w[i])
+                }
+                list.push(
+                    mut partials,
+                    slide_total(mut total, mut chunk, mut used, preceding, item),
+                )
+            } else {
+                if is_known(known, i) {
+                    add_word(mut total, kind, w[i])
+                }
+                list.push(mut partials, total)
+            }
+        }
+        if option.is_some(moving) {
+            append_plain(mut result, means(b.dtype, partials))
+        } else {
+            append_plain(mut result, sums(c.name, b.dtype, partials)?)
+        }
+        lo = hi
+    }
+    Ok(take result)
+}
+
+fn window_body(sorted: Frame, marks: Bytes, op: Window) -> Result[Body, Fault] {
+    if let RunningSum(name) = op {
+        return window_totals(sorted.cols[column_index(sorted, name)?], marks, None)
+    }
+    if let MovingMean(name, preceding) = op {
+        return window_totals(sorted.cols[column_index(sorted, name)?], marks, Some(preceding))
+    }
+    let mut values: List[i64] = list.with_capacity(list.len(marks))
+    let mut ordinal = 0i64
+    let mut value = 0i64
+    let count_at = if let RunningCount(name) = op {
+        column_index(sorted, name)?
+    } else {
+        0u64
+    }
+    for i in 0u64 .. list.len(marks) {
+        if marks[i] == 2 {
+            ordinal = 0
+            value = 0
+        }
+        ordinal += 1
+        match op {
+            RowNumber => {
+                value = ordinal
+            },
+            Rank => if marks[i] != 0 {
+                value = ordinal
+            },
+            DenseRank => if marks[i] != 0 {
+                value += 1
+            },
+            RunningCount(_) => if body_valid(sorted.cols[count_at].body, i) {
+                value += 1
+            },
+            RunningSum(_) | MovingMean(..) => fail("numeric windows accumulate separately"),
+        }
+        list.push(mut values, value)
+    }
+    Ok(full_body(I64, list.len(marks), I64s(take values)))
+}
+
+/// Append window columns to the visible rows in ascending partition order (nulls last),
+/// then in stable key order within each partition. Rows tied on all keys are peers.
+/// Ranking ties share a rank, while running aggregates advance row by row.
+pub fn frame_window(
+    f: Frame,
+    partition: List[String],
+    keys: List[(String, bool, NullOrder)],
+    outputs: List[(String, Window)],
+) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let mut ordering: List[(String, bool, NullOrder)] = list.new()
+            for name in partition {
+                list.push(mut ordering, (clone(name), false, NullsLast))
+            }
+            for key in keys {
+                list.push(mut ordering, clone(key))
+            }
+            let at = sort_columns(f, ordering)?
+            let sorted = if list.is_empty(ordering) {
+                frame_materialize(f)
+            } else {
+                gather_frame(f, Listed(sort_keys(f.cols, at, ordering, 0, valid_rows(f.live))))
+            }
+            if list.is_empty(outputs) {
+                return Ok(take sorted)
+            }
+            let mut peers = false
+            for output in outputs {
+                if output.1 == Rank || output.1 == DenseRank {
+                    peers = true
+                }
+            }
+            let marks = window_marks(sorted, at, ordering, list.len(partition), peers)
+            let mut cols: List[Column] = list.new()
+            for c in sorted.cols {
+                list.push(mut cols, share_column(c))
+            }
+            for output in outputs {
+                let b = window_body(sorted, marks, output.1)?
+                list.push(mut cols, column(clone(output.0), take b))
+            }
+            frame_new(take cols)
+        },
+    ))
+}
+
+/// Gather rows by zero-based position among the currently visible rows. Positions
+/// may repeat and need not be sorted. BadRow reports the position and visible count.
+pub fn frame_take(f: Frame, indices: List[u64]) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let count = frame_rows(f)
+            if list.len(indices) > MAX_ROWS {
+                return Error(LengthMismatch(list.len(indices), MAX_ROWS))
+            }
+            for i in indices {
+                if i >= count {
+                    return Error(BadRow(i, count))
+                }
+            }
+            let mut rows: List[u32] = list.with_capacity(list.len(indices))
+            if !list.is_empty(indices) {
+                let visible = live_rows(f)
+                for i in indices {
+                    list.push(mut rows, int.narrow(row_at(visible, i)))
+                }
+            }
+            Ok(gather_frame(f, Listed(take rows)))
+        },
+    ))
+}

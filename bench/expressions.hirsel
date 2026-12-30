@@ -1,0 +1,19 @@
+fn expressions_bench(q: String, f: dataframe.Frame) -> dataframe.Frame {
+    if q == "contains" {
+        let pred: dataframe.Expr = Contains(col("URL"), clone(string.as_bytes("google")))
+        let some = result.unwrap(dataframe.frame_filter(f, pred))
+        return whole(some, [("c", Count("URL"))])
+    }
+    if q == "lengths" {
+        let url = result.unwrap(dataframe.frame_column(f, "URL"))
+        let lengths = result.unwrap(dataframe.col_byte_len(url, "n"))
+        let sizes = result.unwrap(dataframe.frame_new([take lengths]))
+        return whole(sizes, [("total", Sum("n")), ("valid", CountValid("n"))])
+    }
+    let times = result.unwrap(dataframe.frame_column(f, "EventTime"))
+    let minutes = result.unwrap(dataframe.col_time_bin(times, "minute", Minute))
+    let buckets = result.unwrap(dataframe.frame_new([take minutes]))
+    let counts = result
+        .unwrap(dataframe.frame_group_by(buckets, ["minute"], [("c", Count("minute"))]))
+    result.unwrap(dataframe.frame_sort(counts, [("minute", false, NullsLast)]))
+}

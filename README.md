@@ -1,8 +1,9 @@
 # Hirsel dataframe
 
-`hirsel.ai/dataframe@1` holds typed columns in memory and filters, joins, groups and sorts them.
-It reads and writes Parquet through `hirsel.ai/parquet@3`. Everything runs on one thread of one
-host, and a frame has to fit in memory.
+`hirsel.ai/dataframe@1` filters, joins, groups and sorts typed columns. A frame fits in memory.
+For a larger dataset, stream batches through the same column operations, merge partial results
+or spill sorted runs to a scratch directory on the same host. The library reads and writes
+Parquet through [hirsel.ai/parquet@3](https://github.com/hirsel-lang/parquet).
 
 ```hirsel
 let large = dataframe.frame_filter(sales, Le(box.new(LitI64(2)), box.new(Col("units"))))?
@@ -12,6 +13,22 @@ dataframe.frame_sort(regions, [("total", true, NullsLast)])
 ```
 
 The [consumer example](examples/consumer/main.hirsel) is the whole program.
+
+## Choosing an operation
+
+| Need | Use | Memory that grows with the data |
+| --- | --- | --- |
+| Group a frame or combine batches in order | [GroupPartial and GroupFold](PARTIAL.md) | Keys, states and distinct values retained at each merge level |
+| Spread a resident group-by or join over cores | [parallel_group_by](PARTIAL.md) or [frame_join_parallel](JOIN.md) | Input, helper state and output frame |
+| Count keys, count distinct values, or rank groups under a sorting budget | [frequency_batch](FREQUENCIES.md) | Input batch, sort workspace, one current key and retained winners |
+| Stream sorted rows or inner-join results | [Ordered runs](ORDERED.md) | Input batch, sort workspace and caller-retained output |
+| Select the first K rows or compute a window | [Ranking and windows](RANK.md) | Selected rows for top K, ordered rows for windows |
+| Filter substrings, transform bytes or group by time | [Column expressions](EXPRESSIONS.md) | Visible rows or encoded entries |
+
+Each guide includes executable tests and a benchmark mode. The same [benchmark driver](bench/main.hirsel)
+accepts a Parquet input and a repeat count so a profile can cover several identical operations.
+For a scan, convert each projected row group with `from_parquet_group`. The Parquet scanner
+can prepare partials on several workers and deliver them in source order.
 
 ## Columns and frames
 
@@ -37,8 +54,9 @@ a filter hid. A frame has at most 4294967294 rows.
   and an integer `Sum` whose total does not fit its type.
 
 `frame_join` builds its table from the smaller frame. The result
-leaves out the right frame's keys. Every operation that allocates returns `Capacity` if the
-caller's memory bound refuses it, and changes nothing.
+leaves out the right frame's keys. A capacity failure during a frame transform leaves the original
+frame intact. Streaming sinks may already have consumed an earlier prefix. Check the
+operator-specific error before using an output.
 
 ## Parquet
 
@@ -53,15 +71,16 @@ was opened with `parquet_columns(f)`. After an error the writer may hold some of
 
 ## Authority
 
-The package needs `[Dir, Tasks]`. Only `read_parquet` reaches `Dir`, for the open file it is
-given. `Tasks` comes from `hirsel.ai/parquet`.
+The dependency binding permits `[Dir, Tasks, Cores]`. Grant a directory to open Parquet inputs
+and to supply scratch storage to the external operators. Callers explicitly pass `Tasks`
+and `Cores` to parallel operations. In-memory serial calls take no directory or helper handles.
 
 ## Verification
 
 ```sh
 hirsel fmt --check .
 hirsel check . --locked
-hirsel test . --all --frozen
+hirsel test . --frozen --grant Fs
 hirsel pack . --frozen --output dataframe.hpkg
 ```
 
@@ -70,7 +89,9 @@ one at a time, and with answers from DuckDB in `laws/fixtures`, next to the SQL 
 They cover masks past the last row, all encodings, join nulls and duplicates, float groups and
 order, Parquet round trips with projection and pushdown, and refused memory.
 
-## Benchmarks
+## Resident-frame benchmarks
+
+These measurements cover the six original resident operations before the streaming and parallel additions.
 
 One thread each on one core of an i9-13900 that was also running other work, 29 December 2026. DuckDB
 2.0.1 and Polars 2.2.0 ran from Python. Each engine loaded the same Snappy Parquet file into
@@ -102,7 +123,7 @@ Best query times are bold.
 | | | DuckDB | 37.2 | 524 | 284 |
 | | | Polars | 45.0 | 264 | 228 |
 
-Hirsel wins all six queries, from 1.1 times faster than Polars on `phrases` and `sums`
+In those runs Hirsel had the lowest median query time on all six, from 1.1 times faster than Polars on `phrases` and `sums`
 to 5.1 times on `models`, and uses less memory than either peer on all six. Its Parquet load is
 3.4 times faster than Polars on `models` and 1.1 to 1.8 times slower in wall time on the other five
 (using fewer user cycles than Polars on `models`, `inner` and `left`, and matching it within 2% on

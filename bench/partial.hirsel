@@ -1,0 +1,141 @@
+/// Split outside the measured region. A materialized input lets a profile isolate the
+/// aggregation kernels from Parquet decompression, disk and row selection.
+fn partial_batches(f: dataframe.Frame) -> List[dataframe.Frame] {
+    let n = dataframe.frame_rows(f)
+    let mut batches: List[dataframe.Frame] = list.new()
+    let mut at = 0u64
+    while at < n {
+        let end = order.min(n, at + 65536)
+        let mut rows: List[u64] = list.with_capacity(end - at)
+        for i in at .. end {
+            list.push(mut rows, i)
+        }
+        list.push(mut batches, result.unwrap(dataframe.frame_take(f, rows)))
+        at = end
+    }
+    if n == 0 {
+        list.push(mut batches, clone(f))
+    }
+    take batches
+}
+
+fn region_metrics() -> List[(String, dataframe.Agg)] {
+    [
+        ("rows", Count("UserID")),
+        ("ad", Sum("AdvEngineID")),
+        ("width", Sum("ResolutionWidth")),
+        ("known", CountValid("ResolutionWidth")),
+        ("users", CountDistinct("UserID")),
+    ]
+}
+
+fn partial_regions(batches: List[dataframe.Frame]) -> dataframe.Frame {
+    let keys: List[String] = ["RegionID"]
+    let metrics = region_metrics()
+    let first = result.unwrap(dataframe.partial_group_by(batches[0], keys, metrics))
+    let mut fold = result.unwrap(dataframe.group_fold(first))
+    for i in 1u64 .. list.len(batches) {
+        let batch = result.unwrap(dataframe.partial_group_by(batches[i], keys, metrics))
+        fold = result.unwrap(dataframe.push_groups(fold, batch))
+    }
+    let merged = result.unwrap(dataframe.folded_groups(fold))
+    sort_regions(result.unwrap(dataframe.finish_groups(merged)))
+}
+
+fn sort_regions(answer: dataframe.Frame) -> dataframe.Frame {
+    result
+        .unwrap(dataframe.frame_sort(
+        answer,
+        [("rows", true, NullsLast), ("RegionID", false, NullsLast)],
+    ))
+}
+
+/// With zero repeats, run once and emit every group for comparison against a reference.
+pub fn partial_bench(
+    d: Dir,
+    hits: String,
+    repeats: u64,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let start = host.mono_ns(clock)
+    let batches = partial_batches(load(
+        d,
+        hits,
+        ["RegionID", "AdvEngineID", "ResolutionWidth", "UserID"],
+    ))
+    let mut report = "load \(host.mono_ns(clock) - start)\n"
+    let mut last: Option[dataframe.Frame] = None
+    for _ in 0u64 .. order.max(repeats, 1) {
+        last = None
+        let now = host.mono_ns(clock)
+        last = Some(partial_regions(batches))
+        string.push(mut report, "query \(host.mono_ns(clock) - now)\n")
+    }
+    report_regions(out, take report, option.unwrap(take last), repeats)
+}
+
+/// Use the same block size and reduction tree at every worker count.
+pub fn parallel_group_bench(
+    tasks: Tasks,
+    pool: Cores,
+    d: Dir,
+    hits: String,
+    repeats: u64,
+    workers: u64,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let start = host.mono_ns(clock)
+    let f = load(d, hits, ["RegionID", "AdvEngineID", "ResolutionWidth", "UserID"])
+    let mut report = "load \(host.mono_ns(clock) - start)\n"
+    let plan = dataframe.group_plan(65536, 64, workers)
+    let mut last: Option[dataframe.Frame] = None
+    for _ in 0u64 .. order.max(repeats, 1) {
+        last = None
+        let now = host.mono_ns(clock)
+        let grouped = dataframe.parallel_group_by(
+            tasks,
+            pool,
+            f,
+            ["RegionID"],
+            region_metrics(),
+            plan,
+            134217728,
+        )
+            ?=> |_| "parallel group-by failed"
+        last = Some(sort_regions(grouped))
+        string.push(mut report, "query \(host.mono_ns(clock) - now)\n")
+    }
+    report_regions(out, take report, option.unwrap(take last), repeats)
+}
+
+fn report_regions(
+    out: Stdout,
+    take report: String,
+    f: dataframe.Frame,
+    repeats: u64,
+) -> Result[(), String] waits {
+    let mut report = take report
+    let n = dataframe.frame_rows(f)
+    string.push(mut report, "rows \(n)\n")
+    let mut columns: List[dataframe.Column] = list.new()
+    for name in dataframe.frame_names(f) {
+        list.push(mut columns, result.unwrap(dataframe.frame_column(f, name)))
+    }
+    let shown = if repeats == 0 {
+        n
+    } else {
+        order.min(10, n)
+    }
+    for i in 0u64 .. shown {
+        string.push(mut report, "|")
+        for c in columns {
+            show(dataframe.col_cell(c, i), mut report)
+            string.push(mut report, "|")
+        }
+        string.push(mut report, "\n")
+    }
+    stdout.write(out, report) ?=> |_| "output"
+    Ok(())
+}

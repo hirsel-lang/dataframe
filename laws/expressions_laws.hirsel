@@ -1,0 +1,322 @@
+// Contains, UTF-8 and date cases adapted from DuckDB. See EXPRESSIONS.md.
+
+fn expect_column(c: Column, expected: List[parquet.Cell]) -> Result[(), String] {
+    if col_len(c) != list.len(expected) {
+        return Error("\(col_name(c)) has \(col_len(c)) rows, expected \(list.len(expected))")
+    }
+    for i in 0u64 .. col_len(c) {
+        if !same_cell(col_cell(c, i), expected[i]) {
+            return Error("\(col_name(c)) differs at \(i)")
+        }
+    }
+    Ok(())
+}
+
+fn text_case(strings: List[String], flags: Bytes, how: u64) -> Column {
+    let mut offsets: List[u64] = [0]
+    let mut data: Bytes = list.new()
+    for s in strings {
+        list.append(mut data, string.as_bytes(s))
+        list.push(mut offsets, list.len(data))
+    }
+    let mask = Some(mask_from_byte_flags(flags))
+    encoded(result.unwrap(col_text("s", take offsets, take data, take mask)), how)
+}
+
+fn includes_text(s: String) -> Expr {
+    Contains(box.new(Col("s")), clone(string.as_bytes(s)))
+}
+
+@test
+fn expressions_contains_uses_bytes_and_three_valued_logic() -> Result[(), String] {
+    for how in 0u64 .. 4 {
+        let c = text_case(["hello world", "", "ignore"], [1, 1, 0], how)
+        let f = result.unwrap(frame_new([take c]))
+        let text = string.as_bytes("hello world")
+        for size in 1u64 .. 12 {
+            let mut prefix = clone(list.slice(text, 0, size))
+            let hit: Expr = Contains(box.new(Col("s")), clone(prefix))
+            holds(result.unwrap(frame_filter(f, hit)), ["s"], [[Chars("hello world")]])?
+            prefix[size - 1] = 97
+            let miss: Expr = Contains(box.new(Col("s")), take prefix)
+            holds(result.unwrap(frame_filter(f, miss)), ["s"], [])?
+        }
+        holds(
+            result.unwrap(frame_filter(f, includes_text(""))),
+            ["s"],
+            [[Chars("hello world")], [Chars("")]],
+        )?
+        let absent: Expr = Not(box.new(includes_text("world")))
+        holds(result.unwrap(frame_filter(f, absent)), ["s"], [[Chars("")]])?
+        let missing: Expr = IsNull(box.new(includes_text("")))
+        holds(result.unwrap(frame_filter(f, missing)), ["s"], [[Missing]])?
+
+        let words: List[String] = ["átomo", "olá mundo", "你好世界", "two ñ three ₡ four 🦆 end"]
+        let utf8 = text_case(words, [1, 1, 1, 1], how)
+        let lengths = result.unwrap(col_byte_len(utf8, "width"))
+        expect_column(lengths, [Signed(6), Signed(10), Signed(12), Signed(30)])?
+        let u = result.unwrap(frame_new([take utf8]))
+        let cases: List[
+            (String, List[u64]),
+        ] = [
+            ("á", [0, 1]),
+            ("olá mundo", [1]),
+            ("你好世界", [2]),
+            ("two ñ thr", [3]),
+            ("ñ", [3]),
+            ("₡ four 🦆 e", [3]),
+            ("🦆 end", [3]),
+            ("hello world", []),
+            ("Á", []),
+        ]
+        for (needle, hits) in cases {
+            let mut expected: List[Row] = list.new()
+            for h in hits {
+                list.push(mut expected, [Chars(clone(words[h]))])
+            }
+            holds(result.unwrap(frame_filter(u, includes_text(needle))), ["s"], expected)?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn expressions_bytes_mapping_and_conditionals_observe_only_live_values() -> Result[(), String] {
+    for how in 0u64 .. 4 {
+        let c = text_case(["x", "a", "a", "ignored", ""], [1, 1, 1, 0, 1], how)
+        let marker = 0xffu8
+        let mapped = result.unwrap(col_map_bytes(
+            c,
+            "binary",
+            scoped fn(x: Bytes) -> Bytes {
+                if x == string.as_bytes("ignored") {
+                    fail("called with masked bytes")
+                }
+                let mut raw = clone(x)
+                list.push(mut raw, 0)
+                list.push(mut raw, marker)
+                take raw
+            },
+        ))
+        if col_encoding(c) != col_encoding(mapped) || col_dtype(mapped) != Bytes {
+            return Error("mapping lost the encoding or type")
+        }
+        expect_column(
+            mapped,
+            [
+                Octets([120, 0, 255]),
+                Octets([97, 0, 255]),
+                Octets([97, 0, 255]),
+                Missing,
+                Octets([0, 255]),
+            ],
+        )?
+        expect_column(
+            result.unwrap(col_byte_len(mapped, "width")),
+            [Signed(3), Signed(3), Signed(3), Missing, Signed(2)],
+        )?
+        let f = result.unwrap(frame_new([take c, take mapped]))
+        let pred: Expr = Contains(box.new(Col("binary")), [97, 0, 255])
+        holds(result.unwrap(frame_filter(f, pred)), ["s"], [[Chars("a")], [Chars("a")]])?
+        let kept = result
+            .unwrap(frame_filter(
+            f,
+            Or(box.new(IsNull(box.new(Col("s")))), box.new(Not(box.new(includes_text("x"))))),
+        ))
+        let choice = result.unwrap(frame_when_bytes(kept, pred, "s", [255], "choice"))
+        expect_column(choice, [Octets([97]), Octets([97]), Octets([255]), Octets([255])])?
+        let selected_null = result
+            .unwrap(frame_when_bytes(kept, LitBool(true), "s", [255], "source"))
+        expect_column(selected_null, [Octets([97]), Octets([97]), Missing, Octets([])])?
+        let empty = result.unwrap(frame_filter(kept, LitBool(false)))
+        expect_column(result.unwrap(frame_when_bytes(empty, pred, "s", [], "empty")), [])?
+    }
+    let entries = text_case(["unused", "b"], [1, 1], 0)
+    let selected = result.unwrap(col_dict("k", [1, 1], take entries, None))
+    let used = result.unwrap(col_map_bytes(
+        selected,
+        "only",
+        scoped fn(x: Bytes) -> Bytes {
+            if x == string.as_bytes("unused") {
+                fail("called with an unreachable dictionary entry")
+            }
+            clone(x)
+        },
+    ))
+    expect_column(used, [Octets([98]), Octets([98])])
+}
+
+@test
+fn expressions_time_floors_signed_seconds_and_microseconds_in_utc() -> Result[(), String] {
+    for how in 0u64 .. 4 {
+        let flags: Bytes = [1, 1, 1, 1, 1, 1, 1, 1, 0]
+        let seconds = result
+            .unwrap(col_i64(
+            "epoch",
+            [697003382, 1660549975, -61, -60, -1, 0, 60, int.I64_MAX, int.I64_MIN],
+            Some(mask_from_byte_flags(flags)),
+        ))
+        let t = encoded(take seconds, how)
+        let minute = result.unwrap(col_time_bin(t, "minute", Minute))
+        if col_dtype(minute) != I64 || col_encoding(minute) != col_encoding(t) {
+            return Error("second bin changed physical type or encoding")
+        }
+        expect_column(
+            minute,
+            [
+                Signed(697003380),
+                Signed(1660549920),
+                Signed(-120),
+                Signed(-60),
+                Signed(-60),
+                Signed(0),
+                Signed(60),
+                Signed(9223372036854775800),
+                Missing,
+            ],
+        )?
+        expect_column(
+            result.unwrap(col_time_bin(t, "hour", Hour)),
+            [
+                Signed(697003200),
+                Signed(1660546800),
+                Signed(-3600),
+                Signed(-3600),
+                Signed(-3600),
+                Signed(0),
+                Signed(0),
+                Signed(9223372036854774000),
+                Missing,
+            ],
+        )?
+        expect_column(
+            result.unwrap(col_time_bin(t, "day", Day)),
+            [
+                Signed(696988800),
+                Signed(1660521600),
+                Signed(-86400),
+                Signed(-86400),
+                Signed(-86400),
+                Signed(0),
+                Signed(0),
+                Signed(9223372036854720000),
+                Missing,
+            ],
+        )?
+        expect_column(
+            result.unwrap(col_minute(t, "part")),
+            [
+                Signed(3),
+                Signed(52),
+                Signed(58),
+                Signed(59),
+                Signed(59),
+                Signed(0),
+                Signed(1),
+                Signed(30),
+                Missing,
+            ],
+        )?
+        let micros = column(
+            "micros",
+            Body(
+                dtype: Micros,
+                len: 9,
+                nulls: mask_from_byte_flags(flags),
+                data: I64s([
+                    697003382000001,
+                    1660549975999999,
+                    -60000001,
+                    -60000000,
+                    -1,
+                    0,
+                    60000000,
+                    int.I64_MAX,
+                    int.I64_MIN,
+                ]),
+            ),
+        )
+        let mt = encoded(take micros, how)
+        let micro_minute = result.unwrap(col_time_bin(mt, "micro_minute", Minute))
+        if col_dtype(micro_minute) != Micros || col_encoding(micro_minute) != col_encoding(mt) {
+            return Error("microsecond bin changed physical type or encoding")
+        }
+        expect_column(
+            micro_minute,
+            [
+                Signed(697003380000000),
+                Signed(1660549920000000),
+                Signed(-120000000),
+                Signed(-60000000),
+                Signed(-60000000),
+                Signed(0),
+                Signed(60000000),
+                Signed(9223372036800000000),
+                Missing,
+            ],
+        )?
+        expect_column(
+            result.unwrap(col_minute(mt, "micro_part")),
+            [
+                Signed(3),
+                Signed(52),
+                Signed(58),
+                Signed(59),
+                Signed(59),
+                Signed(0),
+                Signed(1),
+                Signed(0),
+                Missing,
+            ],
+        )?
+        let extreme = encoded(result.unwrap(col_i64("extreme", [int.I64_MIN], None)), how)
+        expect_column(result.unwrap(col_minute(extreme, "part")), [Signed(29)])?
+        for unit in [Minute, Hour, Day] {
+            let Error(SumOverflow(name)) = col_time_bin(extreme, "overflow", unit) else {
+                return Error("out-of-range bin did not report overflow")
+            }
+            if name != "extreme" {
+                return Error("overflow named the incorrect input")
+            }
+        }
+    }
+    let entries = result.unwrap(col_i64("entries", [int.I64_MIN, 3601], None))
+    let few = result.unwrap(col_dict("k", [1, 1], take entries, None))
+    expect_column(result.unwrap(col_time_bin(few, "hour", Hour)), [Signed(3600), Signed(3600)])
+}
+
+@test
+fn expressions_type_and_capacity_refusals_leave_the_input_unchanged() -> Result[(), String] {
+    let c = result.unwrap(col_i64("seconds", list.filled(4096, -61i64), None))
+    let f = result.unwrap(frame_new([share_column(c)]))
+    let Error(TypeMismatch(Text, I64)) = col_byte_len(c, "wrong") else {
+        return Error("byte length accepted an integer")
+    }
+    let Error(
+        TypeMismatch(Text, I64),
+    ) = frame_filter(f, Contains(box.new(Col("seconds")), [])) else {
+        return Error("substring search accepted an integer")
+    }
+    let s = text_case(["clock"], [1], 0)
+    let Error(TypeMismatch(I64, Text)) = col_time_bin(s, "minute", Minute) else {
+        return Error("time bin accepted text")
+    }
+    let r = result.unwrap(
+        bound bytes 8192 {
+            col_time_bin(c, "minute", Minute)
+        },
+    )
+    let Error(Capacity(_)) = r else {
+        return Error("a bounded time bin did not report Capacity")
+    }
+    let full = result.unwrap(col_time_bin(c, "minute", Minute))
+    if col_len(full) != 4096 || col_len(c) != 4096 {
+        return Error("incomplete result after memory refusal")
+    }
+    for i in 0u64 .. 4096 {
+        if !same_cell(col_cell(full, i), Signed(-120)) || !same_cell(col_cell(c, i), Signed(-61)) {
+            return Error("wrong value after memory refusal")
+        }
+    }
+    Ok(())
+}

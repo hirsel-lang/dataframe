@@ -136,7 +136,7 @@ fn inner_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
             let mut last = 0u64
             for i in lo .. hi {
                 let row = row_at(rows, i)
-                if i == lo || row < last {
+                if i == lo || row < last || row - last > 64 {
                     run = run_of(ends, row)
                 } else {
                     while ends[run] <= row {
@@ -257,14 +257,14 @@ fn load_source(src: Source, rows: Rows, lo: u64, hi: u64, mut w: List[u64], mut 
     }
 }
 
-type Slot: plain {
+type Slot: plain + cross {
     word: u64,
     id: u32,
 }
 
 const EMPTY: Slot = Slot(word: 0, id: NONE)
 
-type StrSlot: plain {
+type StrSlot: plain + cross {
     hash32: u32,
     id: u32,
 }
@@ -275,13 +275,13 @@ const EMPTY_STR: StrSlot = StrSlot(hash32: 0, id: NONE)
 /// `low`. `Hashed` slots hold the value. `Strings` slots hold a 32-bit hash and group id, with
 /// representative rows stored in `reps`. `Inner(index, ids)` looks a value up among distinct
 /// entries first.
-type Table =
+type Table: shareable + cross =
     Direct(u64, List[u32])
     | Hashed(List[Slot])
     | Strings(List[StrSlot], List[u32], Shared[Body])
-    | Inner(Box[Index], List[u32])
+    | Inner(Shared[Index], List[u32])
 
-type Index {
+type Index: shareable + cross {
     table: Table,
     count: u64,
     /// The id of null, or `NONE` where null equals nothing.
@@ -407,10 +407,14 @@ fn grown_strings(slots: List[StrSlot]) -> List[StrSlot] {
     take next
 }
 
+fn direct_limit(n: u64) -> u64 noalloc {
+    order.max(n * 4, order.min(n * 16, 1 << 24)) + BLOCK
+}
+
 /// The direct table that covers every known word, if it takes about the memory of a hashed one.
 fn direct_table(src: Source, rows: Rows) -> Option[Table] {
     let n = row_total(rows)
-    let widest = order.max(n * 4, order.min(n * 16, 1 << 24)) + BLOCK
+    let widest = direct_limit(n)
     let (low, high) = match src {
         Pairs(firsts, _, count) => {
             let mut most = 0u64
@@ -514,7 +518,7 @@ fn factorize_i64_direct(xs: List[i64], rows: Rows) -> Option[Keys] {
     let (lo, hi) = i64_bounds(xs, rows)
     let base = bits_of(lo)
     let span = int.wrapping_sub(bits_of(hi), base)
-    let widest = order.max(n * 4, order.min(n * 16, 1 << 24)) + BLOCK
+    let widest = direct_limit(n)
     if span > widest {
         return None
     }
@@ -617,12 +621,14 @@ fn probe_direct_i64_chunk_mask(
     cnt
 }
 
-/// Returns `(row_numbers, matched_ids)` for live rows of `live` whose `i64` key hits `by_value`.
-fn probe_direct_i64_mask(
+/// Match rows in [begin, end). Boundaries are aligned to mask words except at the end of the frame.
+fn probe_direct_i64_range(
     xs: List[i64],
     live: NullMask,
     base: u64,
     by_value: List[u32],
+    begin: u64,
+    end: u64,
 ) -> (List[u32], List[u32]) {
     let n = live.len - live.nulls
     let chunk = order.min(n, BLOCK)
@@ -631,9 +637,9 @@ fn probe_direct_i64_mask(
     let mut buf_rows: List[u32] = list.filled(BLOCK, 0u32)
     let mut buf_ids: List[u32] = list.filled(BLOCK, 0u32)
     if live.nulls == 0 {
-        let mut lo = 0u64
-        while lo < live.len {
-            let hi = order.min(lo + BLOCK, live.len)
+        let mut lo = begin
+        while lo < end {
+            let hi = order.min(lo + BLOCK, end)
             let cnt = probe_direct_i64_chunk_all(
                 xs,
                 lo,
@@ -651,9 +657,9 @@ fn probe_direct_i64_mask(
         }
         return (take hit_rows, take hit_ids)
     }
-    let total_words = list.len(live.words)
+    let total_words = word_count(end)
     let words_per_chunk = BLOCK / 64
-    let mut w_lo = 0u64
+    let mut w_lo = begin / 64
     while w_lo < total_words {
         let w_hi = order.min(w_lo + words_per_chunk, total_words)
         let cnt = probe_direct_i64_chunk_mask(
@@ -675,11 +681,29 @@ fn probe_direct_i64_mask(
     (take hit_rows, take hit_ids)
 }
 
+/// A short selection may reference a large shared dictionary or run table.
+/// Keep the original value order, including repeated positions. Invalid codes
+/// are materialized as nulls before any listed source can index them.
+fn sparse_entries(b: Body, inner: Shared[Body], rows: Rows) -> Option[(Shared[Body], Rows)] {
+    let n = row_total(rows)
+    if n * 2 >= inner.len {
+        return None
+    }
+    let selected = inner_rows(b, rows, 0, n)
+    if std.list.contains(selected, NONE) {
+        return Some((shared.new(gather(inner, selected)), All(n)))
+    }
+    Some((shared.share(inner), Listed(take selected)))
+}
+
 /// Gives every visited row the id of its value. Null rows share one id if `group_nulls`, and
 /// get `NONE` otherwise.
 fn factorize(b: Shared[Body], rows: Rows, eq: Equality, group_nulls: bool) -> Keys {
     match b.data {
         Coded(_, inner) | Runs(_, inner) => {
+            if let Some((take source, take selected)) = sparse_entries(b, inner, rows) {
+                return factorize(source, selected, eq, group_nulls)
+            }
             let entries = factorize(inner, All(inner.len), eq, group_nulls)
             through_entries(b, rows, take entries, group_nulls)
         },
@@ -743,7 +767,7 @@ fn through_entries(b: Body, rows: Rows, take entries: Keys, group_nulls: bool) -
     let Keys(index: take inner, ..) = take entries
     Keys(
         index: Index(
-            table: Inner(box.new(take inner), take renamed),
+            table: Inner(shared.new(take inner), take renamed),
             count: int.widen(count),
             null_id,
         ),
@@ -997,6 +1021,9 @@ fn factorize_strings(b: Shared[Body], rows: Rows, group_nulls: bool) -> Keys {
 fn find_values(index: Index, b: Shared[Body], rows: Rows) -> List[u32] {
     match b.data {
         Coded(_, inner) | Runs(_, inner) => {
+            if let Some((take source, take selected)) = sparse_entries(b, inner, rows) {
+                return find_values(index, source, selected)
+            }
             let entries = find_values(index, inner, All(inner.len))
             let n = row_total(rows)
             let mut ids: List[u32] = list.with_capacity(n)

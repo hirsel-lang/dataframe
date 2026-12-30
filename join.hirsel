@@ -1,5 +1,5 @@
 /// `Semi` keeps the left rows that have a match and `Anti` the ones that have none.
-pub type JoinKind: key = Inner | Left | Semi | Anti
+pub type JoinKind: key + cross = Inner | Left | Semi | Anti
 
 /// The rows of one side by key id: those of `id` are `rows[starts[id] .. starts[id + 1]]`. With
 /// no `starts` each id has the one row `rows[id]`.
@@ -53,34 +53,6 @@ fn group_matches(
     Matches(take starts, rows: take placed)
 }
 
-fn group_matched_pairs(hit_ids: List[u32], hit_rows: List[u32], count: u64) -> Matches {
-    let total = list.len(hit_ids)
-    let mut starts: List[u32] = list.filled(count + 1, 0u32)
-    for id in hit_ids {
-        starts[int.widen(id)] = starts[int.widen(id)] + 1
-    }
-    let mut next = 0u32
-    for i in 0u64 .. count + 1 {
-        let size = starts[i]
-        starts[i] = next
-        next += size
-    }
-    let mut placed: List[u32] = list.filled(total, 0u32)
-    for i in 0u64 .. total {
-        let id: u64 = int.widen(hit_ids[i])
-        let at: u64 = int.widen(starts[id])
-        placed[at] = hit_rows[i]
-        starts[id] = starts[id] + 1
-    }
-    let mut i = count
-    while i > 0 {
-        starts[i] = starts[i - 1]
-        i -= 1
-    }
-    starts[0] = 0
-    Matches(take starts, rows: take placed)
-}
-
 fn join_output(
     left: Frame,
     right: Frame,
@@ -114,63 +86,53 @@ fn join_output(
     frame_new(take cols)
 }
 
-fn fill_joined_rows(
-    lids: List[u32],
-    lrows: Rows,
-    starts: List[u32],
-    mrows: List[u32],
-    unique: bool,
+fn add_join_row(
+    row: u32,
+    id: u32,
+    m: Matches,
     keep_unmatched: bool,
+    at: u64,
     mut from_left: List[u32],
     mut from_right: List[u32],
-) noalloc {
-    let n = list.len(lids)
-    let mut out = 0u64
-    let mut i = 0u64
-    while i < n {
-        let row = row_at(lrows, i)
-        let id = lids[i]
-        if id == NONE {
-            if keep_unmatched {
-                from_left[out] = int.narrow(row)
-                from_right[out] = NONE
-                out += 1
-            }
-        } else if unique {
-            from_left[out] = int.narrow(row)
-            from_right[out] = mrows[int.widen(id)]
-            out += 1
-        } else {
-            let idx: u64 = int.widen(id)
-            let first: u64 = int.widen(starts[idx])
-            let end: u64 = int.widen(starts[idx + 1])
-            if first == end {
-                if keep_unmatched {
-                    from_left[out] = int.narrow(row)
-                    from_right[out] = NONE
-                    out += 1
-                }
-            } else {
-                let mut k = first
-                while k < end {
-                    from_left[out] = int.narrow(row)
-                    from_right[out] = mrows[k]
-                    out += 1
-                    k += 1
-                }
-            }
+) -> u64 noalloc {
+    if id != NONE {
+        let i: u64 = int.widen(id)
+        if list.is_empty(m.starts) {
+            from_left[at] = row
+            from_right[at] = m.rows[i]
+            return at + 1
         }
-        i += 1
+        let mut start: u64 = int.widen(m.starts[i])
+        let end: u64 = int.widen(m.starts[i + 1])
+        if start < end {
+            let mut k = at
+            while start < end {
+                from_left[k] = row
+                from_right[k] = m.rows[start]
+                k += 1
+                start += 1
+            }
+            return k
+        }
     }
+    if keep_unmatched {
+        from_left[at] = row
+        from_right[at] = NONE
+        return at + 1
+    }
+    at
 }
 
-fn emit_joined_rows(
-    lids: List[u32],
-    lrows: Rows,
-    matches: Matches,
-    kind: JoinKind,
-) -> Result[(List[u32], List[u32]), Fault] {
+fn joined_size(lids: List[u32], matches: Matches, kind: JoinKind) -> u64 noalloc {
     let mut total = 0u64
+    if kind == Semi || kind == Anti {
+        for id in lids {
+            if (id != NONE) == (kind == Semi) {
+                total += 1
+            }
+        }
+        return total
+    }
     let keep_unmatched = kind == Left
     let unique = list.is_empty(matches.starts)
     if unique {
@@ -194,22 +156,58 @@ fn emit_joined_rows(
             }
         }
     }
-    if total > MAX_ROWS {
-        return Error(LengthMismatch(total, MAX_ROWS))
+
+    total
+}
+
+fn matching_frame(left: Frame, take words: List[u64]) -> Frame {
+    let mut cols: List[Column] = list.with_capacity(list.len(left.cols))
+    for c in left.cols {
+        list.push(mut cols, share_column(c))
+    }
+    let live = mask_from_words(take words, left.live.len)
+    Frame(cols: take cols, live: shared.new(take live))
+}
+
+fn emit_joined_rows(
+    left: Frame,
+    right: Frame,
+    rs: List[u64],
+    lids: List[u32],
+    lrows: Rows,
+    matches: Matches,
+    kind: JoinKind,
+    limit: u64,
+) -> Result[Frame, Fault] {
+    let total = joined_size(lids, matches, kind)
+    if total > limit {
+        return Error(LengthMismatch(total, limit))
+    }
+    if kind == Semi || kind == Anti {
+        let mut words: List[u64] = list.filled(word_count(left.live.len), 0u64)
+        for i in 0u64 .. list.len(lids) {
+            if (lids[i] != NONE) == (kind == Semi) {
+                let row = row_at(lrows, i)
+                words[row / 64] = words[row / 64] | (1 << (row % 64))
+            }
+        }
+        return Ok(matching_frame(left, take words))
     }
     let mut from_left: List[u32] = list.filled(total, 0u32)
     let mut from_right: List[u32] = list.filled(total, 0u32)
-    fill_joined_rows(
-        lids,
-        lrows,
-        matches.starts,
-        matches.rows,
-        unique,
-        keep_unmatched,
-        mut from_left,
-        mut from_right,
-    )
-    Ok((take from_left, take from_right))
+    let mut at = 0u64
+    for i in 0u64 .. list.len(lids) {
+        at = add_join_row(
+            int.narrow(row_at(lrows, i)),
+            lids[i],
+            matches,
+            kind == Left,
+            at,
+            mut from_left,
+            mut from_right,
+        )
+    }
+    join_output(left, right, rs, take from_left, take from_right, kind == Inner)
 }
 
 fn fill_matched_inner(
@@ -253,6 +251,7 @@ fn emit_matched_inner(
     hit_lrows: List[u32],
     hit_ids: List[u32],
     matches: Matches,
+    limit: u64,
 ) -> Result[(List[u32], List[u32]), Fault] {
     let unique = list.is_empty(matches.starts)
     let mut total = 0u64
@@ -264,8 +263,8 @@ fn emit_matched_inner(
             total += int.widen(matches.starts[idx + 1] - matches.starts[idx])
         }
     }
-    if total > MAX_ROWS {
-        return Error(LengthMismatch(total, MAX_ROWS))
+    if total > limit {
+        return Error(LengthMismatch(total, limit))
     }
     let mut from_left: List[u32] = list.filled(total, 0u32)
     let mut from_right: List[u32] = list.filled(total, 0u32)
@@ -281,6 +280,263 @@ fn emit_matched_inner(
     Ok((take from_left, take from_right))
 }
 
+type JoinKeys {
+    left: List[Shared[Body]],
+    right: List[Shared[Body]],
+    omitted: List[u64],
+}
+
+fn join_keys(left: Frame, right: Frame, on: List[(String, String)]) -> Result[JoinKeys, Fault] {
+    if list.is_empty(on) {
+        return Error(LengthMismatch(0, 1))
+    }
+    let mut ls: List[Shared[Body]] = list.with_capacity(list.len(on))
+    let mut rs: List[Shared[Body]] = list.with_capacity(list.len(on))
+    let mut omitted: List[u64] = list.with_capacity(list.len(on))
+    for i in 0u64 .. list.len(on) {
+        let l = column_index(left, on[i].0)?
+        let r = column_index(right, on[i].1)?
+        let (t, u) = (left.cols[l].body.dtype, right.cols[r].body.dtype)
+        if family(t) != family(u) {
+            return Error(TypeMismatch(t, u))
+        }
+        list.push(mut ls, shared.share(left.cols[l].body))
+        list.push(mut rs, shared.share(right.cols[r].body))
+        list.push(mut omitted, r)
+    }
+    Ok(JoinKeys(left: take ls, right: take rs, omitted: take omitted))
+}
+
+fn presence_ids(source_ids: List[u32], hits: List[u32], count: u64) -> List[u32] {
+    let mut lids: List[u32] = list.with_capacity(list.len(source_ids))
+    let mut matched: List[bool] = list.filled(count, false)
+    for id in hits {
+        if id != NONE {
+            matched[int.widen(id)] = true
+        }
+    }
+    for id in source_ids {
+        list.push(
+            mut lids,
+            if id != NONE && matched[int.widen(id)] {
+                id
+            } else {
+                NONE
+            },
+        )
+    }
+    take lids
+}
+
+/// The first lookup assigns key ids. Each subsequent lookup refines the id
+/// using the table of (previous id, this column's id) pairs.
+type JoinRefinement: shareable + cross {
+    column: Shared[Body],
+    index: Index,
+    pairs: Table,
+}
+
+type JoinLookup: shareable + cross {
+    column: Shared[Body],
+    index: Index,
+    tail: Option[Shared[PartLink[JoinRefinement]]],
+}
+
+type JoinSide = BuildLeft(Rows, List[u32], u64) | BuildRight(Matches)
+
+type JoinBuild {
+    side: JoinSide,
+    lookup: Shared[JoinLookup],
+    sparse: bool,
+}
+
+fn prepare_join(
+    build: List[Shared[Body]],
+    probe: List[Shared[Body]],
+    take builds: Rows,
+    build_left: bool,
+    kind: JoinKind,
+) -> JoinBuild {
+    let Keys(
+        index: take first_index,
+        ids: take first_ids,
+        firsts: take first_rows,
+    ) = factorize(build[0], builds, Keyed, false)
+    let sparse = list.len(build) == 1
+        && (build_left || kind == Inner)
+        && probe[0].nulls.nulls == 0
+        && (
+            if let (Direct(..), I64s(..)) = (view first_index.table, view probe[0].data) {
+                true
+            } else {
+                false
+            }
+        )
+    let mut count = first_index.count
+    let mut ids = take first_ids
+    let mut firsts = take first_rows
+    let mut terms: List[JoinRefinement] = []
+    for k in 1u64 .. list.len(build) {
+        let Keys(index: take index, ids: take more, ..) = factorize(build[k], builds, Keyed, false)
+        let Keys(
+            index: Index(table: take pairs, count: n, ..),
+            ids: take combined,
+            firsts: take rows,
+        ) = factorize_words(Pairs(take ids, take more, index.count), All(row_total(builds)), false)
+        ids = take combined
+        firsts = take rows
+        count = n
+        list.push(
+            mut terms,
+            JoinRefinement(column: shared.share(probe[k]), index: take index, pairs: take pairs),
+        )
+    }
+    let lookup = shared
+        .new(JoinLookup(
+        column: shared.share(probe[0]),
+        index: take first_index,
+        tail: links(take terms),
+    ))
+    let side = if build_left {
+        BuildLeft(take builds, take ids, count)
+    } else if kind == Semi || kind == Anti {
+        BuildRight(Matches(starts: [], rows: []))
+    } else if count == row_total(builds) {
+        let rows = match take builds {
+            Listed(take rows) => take rows,
+            All(_) => take firsts,
+        }
+        BuildRight(Matches(starts: [], rows: take rows))
+    } else {
+        BuildRight(group_matches(ids, Some(take firsts), count, builds))
+    }
+    JoinBuild(side: take side, lookup: take lookup, sparse)
+}
+
+fn start_join(left: Frame, right: Frame, k: JoinKeys, kind: JoinKind) -> JoinBuild {
+    if frame_rows(left) < frame_rows(right) {
+        prepare_join(k.left, k.right, live_rows(left), true, kind)
+    } else {
+        prepare_join(k.right, k.left, live_rows(right), false, kind)
+    }
+}
+
+fn probe_join(lookup: JoinLookup, probes: Rows) -> List[u32] {
+    let mut ids = find_values(lookup.index, lookup.column, probes)
+    let mut at = view lookup.tail
+    while let Some(node) = at {
+        let term = view node.head
+        let found = find_values(term.index, term.column, probes)
+        ids = find_words(
+            term.pairs,
+            Pairs(take ids, take found, term.index.count),
+            All(row_total(probes)),
+        )
+        at = view node.tail
+    }
+    take ids
+}
+
+fn probe_join_hits(
+    lookup: JoinLookup,
+    live: NullMask,
+    begin: u64,
+    end: u64,
+) -> (List[u32], List[u32]) {
+    let (
+        Direct(low, by_value),
+        I64s(xs),
+    ) = (view lookup.index.table, view lookup.column.data) else {
+        fail("missing direct index")
+    }
+    probe_direct_i64_range(xs, live, low ^ SIGN, by_value, begin, end)
+}
+
+fn finish_join(
+    left: Frame,
+    right: Frame,
+    omitted: List[u64],
+    side: JoinSide,
+    sparse: bool,
+    probes: Rows,
+    hits: List[u32],
+    kind: JoinKind,
+    limit: u64,
+) -> Result[Frame, Fault] {
+    match side {
+        BuildLeft(builds, built, count) => {
+            if kind == Semi || kind == Anti {
+                let lids = presence_ids(built, hits, count)
+                return emit_joined_rows(
+                    left,
+                    right,
+                    omitted,
+                    lids,
+                    builds,
+                    Matches(starts: [], rows: []),
+                    kind,
+                    limit,
+                )
+            }
+            let matches = group_matches(hits, None, count, probes)
+            emit_joined_rows(left, right, omitted, built, builds, matches, kind, limit)
+        },
+        BuildRight(matches) => {
+            if sparse {
+                let Listed(hit_rows) = probes else {
+                    fail("missing hit rows")
+                }
+                let (
+                    take from_left,
+                    take from_right,
+                ) = emit_matched_inner(hit_rows, hits, matches, limit)?
+                return join_output(left, right, omitted, take from_left, take from_right, true)
+            }
+            emit_joined_rows(left, right, omitted, hits, probes, matches, kind, limit)
+        },
+    }
+}
+
+fn join_frames_bounded(
+    left: Frame,
+    right: Frame,
+    k: JoinKeys,
+    kind: JoinKind,
+    limit: u64,
+) -> Result[Frame, Fault] {
+    let build = start_join(left, right, k, kind)
+    let probe = if let BuildLeft(..) = view build.side {
+        view right
+    } else {
+        view left
+    }
+    let (take rows, take ids) = if build.sparse {
+        let (take rs, take hits) = probe_join_hits(build.lookup, probe.live, 0, probe.live.len)
+        (Listed(take rs), take hits)
+    } else {
+        let rows = live_rows(probe)
+        let hits = probe_join(build.lookup, rows)
+        (take rows, take hits)
+    }
+    let JoinBuild(side: take side, sparse, ..) = take build
+    finish_join(left, right, k.omitted, side, sparse, rows, ids, kind, limit)
+}
+
+fn frame_join_limit(
+    left: Frame,
+    right: Frame,
+    on: List[(String, String)],
+    kind: JoinKind,
+    limit: u64,
+) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let k = join_keys(left, right, on)?
+            join_frames_bounded(left, right, k, kind, limit)
+        },
+    ))
+}
+
 /// Joins on the equal column pairs `(left, right)`, of which there must be at least one. A null
 /// key matches nothing, floats match as they group, and columns of different types match if a
 /// filter could compare them. `Inner` and `Left` give the left columns and then the right ones
@@ -293,188 +549,5 @@ pub fn frame_join(
     on: List[(String, String)],
     kind: JoinKind,
 ) -> Result[Frame, Fault] {
-    settle(isolate(
-        fn() -> Result[Frame, Fault] {
-            if list.is_empty(on) {
-                return Error(LengthMismatch(0, 1))
-            }
-            let mut ls: List[u64] = list.new()
-            let mut rs: List[u64] = list.new()
-            for i in 0u64 .. list.len(on) {
-                let l = column_index(left, on[i].0)?
-                let r = column_index(right, on[i].1)?
-                let (t, u) = (left.cols[l].body.dtype, right.cols[r].body.dtype)
-                if family(t) != family(u) {
-                    return Error(TypeMismatch(t, u))
-                }
-                list.push(mut ls, l)
-                list.push(mut rs, r)
-            }
-            if frame_rows(left) < frame_rows(right) {
-                let lrows = live_rows(left)
-                let mut keys = factorize(left.cols[ls[0]].body, lrows, Keyed, false)
-                if list.len(on) == 1 {
-                    let rbody = view right.cols[rs[0]].body
-                    if rbody.nulls.nulls == 0 {
-                        if let (
-                            Direct(low, by_value),
-                            I64s(xs),
-                        ) = (view keys.index.table, view rbody.data) {
-                            let (
-                                hit_rrows,
-                                hit_ids,
-                            ) = probe_direct_i64_mask(xs, right.live, low ^ SIGN, by_value)
-                            let Keys(index: index, ids: take lids, ..) = take keys
-                            if kind == Semi || kind == Anti {
-                                let mut matched: List[bool] = list.filled(index.count, false)
-                                for id in hit_ids {
-                                    matched[int.widen(id)] = true
-                                }
-                                let mut words: List[
-                                    u64,
-                                ] = list.filled(word_count(left.live.len), 0u64)
-                                for i in 0u64 .. list.len(lids) {
-                                    let id = lids[i]
-                                    let hit = id != NONE && matched[int.widen(id)]
-                                    if hit == (kind == Semi) {
-                                        let row = row_at(lrows, i)
-                                        words[row / 64] = words[row / 64] | (1 << (row % 64))
-                                    }
-                                }
-                                let mut cols: List[Column] = list.new()
-                                for c in left.cols {
-                                    list.push(mut cols, share_column(c))
-                                }
-                                let live = mask_from_words(take words, left.live.len)
-                                return Ok(Frame(cols: take cols, live: shared.new(take live)))
-                            }
-                            let matches = group_matched_pairs(hit_ids, hit_rrows, index.count)
-                            let (
-                                take from_left,
-                                take from_right,
-                            ) = emit_joined_rows(lids, lrows, matches, kind)?
-                            return join_output(
-                                left,
-                                right,
-                                rs,
-                                take from_left,
-                                take from_right,
-                                kind == Inner,
-                            )
-                        }
-                    }
-                }
-                let rrows = live_rows(right)
-                let mut rids = find_values(keys.index, right.cols[rs[0]].body, rrows)
-                for k in 1u64 .. list.len(on) {
-                    let more = factorize(left.cols[ls[k]].body, lrows, Keyed, false)
-                    let found = find_values(more.index, right.cols[rs[k]].body, rrows)
-                    let count = more.index.count
-                    let Keys(ids: take first, ..) = take keys
-                    let Keys(ids: take second, ..) = take more
-                    keys = factorize_words(
-                        Pairs(take first, take second, count),
-                        All(row_total(lrows)),
-                        false,
-                    )
-                    rids = find_words(
-                        keys.index.table,
-                        Pairs(take rids, take found, count),
-                        All(row_total(rrows)),
-                    )
-                }
-                let Keys(index: index, ids: take lids, ..) = take keys
-                if kind == Semi || kind == Anti {
-                    let mut matched: List[bool] = list.filled(index.count, false)
-                    for id in rids {
-                        if id != NONE {
-                            matched[int.widen(id)] = true
-                        }
-                    }
-                    let mut words: List[u64] = list.filled(word_count(left.live.len), 0u64)
-                    for i in 0u64 .. list.len(lids) {
-                        let id = lids[i]
-                        let hit = id != NONE && matched[int.widen(id)]
-                        if hit == (kind == Semi) {
-                            let row = row_at(lrows, i)
-                            words[row / 64] = words[row / 64] | (1 << (row % 64))
-                        }
-                    }
-                    let mut cols: List[Column] = list.new()
-                    for c in left.cols {
-                        list.push(mut cols, share_column(c))
-                    }
-                    let live = mask_from_words(take words, left.live.len)
-                    return Ok(Frame(cols: take cols, live: shared.new(take live)))
-                }
-                let matches = group_matches(rids, None, index.count, rrows)
-                let (
-                    take from_left,
-                    take from_right,
-                ) = emit_joined_rows(lids, lrows, matches, kind)?
-                return join_output(left, right, rs, take from_left, take from_right, kind == Inner)
-            }
-            let rrows = live_rows(right)
-            let mut keys = factorize(right.cols[rs[0]].body, rrows, Keyed, false)
-            if list.len(on) == 1 && kind == Inner {
-                let lbody = view left.cols[ls[0]].body
-                if lbody.nulls.nulls == 0 {
-                    if let (
-                        Direct(low, by_value),
-                        I64s(xs),
-                    ) = (view keys.index.table, view lbody.data) {
-                        let (
-                            hit_lrows,
-                            hit_ids,
-                        ) = probe_direct_i64_mask(xs, left.live, low ^ SIGN, by_value)
-                        let Keys(index: index, ids: take rids, firsts: take firsts) = take keys
-                        let matches = group_matches(rids, Some(take firsts), index.count, rrows)
-                        let (
-                            take from_left,
-                            take from_right,
-                        ) = emit_matched_inner(hit_lrows, hit_ids, matches)?
-                        return join_output(left, right, rs, take from_left, take from_right, true)
-                    }
-                }
-            }
-            let lrows = live_rows(left)
-            let mut ids = find_values(keys.index, left.cols[ls[0]].body, lrows)
-            for k in 1u64 .. list.len(on) {
-                let more = factorize(right.cols[rs[k]].body, rrows, Keyed, false)
-                let found = find_values(more.index, left.cols[ls[k]].body, lrows)
-                let count = more.index.count
-                let Keys(ids: take first, ..) = take keys
-                let Keys(ids: take second, ..) = take more
-                keys = factorize_words(
-                    Pairs(take first, take second, count),
-                    All(row_total(rrows)),
-                    false,
-                )
-                ids = find_words(
-                    keys.index.table,
-                    Pairs(take ids, take found, count),
-                    All(row_total(lrows)),
-                )
-            }
-            if kind == Semi || kind == Anti {
-                let mut words: List[u64] = list.filled(word_count(left.live.len), 0u64)
-                for i in 0u64 .. list.len(ids) {
-                    if (ids[i] != NONE) == (kind == Semi) {
-                        let row = row_at(lrows, i)
-                        words[row / 64] = words[row / 64] | (1 << (row % 64))
-                    }
-                }
-                let mut cols: List[Column] = list.new()
-                for c in left.cols {
-                    list.push(mut cols, share_column(c))
-                }
-                let live = mask_from_words(take words, left.live.len)
-                return Ok(Frame(cols: take cols, live: shared.new(take live)))
-            }
-            let Keys(index: index, ids: take rids, firsts: take firsts) = take keys
-            let matches = group_matches(rids, Some(take firsts), index.count, rrows)
-            let (take from_left, take from_right) = emit_joined_rows(ids, lrows, matches, kind)?
-            join_output(left, right, rs, take from_left, take from_right, kind == Inner)
-        },
-    ))
+    frame_join_limit(left, right, on, kind, MAX_ROWS)
 }

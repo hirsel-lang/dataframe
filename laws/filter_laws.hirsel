@@ -68,6 +68,9 @@ fn test_expr(mut s: std.prop.Source, depth: u64) -> Expr {
         } else {
             LitText(clone(words[w]))
         }
+        if std.prop.weighted(mut s, 1, 3) {
+            return Contains(box.new(Col("s")), clone(string.as_bytes(words[w % 4])))
+        }
         return comparison(mut s, Col("s"), take b)
     }
     if k == 3 {
@@ -111,6 +114,11 @@ fn row_value(e: Expr, row: Row, mut over: bool) -> parquet.Cell {
         LitBool(x) => Flag(x),
         LitText(x) => Chars(clone(x)),
         LitNull => Missing,
+        Contains(a, needle) => match row_value(a, row, mut over) {
+            Chars(text) => Flag(has_slice(string.as_bytes(text), needle)),
+            Octets(raw) => Flag(has_slice(raw, needle)),
+            Missing | Signed(_) | Unsigned(_) | Real(_) | Flag(_) => Missing,
+        },
         Eq(a, b) => row_order(a, b, row, mut over, true, false),
         Lt(a, b) => row_order(a, b, row, mut over, false, true),
         Le(a, b) => row_order(a, b, row, mut over, true, true),
@@ -128,6 +136,18 @@ fn row_value(e: Expr, row: Row, mut over: bool) -> parquet.Cell {
         Sub(a, b) => row_math(a, b, row, mut over, 1),
         Mul(a, b) => row_math(a, b, row, mut over, 2),
     }
+}
+
+fn has_slice(haystack: Bytes, needle: Bytes) -> bool {
+    if list.len(needle) > list.len(haystack) {
+        return false
+    }
+    for i in 0u64 .. list.len(haystack) - list.len(needle) + 1 {
+        if list.slice(haystack, i, i + list.len(needle)) == needle {
+            return true
+        }
+    }
+    false
 }
 
 fn row_order(a: Expr, b: Expr, row: Row, mut over: bool, equal: bool, less: bool) -> parquet.Cell {
@@ -234,20 +254,22 @@ fn filters_agree_with_rows_under_every_encoding() -> Result[(), String] {
                 } else {
                     view c.second
                 }
-                let mut kept: List[Row] = list.new()
+                let mut kept = 0u64
                 let mut over = false
-                for row in rows {
-                    if same_cell(row_value(e, row, mut over), Flag(true)) {
-                        list.push(mut kept, clone(row))
+                for i in 0u64 .. list.len(rows) {
+                    if same_cell(row_value(e, rows[i], mut over), Flag(true)) {
+                        list.swap(mut rows, kept, i)
+                        kept += 1
                     }
                 }
+                list.truncate(mut rows, kept)
                 match frame_filter(f, e) {
                     Ok(take g) => {
                         if over {
                             return Error("an overflow was not reported")
                         }
-                        holds(g, all_names(), kept)?
-                        holds(frame_materialize(g), all_names(), kept)?
+                        holds(g, all_names(), rows)?
+                        holds(frame_materialize(g), all_names(), rows)?
                         f = take g
                     },
                     Error(fault) => return if over_named(fault) == over {
@@ -256,7 +278,6 @@ fn filters_agree_with_rows_under_every_encoding() -> Result[(), String] {
                         Error("refused")
                     },
                 }
-                rows = take kept
             }
             Ok(())
         },
@@ -279,6 +300,11 @@ fn show_expr(e: Expr, mut out: String) {
         LitBool(x) => string.push(mut out, "\(x)"),
         LitText(x) => string.push(mut out, "'\(x)'"),
         LitNull => string.push(mut out, "NULL"),
+        Contains(a, needle) => {
+            show_expr(a, mut out)
+            string.push(mut out, " CONTAINS ")
+            string.push(mut out, std.hex.encode_upper(needle))
+        },
         Eq(a, b) => show_pair(a, " = ", b, mut out),
         Lt(a, b) => show_pair(a, " < ", b, mut out),
         Le(a, b) => show_pair(a, " <= ", b, mut out),

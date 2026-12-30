@@ -16,6 +16,7 @@ pub type Encoding: key = Plain | Dict | Rle
 /// in an expression, left its integer type.
 pub type Fault =
     BadColumn(String)
+    | BadRow(u64, u64)
     | TypeMismatch(DType, DType)
     | LengthMismatch(u64, u64)
     | DuplicateName(String)

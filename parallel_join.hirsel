@@ -1,0 +1,178 @@
+/// JoinInput carries regular frame errors, including LengthMismatch(actual, max_rows)
+/// when the answer would exceed the row budget. No partial answer is published.
+pub type JoinFault = BadWorkers | JoinInput(Fault) | JoinWorker(JoinError)
+
+type JoinJob: cross {
+    lookup: Shared[JoinLookup],
+    live: Shared[NullMask],
+    sparse: bool,
+    lo: u64,
+    hi: u64,
+}
+
+type JoinPart: cross {
+    rows: List[u32],
+    ids: List[u32],
+}
+
+type JoinPartial = collections.reduce.Partial[JoinPart, Capacity]
+
+fn probe_join_range(
+    lookup: JoinLookup,
+    live: NullMask,
+    sparse: bool,
+    lo: u64,
+    hi: u64,
+) -> JoinPart {
+    if sparse {
+        let (take rows, take ids) = probe_join_hits(lookup, live, lo, hi)
+        return JoinPart(rows: take rows, ids: take ids)
+    }
+    let mut rs = valid_rows(mask_slice(live, lo, hi))
+    let base: u32 = int.narrow(lo)
+    for i in 0u64 .. list.len(rs) {
+        rs[i] += base
+    }
+    let listed = Listed(take rs)
+    let ids = probe_join(lookup, listed)
+    let Listed(take rows) = take listed else {
+        fail("missing probe rows")
+    }
+    JoinPart(rows: take rows, ids: take ids)
+}
+
+fn join_job(build: JoinBuild, live: Shared[NullMask], lo: u64, hi: u64) -> JoinJob {
+    JoinJob(
+        lookup: shared.share(build.lookup),
+        live: shared.share(live),
+        sparse: build.sparse,
+        lo,
+        hi,
+    )
+}
+
+fn join_piece(take job: JoinJob) -> JoinPartial {
+    let isolated = isolate(
+        fn() -> JoinPart {
+            probe_join_range(job.lookup, job.live, job.sparse, job.lo, job.hi)
+        },
+    )
+    range_result(take isolated)
+}
+
+fn join_phase(
+    t: Tasks,
+    c: Cores,
+    width: u64,
+    build: JoinBuild,
+    live: Shared[NullMask],
+) -> Result[List[JoinPart], JoinFault] waits {
+    let block_rows = if build.sparse {
+        64u64
+    } else {
+        1u64
+    }
+    let width = order.min(width, 1 + (live.len - 1) / block_rows)
+    let plan = collections.reduce.Plan(block_rows, max_partials: width, workers: width)
+    let mut output: List[JoinPart] = list.new()
+    list.try_reserve(mut output, width) ?=> |cap| JoinInput(Capacity(cap))
+    let ceiling = int.U64_MAX
+    let available = match (
+        bound bytes ceiling {
+            ()
+        }
+    ) {
+        Ok(_) => ceiling,
+        Error(c) => c.available,
+    }
+    let budget = available / (width + 1)
+    let done = collections.reduce.partition(
+        live.len,
+        plan,
+        JoinPart(rows: [], ids: []),
+        scoped fn(lo: u64, hi: u64) -> JoinPartial {
+            join_piece(join_job(build, live, lo, hi))
+        },
+        scoped fn(lo: u64, hi: u64) -> Result[Task[JoinPartial], Capacity] {
+            let job = join_job(build, live, lo, hi)
+            match task.try_spawn_unit_on(t, c, bytes budget, take job, join_piece) {
+                Ok(take h) => Ok(take h),
+                Error((cap, _)) => Error(cap),
+            }
+        },
+        fn(take h: Task[JoinPartial]) -> Result[JoinPartial, JoinError] waits {
+            task.join(take h)
+        },
+        scoped fn(mut unused: JoinPart, take p: JoinPart) {
+            list.push(mut output, take p)
+        },
+    )
+    match take done {
+        Ok(_) => Ok(take output),
+        Error(InvalidPlan) => Error(BadWorkers),
+        Error(Refused(cap)) | Error(Rejected(cap)) => Error(JoinInput(Capacity(cap))),
+        Error(Worker(take e)) => Error(JoinWorker(take e)),
+    }
+}
+
+fn collect_join(parts: List[JoinPart]) -> JoinPart {
+    let mut n = 0u64
+    for part in parts {
+        n += list.len(part.rows)
+    }
+    let mut rows: List[u32] = list.with_capacity(n)
+    let mut ids: List[u32] = list.with_capacity(n)
+    for part in parts {
+        list.append(mut rows, part.rows)
+        list.append(mut ids, part.ids)
+    }
+    JoinPart(rows: take rows, ids: take ids)
+}
+
+/// Build the smaller side once. Probe contiguous source ranges on at most
+/// workers tasks including this one. Lend an extra core per helper. Check
+/// max_rows before expanding duplicate keys, also in the single-worker case.
+pub fn frame_join_parallel(
+    tasks: Tasks,
+    cores: Cores,
+    workers: u64,
+    max_rows: u64,
+    left: Frame,
+    right: Frame,
+    on: List[(String, String)],
+    kind: JoinKind,
+) -> Result[Frame, JoinFault] waits {
+    if workers == 0 {
+        return Error(BadWorkers)
+    }
+    let limit = order.min(max_rows, MAX_ROWS)
+    let width = order.min(workers, int.widen(core.cores.available(cores)) + 1)
+    if width <= 1 || frame_rows(left) == 0 || frame_rows(right) == 0 {
+        return Ok(frame_join_limit(left, right, on, kind, limit) ?=> |e| JoinInput(take e))
+    }
+    let (take build, omitted) = settle(isolate(
+        fn() -> Result[(JoinBuild, List[u64]), Fault] {
+            let k = join_keys(left, right, on)?
+            let build = start_join(left, right, k, kind)
+            let JoinKeys(omitted: take omitted, ..) = take k
+            Ok((take build, take omitted))
+        },
+    ))
+        ?=> |e| JoinInput(take e)
+    let live = if let BuildLeft(..) = view build.side {
+        view right.live
+    } else {
+        view left.live
+    }
+    let parts = join_phase(tasks, cores, width, build, live)?
+    let JoinBuild(side: take side, sparse, ..) = take build
+    Ok(
+        settle(isolate(
+            fn() -> Result[Frame, Fault] {
+                let JoinPart(rows: take rows, ids: take ids) = collect_join(parts)
+                finish_join(left, right, omitted, side, sparse, Listed(take rows), ids, kind, limit)
+            },
+        ))
+            ?=> |e| JoinInput(take e),
+    )
+}

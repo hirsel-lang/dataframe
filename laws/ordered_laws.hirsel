@@ -1,0 +1,477 @@
+fn check_projected(row: Row, expected: Row, at: u64) -> Result[(), String] {
+    if list.len(row) != list.len(expected) {
+        return Error("projection width")
+    }
+    for i in 0u64 .. list.len(row) {
+        if !same_cell(row[i], expected[i]) {
+            return Error("field \(i) differs at \(at)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn ordered_batches_agree_with_visible_rows(_fixtures: Dir, d: Dir) -> Result[(), String] waits {
+    let gen = split_cases()
+    for seed in 0u64 .. 96 {
+        let (take c, _) = option.unwrap(std.prop.seeded(std.prop.config(), gen, seed))
+        let rows = sample_rows(c.input)
+        let mut keys: List[(String, bool, NullOrder)] = []
+        let mut comparison: List[(u64, bool, bool)] = []
+        for i in c.keys {
+            let desc = (seed >> i) & 1 == 1
+            let first = (seed >> (i + 1)) & 1 == 1
+            list.push(
+                mut keys,
+                (
+                    column_name(i),
+                    desc,
+                    if first {
+                        NullsFirst
+                    } else {
+                        NullsLast
+                    },
+                ),
+            )
+            list.push(mut comparison, (i, desc, first))
+        }
+        let mut ids: List[u64] = []
+        for i in 0u64 .. list.len(rows) {
+            if c.filter {
+                let Signed(x) = rows[i][1] else {
+                    continue
+                }
+                if x >= 19 {
+                    continue
+                }
+            }
+            list.push(mut ids, i)
+        }
+        list.sort_stable(
+            mut ids,
+            scoped fn(a: u64, b: u64) -> Order {
+                rank_compare(rows[a], rows[b], comparison)
+            },
+        )
+        let mut stream = result.unwrap(external_order(d, 8192, 1 << 20, 3, keys, all_names()))
+        let cuts = [0u64, c.first, c.second, list.len(rows)]
+        for i in 0u64 .. 3 {
+            let f = split_frame(list.slice(rows, cuts[i], cuts[i + 1]), c, i)
+            result.unwrap(push_order(mut stream, f))
+        }
+        let mut count = 0u64
+        let stats = drain_order(
+            take stream,
+            mut count,
+            scoped fn(mut n: u64, row: Row) -> Result[(), String] waits {
+                check_projected(row, rows[ids[n]], n)?
+                n += 1
+                Ok(())
+            },
+        )
+            ?=> |e| match take e {
+                Visit(take s) => "seed \(seed) \(s)",
+                Sort(_) => "drain seed \(seed)",
+            }
+        assert(count == list.len(ids) && count == stats.rows)
+    }
+    Ok(())
+}
+
+@test
+fn ordered_ties_and_descending_prefixes_survive_many_runs(_fixtures: Dir, d: Dir) waits {
+    let keys: List[(String, bool, NullOrder)] = [("s", true, NullsFirst)]
+    let input: List[String] = ["a", "a\x00", "a\x00a", "", "é", "ignored", "a"]
+    let positions: List[u64] = [5u64, 4, 2, 1, 0, 6, 3]
+    let batches = 101u64
+    for budget in [8192u64, 1048576u64] {
+        let mut stream = result.unwrap(external_order(d, budget, 1 << 20, 2, keys, ["id", "s"]))
+        for i in 0u64 .. batches {
+            let mut ids: List[i64] = []
+            for j in 0u64 .. 7 {
+                list.push(mut ids, int.narrow(i * 7 + j))
+            }
+            let f = result
+                .unwrap(frame_new([
+                text_case(input, [1, 1, 1, 1, 1, 0, 1], i % 4),
+                result.unwrap(col_i64("id", take ids, None)),
+            ]))
+            result.unwrap(push_order(mut stream, f))
+        }
+        let mut count = 0u64
+        let stats = result
+            .unwrap(drain_order(
+            take stream,
+            mut count,
+            scoped fn(mut n: u64, row: Row) -> Result[(), String] waits {
+                let mut batch = n % batches
+                let mut pos = positions[n / batches]
+                if n >= 4 * batches && n < 6 * batches {
+                    batch = (n - 4 * batches) / 2
+                    pos = positions[4 + (n - 4 * batches) % 2]
+                }
+                assert(same_cell(row[0], Signed(int.narrow(batch * 7 + pos))))
+                if pos == 5 {
+                    assert(same_cell(row[1], Missing))
+                } else {
+                    assert(same_cell(row[1], Chars(clone(input[pos]))))
+                }
+                n += 1
+                Ok(())
+            },
+        ))
+        assert(count == batches * 7 && stats.groups == 6)
+        assert((stats.passes > 1) == (budget == 8192))
+        assert((stats.bytes_written > 0) == (budget == 8192))
+    }
+}
+
+@test
+fn ordered_all_dtypes_survive_projection_and_key_order(_fixtures: Dir, d: Dir) waits {
+    let columns = typed_columns()
+    let mut w = result.unwrap(parquet.writer(typed_columns(), Uncompressed, 41))
+    let mut rows: List[Row] = []
+    for i in 0u64 .. 103 {
+        let mut row: Row = []
+        for c in 0u64 .. list.len(columns) {
+            list.push(
+                mut row,
+                if (i + c) % 13 == 0 {
+                    Missing
+                } else {
+                    typed_cell(c, (i * 41) % 97)
+                },
+            )
+        }
+        parquet.push_cells(mut w, row)
+        list.push(mut rows, take row)
+    }
+    result.unwrap(std.file.write(d, "ordered.parquet", parquet.finish(take w)))
+    let mut file = result.unwrap(std.file.open(d, "ordered.parquet", Read))
+    let f = result.unwrap(read_parquet(mut file, None, None))
+    let pairs: List[(String, String)] = [("i32", "i64"), ("text", "blob"), ("f32", "f64")]
+    for pair in pairs {
+        let mut j = result.unwrap(external_join(d, 8192, 1 << 20, 2, 1000, [clone(pair)], [], []))
+        result.unwrap(push_join(mut j, LeftInput, f))
+        let Error(Input(TypeMismatch(a, b))) = push_join(mut j, RightInput, f) else {
+            fail("coerced different key widths or kinds")
+        }
+        assert(a != b && family(a) == family(b))
+    }
+    for k in 0u64 .. list.len(columns) {
+        let mut ids: List[u64] = []
+        for i in 0u64 .. list.len(rows) {
+            list.push(mut ids, i)
+        }
+        list.sort_stable(
+            mut ids,
+            scoped fn(a: u64, b: u64) -> Order {
+                cell_order(rows[a][k], rows[b][k])
+            },
+        )
+        let mut stream = result
+            .unwrap(external_order(
+            d,
+            8192,
+            1 << 20,
+            2,
+            [(clone(columns[k].name), false, NullsFirst)],
+            frame_names(f),
+        ))
+        result.unwrap(push_order(mut stream, f))
+        let mut count = 0u64
+        let stats = result
+            .unwrap(drain_order(
+            take stream,
+            mut count,
+            scoped fn(mut n: u64, row: Row) -> Result[(), String] waits {
+                check_projected(row, rows[ids[n]], n)?
+                n += 1
+                Ok(())
+            },
+        ))
+        assert(count == 103 && stats.runs > 1)
+    }
+}
+
+@test
+fn ordered_join_matches_duckdb_pairs_in_key_order(fixtures: Dir, d: Dir) waits {
+    let text = load_fixture(fixtures, "joins.txt")
+    let left = golden_rows(text, "left rows")
+    let right = golden_rows(text, "right rows")
+    let mut pairs = golden_rows(text, "all | k t | inner")
+    let fields: List[(u64, bool, bool)] = [(1, false, false), (2, false, false)]
+    list.sort_stable(
+        mut pairs,
+        scoped fn(a: Row, b: Row) -> Order {
+            let (Signed(i), Signed(j)) = (a[0], b[0]) else {
+                fail("left ids")
+            }
+            rank_compare(left[int.narrow(i)], left[int.narrow(j)], fields)
+        },
+    )
+    assert(!list.is_empty(pairs))
+    for budget in [8192u64, 1048576u64] {
+        let mut stream = result
+            .unwrap(external_join(
+            d,
+            budget,
+            1 << 20,
+            2,
+            list.len(pairs),
+            [("k", "kr"), ("t", "tr")],
+            ["id", "t"],
+            ["rid", "kr"],
+        ))
+        for i in 0u64 .. 5 {
+            let r = key_frame(list.slice(right, i * 6, (i + 1) * 6), "rid", "r", 15 - i * 3)
+            let l = key_frame(list.slice(left, i * 8, (i + 1) * 8), "id", "", i * 3)
+            result.unwrap(push_join(mut stream, RightInput, r))
+            result.unwrap(push_join(mut stream, LeftInput, l))
+        }
+        let mut count = 0u64
+        let stats = result
+            .unwrap(drain_join(
+            take stream,
+            mut count,
+            scoped fn(mut n: u64, a: Row, b: Row) -> Result[(), String] waits {
+                let (Signed(i), Signed(j)) = (pairs[n][0], pairs[n][1]) else {
+                    fail("pair ids")
+                }
+                check_projected(a, [Signed(i), clone(left[int.narrow(i)][2])], n)?
+                check_projected(b, [Signed(j), clone(right[int.narrow(j)][1])], n)?
+                n += 1
+                Ok(())
+            },
+        ))
+        assert(count == list.len(pairs) && count == stats.matches)
+        assert(stats.left_rows < 40 && stats.right_rows < 30)
+        assert((stats.sort.runs > 1) == (budget == 8192))
+    }
+}
+
+fn hot_pairs(d: Dir, n: u64, limit: u64) -> OrderedJoin waits {
+    let mut keys = list.filled(n + 2, 1i64)
+    keys[0] = 0
+    let mut ids: List[i64] = []
+    for i in 0u64 .. n + 2 {
+        list.push(mut ids, int.narrow(i))
+    }
+    let raw = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("key", take keys, None)),
+        result.unwrap(col_i64("p", take ids, None)),
+    ]))
+    let f = result
+        .unwrap(frame_filter(raw, Lt(box.new(Col("p")), box.new(LitI64(int.narrow(n + 1))))))
+    let mut rows = result
+        .unwrap(external_join(d, 8192, 1 << 20, 2, limit, [("key", "key")], ["p"], ["p"]))
+    result.unwrap(push_join(mut rows, RightInput, f))
+    result.unwrap(push_join(mut rows, LeftInput, f))
+    take rows
+}
+
+@test
+fn ordered_join_replays_filtered_ties_and_refuses_a_whole_group(_fixtures: Dir, d: Dir) waits {
+    let n = 127u64
+    let size = n * n + 1
+    let compare = scoped fn(mut at: u64, a: Row, b: Row) -> Result[(), String] waits {
+        let i = if at == 0 {
+            0u64
+        } else {
+            (at - 1) / n + 1
+        }
+        let j = if at == 0 {
+            0u64
+        } else {
+            (at - 1) % n + 1
+        }
+        assert(same_cell(a[0], Signed(int.narrow(i))) && same_cell(b[0], Signed(int.narrow(j))))
+        at += 1
+        Ok(())
+    }
+    let proof = bound bytes 32768 {
+        let mut count = 0u64
+        let stats = result.unwrap(drain_join(hot_pairs(d, n, size), mut count, compare))
+        assert(count == size && stats.matches == size && stats.matched_groups == 2)
+        assert(stats.spilled_groups == 1 && stats.replay_bytes_read > stats.replay_bytes_written)
+        assert(stats.replay_bytes_written > 0 && stats.peak_scratch_bytes <= 1 << 20)
+    }
+    result.unwrap(proof)
+    let mut count = 0u64
+    let Error(
+        Sort(MatchLimit(cap)),
+    ) = drain_join(hot_pairs(d, n, size - 1), mut count, compare) else {
+        fail("admitted part of an oversized key")
+    }
+    assert(cap == size - 1 && count == 1)
+    count = 0
+    let Error(
+        Visit(at),
+    ) = drain_join(
+        hot_pairs(d, n, size),
+        mut count,
+        scoped fn(mut k: u64, _a: Row, _b: Row) -> Result[(), u64] waits {
+            k += 1
+            if k == 5 {
+                Error(k)
+            } else {
+                Ok(())
+            }
+        },
+    ) else {
+        fail("ignored join visitor refusal")
+    }
+    assert(at == 5 && count == 5)
+}
+
+fn count_empty(mut count: u64, row: Row) -> Result[(), String] waits {
+    assert(list.is_empty(row))
+    count += 1
+    Ok(())
+}
+
+@test
+fn ordered_schema_refusal_is_retryable_even_after_an_empty_batch(_fixtures: Dir, d: Dir) waits {
+    let config = external_join(d, 8192, 0, 2, 1, [], [], [])
+    let Error(Input(LengthMismatch(0, 1))) = config else {
+        fail("cross join")
+    }
+    let empty = result.unwrap(frame_new([result.unwrap(col_i64("k", [], None))]))
+    let one = result.unwrap(frame_new([result.unwrap(col_i64("k", [3], None))]))
+    let wrong = result.unwrap(frame_new([result.unwrap(col_f64("k", [3.0], None))]))
+    let mut j = result.unwrap(external_join(d, 8192, 0, 2, 1, [("k", "k")], [], []))
+    result.unwrap(push_join(mut j, LeftInput, empty))
+    let Error(Input(TypeMismatch(I64, F64))) = push_join(mut j, RightInput, wrong) else {
+        fail("mixed join dtypes")
+    }
+    let Error(
+        Input(BadColumn(name)),
+    ) = push_join(mut j, LeftInput, result.unwrap(frame_new([]))) else {
+        fail("lost a key column")
+    }
+    assert(name == "k")
+    result.unwrap(push_join(mut j, RightInput, one))
+    result.unwrap(push_join(mut j, LeftInput, one))
+    let mut count = 0u64
+    let stats = result
+        .unwrap(drain_join(
+        take j,
+        mut count,
+        scoped fn(mut n: u64, a: Row, b: Row) -> Result[(), String] waits {
+            assert(list.is_empty(b))
+            count_empty(mut n, a)
+        },
+    ))
+    assert(count == 1 && stats.matches == 1)
+    let mut s = result.unwrap(external_order(d, 8192, 0, 2, [], ["k"]))
+    result.unwrap(push_order(mut s, empty))
+    let Error(Input(TypeMismatch(I64, F64))) = push_order(mut s, wrong) else {
+        fail("changed payload type")
+    }
+    result.unwrap(push_order(mut s, one))
+    let Error(
+        Visit(i),
+    ) = drain_order(
+        take s,
+        mut count,
+        scoped fn(mut n: u64, row: Row) -> Result[(), u64] waits {
+            assert(same_cell(row[0], Signed(3)))
+            n += 1
+            Error(n)
+        },
+    ) else {
+        fail("lost visitor refusal")
+    }
+    assert(count == 2 && i == count)
+}
+
+@test
+fn ordered_refuses_invalid_workspace_records_and_scratch(_fixtures: Dir, d: Dir) waits {
+    let Error(Spill(InvalidConfig)) = external_order(d, 1, 0, 2, [], []) else {
+        fail("invalid config")
+    }
+    let input = result
+        .unwrap(frame_new([
+        result.unwrap(col_text("s", [0, 1, 1025], list.filled(1025, 65u8), None)),
+    ]))
+    let mut s = result.unwrap(external_order(d, 8192, 0, 2, [], ["s"]))
+    let Error(Spill(RecordLimit(n))) = push_order(mut s, input) else {
+        fail("oversized value")
+    }
+    assert(n < 1025)
+    let mut count = 0u64
+    let Error(Sort(Poisoned)) = drain_order(take s, mut count, count_empty) else {
+        fail("published partial rows")
+    }
+    let mut j = result.unwrap(external_join(d, 8192, 0, 2, 1, [("s", "s")], [], []))
+    let Error(Spill(RecordLimit(_))) = push_join(mut j, RightInput, input) else {
+        fail("oversized key")
+    }
+    let Error(Spill(Poisoned)) = push_join(mut j, LeftInput, input) else {
+        fail("other side continued")
+    }
+    let mut denied = result.unwrap(external_order(d, 8192, 0, 2, [], []))
+    let many = result.unwrap(frame_new([result.unwrap(col_i64("n", list.filled(500, 0i64), None))]))
+    let Error(Spill(ScratchLimit)) = push_order(mut denied, many) else {
+        fail("scratch limit")
+    }
+    let empty = result.unwrap(external_order(d, 8192, 0, 2, [("k", false, NullsLast)], ["v"]))
+    let stats = result.unwrap(drain_order(take empty, mut count, count_empty))
+    assert(stats.rows == 0 && count == 0)
+}
+
+fn bounded_projection(d: Dir, f: Frame, fields: List[String]) -> Result[u64, RunFault] waits {
+    let mut stream = external_order(d, 8192, 0, 2, [], fields)?
+    push_order(mut stream, f)?
+    let mut seen = 0u64
+    let stats = drain_order(
+        take stream,
+        mut seen,
+        scoped fn(mut n: u64, row: Row) -> Result[(), String] waits {
+            for c in row {
+                let Chars(s) = c else {
+                    fail("missing payload")
+                }
+                assert(s == "abc\x00def")
+            }
+            assert(list.len(row) == list.len(fields))
+            n += 1
+            Ok(())
+        },
+    )
+        ?=> |e| match take e {
+            Visit(_) => fail("unexpected visitor refusal"),
+            Sort(take problem) => Spill(take problem),
+        }
+    assert(seen == stats.rows)
+    Ok(seen)
+}
+
+@test
+fn ordered_admission_returns_capacity_or_the_whole_row(_fixtures: Dir, d: Dir) waits {
+    let f = result.unwrap(frame_new([text_case(["abc\x00def"], [1], 0)]))
+    let mut fields: List[String] = []
+    for _ in 0u64 .. 32 {
+        list.push(mut fields, "s")
+    }
+    let mut refused = 0u64
+    let mut complete = 0u64
+    let mut limit = 128u64
+    while limit <= 65536 {
+        let run = bound bytes limit {
+            bounded_projection(d, f, fields)
+        }
+        let answer = result.unwrap(take run)
+        if let Error(Input(Capacity(_))) = answer {
+            refused += 1
+        } else if let Error(Spill(Allocation(_))) = answer {
+            refused += 1
+        } else {
+            assert(result.unwrap(take answer) == 1)
+            complete += 1
+        }
+        limit += limit / 4
+    }
+    assert(refused > 0 && complete > 0)
+}
