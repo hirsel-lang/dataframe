@@ -267,6 +267,30 @@ fn external_groups_combine_weighted_and_individual_records(_fixtures: Dir, scrat
 }
 
 @test
+fn external_groups_high_cardinality_tuple_batch_matches_resident(_fixtures: Dir, scratch: Dir) {
+    let mut a: List[i64] = []
+    let mut b: List[i64] = []
+    let mut c: List[i64] = []
+    for i in 0u64 .. 8192 {
+        let value = int.narrow::[u64, i64](i)
+        list.push(mut a, value)
+        list.push(mut b, value * 3 - 7)
+        list.push(mut c, value * 5 + 11)
+    }
+    let f = result.unwrap(frame_new([
+        result.unwrap(col_i64("a", take a, None)),
+        result.unwrap(col_i64("b", take b, None)),
+        result.unwrap(col_i64("c", take c, None)),
+    ]))
+    let expected = result.unwrap(frame_group_by(f, ["a", "b", "c"], [("count", Count("a"))]))
+    let mut table = frequency_input(scratch, 1048576)
+    let batch = result.unwrap(frequency_batch(f, ["a", "b", "c"], None, []))
+    result.unwrap(push_frequencies(mut table, take batch))
+    let got = result.unwrap(finish_frequencies(take table, 0, ByKey))
+    assert(got.groups == frame_rows(expected) && got.groups == 8192)
+}
+
+@test
 fn external_groups_combine_clustered_visible_tuples_across_runs(
     _fixtures: Dir,
     scratch: Dir,

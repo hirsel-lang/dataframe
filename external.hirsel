@@ -155,6 +155,12 @@ fn local_groups(
         list.push(mut indices, int.narrow(row_at(rows, at + 1)))
     }
     let seen = group_rows(keys, Listed(take indices)).count
+    if list.len(columns) >= 3
+        && option.is_none(extra)
+        && list.is_empty(measures)
+        && seen * 8 > sample * 7 {
+        return None
+    }
     if seen * 64 > sample * 63 {
         return None
     }
