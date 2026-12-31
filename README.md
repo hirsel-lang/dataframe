@@ -165,3 +165,29 @@ count:
 hirsel build bench --release -o frames
 taskset -c 6 ./frames models hits.parquet 3
 ```
+
+### Group key growth
+
+`growth DISTRIBUTION REPEATS ROWS` builds a frame in memory and times one group-by per
+repeat. The `join` case uses an inner self-join on distinct keys. Each `query` line gives
+nanoseconds. After timing, the driver checks every output key in first-visit order and every
+group count against the input formula, then prints the row count. The profile includes input
+generation and this final check, so use enough repeats for the measured operation to dominate.
+
+```sh
+hirsel build bench --release -o frames
+./frames growth unique 12 524288
+hirsel prof run bench --release --out groups.hprof -- growth unique 120 524288
+hirsel prof top groups.hprof
+hirsel prof annotate groups.hprof hirsel.ai/dataframe@1/dataframe/index_words --code
+hirsel prof run bench --release --no-cpu --mem=exact --out alloc.hprof -- growth repeat 1 524288
+hirsel prof peak-mem alloc.hprof
+```
+
+Use `unique` for dispersed signed keys, `dense` for consecutive keys, `repeat` for seven
+keys and `sparse` for roughly one key per sixteen rows. `runs`, `stretched`, `clumps` and `twice`
+keep each dispersed key for 1,024, 16, four or two adjacent rows, respectively. With `late`, the
+first half shares one key. With `front`, the first eighth is distinct and the rest repeats the first key.
+`null` makes every fourth key null. `pairs` combines two narrow columns into distinct pairs.
+Try row counts just above powers of two to expose a final resize. For a Parquet comparison,
+run [partial and parallel groups](PARTIAL.md) on the same input.

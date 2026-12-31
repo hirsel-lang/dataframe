@@ -1,0 +1,199 @@
+/// Multiply by an odd number to spread distinct ordinals across all 64 bits.
+fn scattered(i: u64) -> i64 noalloc {
+    int.truncate(int.wrapping_mul(i, 0x9e3779b97f4a7c15))
+}
+
+type Distribution: key =
+    UniqueKeys
+    | DenseKeys
+    | Repeat(u64)
+    | Clustered(u64)
+    | Late
+    | Front
+    | Nullable
+    | PairKeys
+    | JoinKeys
+
+fn growth_input(kind: Distribution, n: u64) -> dataframe.Frame {
+    let mut keys: List[i64] = list.with_capacity(n)
+    let mut other: List[i64] = list.new()
+    let mut valid: Bytes = list.new()
+    for i in 0u64 .. n {
+        let v = match kind {
+            UniqueKeys | JoinKeys => scattered(i),
+            DenseKeys => int.narrow(i),
+            Repeat(m) => scattered(i % m),
+            Clustered(m) => scattered(i / m),
+            Late => scattered(int.saturating_sub(i, n / 2)),
+            Front => scattered(
+                if i < n / 8 {
+                    i
+                } else {
+                    0
+                },
+            ),
+            Nullable => {
+                list.push(
+                    mut valid,
+                    if i % 4 == 0 {
+                        0
+                    } else {
+                        1
+                    },
+                )
+                scattered(i)
+            },
+            PairKeys => {
+                list.push(mut other, int.narrow((i / 4096) * 64 + i % 64))
+                int.narrow(i % 4096)
+            },
+        }
+        list.push(mut keys, v)
+    }
+    let mask = if kind == Nullable {
+        Some(dataframe.mask_from_byte_flags(valid))
+    } else {
+        None
+    }
+    let mut cols: List[
+        dataframe.Column,
+    ] = [result.unwrap(dataframe.col_i64("k", take keys, take mask))]
+    if kind == PairKeys {
+        list.push(mut cols, result.unwrap(dataframe.col_i64("b", take other, None)))
+    }
+    result.unwrap(dataframe.frame_new(take cols))
+}
+
+/// Derive the first key and multiplicity of each group arithmetically. No second group-by.
+fn verify_growth(kind: Distribution, n: u64, f: dataframe.Frame) -> Result[(), String] {
+    let expected = match kind {
+        Repeat(m) => order.min(m, n),
+        Clustered(m) => (n + m - 1) / m,
+        Late => n - n / 2,
+        Front => order.min(n, order.max(1, n / 8)),
+        Nullable => if n == 0 {
+            0
+        } else {
+            n - (n - 1) / 4
+        },
+        UniqueKeys | DenseKeys | PairKeys | JoinKeys => n,
+    }
+    if dataframe.frame_rows(f) != expected {
+        return Error("unexpected group count")
+    }
+    let keys = result.unwrap(dataframe.frame_column(f, "k"))
+    let other = if kind == PairKeys {
+        Some(result.unwrap(dataframe.frame_column(f, "b")))
+    } else {
+        None
+    }
+    let counts = if kind == JoinKeys {
+        None
+    } else {
+        Some(result.unwrap(dataframe.frame_column(f, "n")))
+    }
+    for i in 0u64 .. expected {
+        let count = match kind {
+            Repeat(m) => 1 + (n - 1 - i) / m,
+            Clustered(m) => order.min(m, n - i * m),
+            Late | Front if i == 0 => n - expected + 1,
+            Nullable if i == 0 => (n + 3) / 4,
+            UniqueKeys | DenseKeys | Late | Front | Nullable | PairKeys | JoinKeys => 1,
+        }
+        if let Some(c) = counts {
+            let Signed(x) = dataframe.col_cell(c, i) else {
+                return Error("missing count")
+            }
+            if x != int.narrow(count) {
+                return Error("bad count at group \(i)")
+            }
+        }
+        let k = dataframe.col_cell(keys, i)
+        if kind == Nullable && i == 0 {
+            let Missing = k else {
+                return Error("missing null group")
+            }
+            continue
+        }
+        let Signed(a) = k else {
+            return Error("missing key")
+        }
+        if let Some(b) = other {
+            let Signed(y) = dataframe.col_cell(b, i) else {
+                return Error("missing second key")
+            }
+            if a != int.narrow(i % 4096) || y != int.narrow((i / 4096) * 64 + i % 64) {
+                return Error("bad pair at group \(i)")
+            }
+        } else {
+            let want = match kind {
+                DenseKeys => int.narrow(i),
+                Nullable => scattered(i + (i - 1) / 3),
+                UniqueKeys
+                    | Repeat(_)
+                    | Clustered(_)
+                    | Late
+                    | Front
+                    | PairKeys
+                    | JoinKeys => scattered(i),
+            }
+            if a != want {
+                return Error("out of order key at group \(i)")
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn growth_bench(
+    name: String,
+    repeats: u64,
+    n: u64,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] {
+    let kind: Distribution = match name {
+        "unique" => UniqueKeys,
+        "dense" => DenseKeys,
+        "repeat" => Repeat(7),
+        "sparse" => Repeat(order.max(1, n / 16)),
+        "runs" => Clustered(1024),
+        "stretched" => Clustered(16),
+        "clumps" => Clustered(4),
+        "twice" => Clustered(2),
+        "late" => Late,
+        "front" => Front,
+        "null" => Nullable,
+        "pairs" => PairKeys,
+        "join" => JoinKeys,
+        _ => return Error("unknown key distribution"),
+    }
+    if n > 0xfffffffe {
+        return Error("too many rows for a frame")
+    }
+    let f = growth_input(kind, n)
+    let keys: List[String] = if kind == PairKeys {
+        ["k", "b"]
+    } else {
+        ["k"]
+    }
+    let mut report = string.new()
+    let mut last: Option[dataframe.Frame] = None
+    for _ in 0u64 .. order.max(1, repeats) {
+        last = None
+        let now = host.mono_ns(clock)
+        let answer = if kind == JoinKeys {
+            dataframe.frame_join(f, f, [("k", "k")], Inner)
+        } else {
+            dataframe.frame_group_by(f, keys, [("n", Count("k"))])
+        }
+        let elapsed = host.mono_ns(clock) - now
+        last = Some(answer ?=> |_| "growth workload refused")
+        string.push(mut report, "query \(elapsed)\n")
+    }
+    let answer = option.unwrap(take last)
+    verify_growth(kind, n, answer)?
+    string.push(mut report, "rows \(dataframe.frame_rows(answer))\n")
+    stdout.write(out, report) ?=> |_| "output"
+    Ok(())
+}

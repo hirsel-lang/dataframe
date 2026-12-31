@@ -10,6 +10,7 @@ pkg_v1.Package(
         ("frequencies.hirsel", "main"),
         ("ordered.hirsel", "main"),
         ("parallel_join.hirsel", "main"),
+        ("growth.hirsel", "main"),
     ],
     dependencies: [
         (

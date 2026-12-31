@@ -119,6 +119,10 @@ pub fn main(
     let q = string.from(option.unwrap(args.get(argv, 0)))
     let hits = string.from(option.unwrap(args.get(argv, 1)))
     let repeats: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))
+    if q == "growth" {
+        let rows: u64 = int.parse(option.unwrap(args.get(argv, 3))) ?=> |_| "provide row count"
+        return growth_bench(hits, repeats, rows, clock, out)
+    }
     let stream = q == "external-order" || q == "external-join"
     if stream || q == "frequencies" || string.starts_with(q, "frequent-") {
         let workspace: u64 = int.parse(option.unwrap(args.get(argv, 3)))

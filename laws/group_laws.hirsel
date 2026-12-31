@@ -298,3 +298,95 @@ fn groups_agree_with_rows_under_every_encoding() -> Result[(), String] {
         },
     ))
 }
+
+/// The ordinal is an independent key for each non-null value because the
+/// multiplier is odd. Track ordinals directly, including gaps in listed rows.
+@test
+fn sparse_word_keys_follow_first_visit() {
+    for n in [0u64, 1u64, 2u64, 31u64, 8191u64, 8192u64, 8193u64, 65537u64] {
+        let mut xs: List[i64] = list.with_capacity(n)
+        let mut selected: List[u32] = list.with_capacity(n)
+        let mut valid: Bytes = list.with_capacity(n)
+        let mut ord: List[u64] = list.with_capacity(n)
+        for i in 0u64 .. n {
+            let k = int.saturating_sub(i, n / 3)
+            list.push(mut xs, int.truncate(int.wrapping_mul(k, 0x9e3779b97f4a7c15)))
+            list.push(mut selected, int.narrow(n - 1 - i / 2))
+            list.push(
+                mut valid,
+                if i % 7 == 0 {
+                    0
+                } else {
+                    1
+                },
+            )
+            list.push(
+                mut ord,
+                if i % 7 == 0 {
+                    n
+                } else {
+                    k
+                },
+            )
+        }
+        let plain = result.unwrap(col_i64("k", take xs, Some(mask_from_byte_flags(valid))))
+        for enc in [Plain, Dict, Rle] {
+            let c = result.unwrap(col_encode(plain, enc))
+            for rows in [All(n), Listed(clone(selected))] {
+                for keep in [false, true] {
+                    let keys = factorize(c.body, rows, Keyed, keep)
+                    let mut by_key: List[u32] = list.filled(n + 1, NONE)
+                    let mut count = 0u64
+                    assert(list.len(keys.ids) == n)
+                    for i in 0u64 .. n {
+                        let k = ord[row_at(rows, i)]
+                        if by_key[k] == NONE && (k != n || keep) {
+                            by_key[k] = int.narrow(count)
+                            assert(keys.firsts[count] == int.narrow(i))
+                            count += 1
+                        }
+                        assert(keys.ids[i] == by_key[k])
+                    }
+                    assert(keys.index.count == count && list.len(keys.firsts) == count)
+                    assert(keys.index.null_id == by_key[n])
+                    let found = find_values(keys.index, plain.body, All(n))
+                    assert(list.len(found) == n)
+                    for i in 0u64 .. n {
+                        assert(
+                            found[i]
+                                == if ord[i] == n {
+                                    NONE
+                                } else {
+                                    by_key[ord[i]]
+                                },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn sparse_repeats_fit_a_small_group_table() {
+    let mut xs: List[i64] = list.with_capacity(262144)
+    for i in 0u64 .. 262144 {
+        list.push(mut xs, int.truncate(int.wrapping_mul(i % 2048, 0x9e3779b97f4a7c15)))
+    }
+    let f = result.unwrap(frame_new([result.unwrap(col_i64("k", take xs, None))]))
+    let grouped = result.unwrap(result.unwrap(
+        bound bytes 3145728u64 {
+            frame_group_by(f, ["k"], [("n", Count("k"))])
+        },
+    ))
+    assert(frame_rows(grouped) == 2048)
+    let keys = result.unwrap(frame_column(grouped, "k"))
+    let counts = result.unwrap(frame_column(grouped, "n"))
+    for i in 0u64 .. 2048 {
+        assert(same_cell(
+            col_cell(keys, i),
+            Signed(int.truncate(int.wrapping_mul(i, 0x9e3779b97f4a7c15))),
+        ))
+        assert(same_cell(col_cell(counts, i), Signed(128)))
+    }
+}

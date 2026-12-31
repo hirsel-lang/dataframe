@@ -377,6 +377,50 @@ fn is_known(known: List[u64], i: u64) -> bool noalloc {
     (known[i / 64] >> (i % 64)) & 1 == 1
 }
 
+/// Every occupied hash bit witnesses a different non-null key. Collisions
+/// only lower that bound. The bitmap fits in the unused ID buffer since
+/// the rounded bit count is below 4 * n. Stop if fewer than one in four
+/// rows adds a bit or the largest table is already warranted. Ordinary
+/// growth handles later arrivals.
+fn distinct_floor(
+    src: Source,
+    rows: Rows,
+    mut ids: List[u32],
+    mut w: List[u64],
+    mut known: List[u64],
+) -> u64 {
+    let n = row_total(rows)
+    let bits = int.next_power_of_two(2 * n)
+    list.fill(mut ids, bits / 32, 0u32)
+    let mut count = 0u64
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        let before_block = count
+        load_source(src, rows, lo, hi, mut w, mut known)
+        for i in 0u64 .. hi - lo {
+            if is_known(known, i) {
+                let bit = mix(w[i]) & (bits - 1)
+                let at = bit >> 5
+                let flag = 1u32 << int.truncate(bit & 31)
+                let before = ids[at]
+                let next = before | flag
+                if before != next {
+                    count += 1
+                }
+                ids[at] = next
+            }
+        }
+        lo = hi
+        if count - before_block < BLOCK / 4 || count > bits / 4 {
+            break
+        }
+    }
+    list.clear(mut ids)
+    // The next block is reserved before probing even if all its keys repeat.
+    count + order.min(BLOCK, n - lo)
+}
+
 fn grown(slots: List[Slot]) -> List[Slot] {
     let mut next: List[Slot] = list.filled(list.len(slots) * 2, EMPTY)
     let mask = list.len(next) - 1
@@ -461,22 +505,29 @@ fn direct_table(src: Source, rows: Rows) -> Option[Table] {
     Some(Direct(low, list.filled(high - low + 1, NONE)))
 }
 
-fn i64_bounds(xs: List[i64], rows: Rows) -> (i64, i64) noalloc {
+fn direct_i64_bounds(xs: List[i64], rows: Rows) -> Option[(i64, i64)] noalloc {
     let n = row_total(rows)
     let mut lo = xs[int.widen(row_at(rows, 0))]
     let mut hi = lo
     let mut i = 1u64
+    let widest = direct_limit(n)
     while i < n {
-        let v = xs[int.widen(row_at(rows, i))]
-        if v < lo {
-            lo = v
+        let end = order.min(i + BLOCK, n)
+        while i < end {
+            let v = xs[int.widen(row_at(rows, i))]
+            if v < lo {
+                lo = v
+            }
+            if v > hi {
+                hi = v
+            }
+            i += 1
         }
-        if v > hi {
-            hi = v
+        if int.wrapping_sub(bits_of(hi), bits_of(lo)) > widest {
+            return None
         }
-        i += 1
     }
-    (lo, hi)
+    Some((lo, hi))
 }
 
 fn fill_factorize_i64(
@@ -515,13 +566,11 @@ fn factorize_i64_direct(xs: List[i64], rows: Rows) -> Option[Keys] {
             firsts: list.new(),
         ))
     }
-    let (lo, hi) = i64_bounds(xs, rows)
-    let base = bits_of(lo)
-    let span = int.wrapping_sub(bits_of(hi), base)
-    let widest = direct_limit(n)
-    if span > widest {
+    let Some((lo, hi)) = direct_i64_bounds(xs, rows) else {
         return None
     }
+    let base = bits_of(lo)
+    let span = int.wrapping_sub(bits_of(hi), base)
     let mut by_value: List[u32] = list.filled(span + 1, NONE)
     let mut ids: List[u32] = list.filled(n, 0u32)
     let mut firsts: List[u32] = list.filled(order.min(n, span + 1), 0u32)
@@ -710,7 +759,7 @@ fn factorize(b: Shared[Body], rows: Rows, eq: Equality, group_nulls: bool) -> Ke
         Vars(..) => factorize_strings(b, rows, group_nulls),
         I64s(xs) if b.nulls.nulls == 0 => match factorize_i64_direct(xs, rows) {
             Some(take found) => take found,
-            None => factorize_words(Values(shared.share(b), eq), rows, group_nulls),
+            None => index_words(Values(shared.share(b), eq), rows, group_nulls, None),
         },
         Flags(..)
             | I32s(..)
@@ -777,16 +826,28 @@ fn through_entries(b: Body, rows: Rows, take entries: Keys, group_nulls: bool) -
 }
 
 fn factorize_words(src: Source, rows: Rows, group_nulls: bool) -> Keys {
+    index_words(src, rows, group_nulls, direct_table(src, rows))
+}
+
+fn index_words(src: Source, rows: Rows, group_nulls: bool, take direct: Option[Table]) -> Keys {
     let n = row_total(rows)
-    let mut table = match direct_table(src, rows) {
-        Some(take t) => take t,
-        None => Hashed(list.filled(BLOCK, EMPTY)),
-    }
     let mut null_id = NONE
     let mut ids: List[u32] = list.with_capacity(n)
     let mut firsts: List[u32] = list.new()
     let mut w: List[u64] = list.with_capacity(BLOCK)
     let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut table = match take direct {
+        Some(take t) => take t,
+        None => {
+            let minimum = order.min(BLOCK, n)
+            let floor = if n >= 8 * BLOCK {
+                distinct_floor(src, rows, mut ids, mut w, mut known)
+            } else {
+                0
+            }
+            Hashed(list.filled(int.next_power_of_two(2 * order.max(minimum, floor)), EMPTY))
+        },
+    }
     let mut lo = 0u64
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
@@ -835,7 +896,7 @@ fn factorize_words(src: Source, rows: Rows, group_nulls: bool) -> Keys {
                     list.push(mut ids, id)
                 }
             },
-            Strings(..) | Inner(..) => fail("factorize_words: wrong table"),
+            Strings(..) | Inner(..) => fail("index_words: wrong table"),
         }
         lo = hi
     }
