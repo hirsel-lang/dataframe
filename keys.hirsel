@@ -771,7 +771,81 @@ fn factorize(b: Shared[Body], rows: Rows, eq: Equality, group_nulls: bool) -> Ke
     }
 }
 
+/// Coded columns are the common low-cardinality path.  Decode each code in the
+/// consumer loop instead of materializing a BLOCK-sized `inner_rows` buffer.
+/// The generic path below remains for run tables, where run locality is needed
+/// to avoid rescanning the end markers.
+fn through_coded_entries(
+    codes: Codes,
+    rows: Rows,
+    take entries: Keys,
+    group_nulls: bool,
+) -> Keys {
+    let n = row_total(rows)
+    let mut renamed: List[u32] = list.filled(entries.index.count, NONE)
+    let mut null_id = NONE
+    let mut count = 0u32
+    let mut ids: List[u32] = list.with_capacity(n)
+    let mut firsts: List[u32] = list.new()
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        for i in 0u64 .. hi - lo {
+            let r = code_at(codes, row_at(rows, lo + i))
+            let entry = if r == NONE {
+                NONE
+            } else {
+                entries.ids[int.widen(r)]
+            }
+            let null = entry == NONE || entry == entries.index.null_id
+            if null && !group_nulls {
+                list.push(mut ids, NONE)
+                continue
+            }
+            let mut id = if null {
+                null_id
+            } else {
+                renamed[int.widen(entry)]
+            }
+            if id == NONE {
+                id = count
+                count += 1
+                list.push(mut firsts, int.narrow(lo + i))
+                if null {
+                    null_id = id
+                } else {
+                    renamed[int.widen(entry)] = id
+                }
+            }
+            list.push(mut ids, id)
+        }
+        lo = hi
+    }
+    let Keys(index: take inner, ..) = take entries
+    Keys(
+        index: Index(
+            table: Inner(shared.new(take inner), take renamed),
+            count: int.widen(count),
+            null_id,
+        ),
+        ids: take ids,
+        firsts: take firsts,
+    )
+}
+
 fn through_entries(b: Body, rows: Rows, take entries: Keys, group_nulls: bool) -> Keys {
+    match b.data {
+        Coded(codes, _) => return through_coded_entries(codes, rows, take entries, group_nulls),
+        Runs(..) => {},
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => fail("through_entries: a plain column"),
+    }
     let n = row_total(rows)
     let mut renamed: List[u32] = list.filled(entries.index.count, NONE)
     let mut null_id = NONE
