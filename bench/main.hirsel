@@ -119,6 +119,19 @@ pub fn main(
     let q = string.from(option.unwrap(args.get(argv, 0)))
     let hits = string.from(option.unwrap(args.get(argv, 1)))
     let repeats: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))
+    if q == "bridge" {
+        let Some(field) = args.get(argv, 3) else {
+            return Error("provide a column name")
+        }
+        let Some(mode) = args.get(argv, 4) else {
+            return Error("provide a filter mode")
+        }
+        let predicate = match args.get(argv, 5) {
+            Some(name) => string.from(name),
+            None => string.from(field)
+        }
+        return bridge_bench(root, hits, repeats, field, mode, predicate, clock, out)
+    }
     if q == "growth" {
         let rows: u64 = int.parse(option.unwrap(args.get(argv, 3))) ?=> |_| "provide row count"
         return growth_bench(hits, repeats, rows, clock, out)

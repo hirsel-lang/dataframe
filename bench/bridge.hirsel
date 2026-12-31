@@ -1,0 +1,130 @@
+type BridgeRun {
+    clock: Clock,
+    repeats: u64,
+}
+
+type BridgeTimes {
+    ns: List[u64],
+    rows: u64,
+    physical: u64,
+    dictionary: bool,
+}
+
+fn bridge_equal(a: parquet.Cell, b: parquet.Cell) -> bool {
+    match (a, b) {
+        (Missing, Missing) => true,
+        (Signed(x), Signed(y)) => x == y,
+        (Unsigned(x), Unsigned(y)) => x == y,
+        (Real(x), Real(y)) => float.to_bits64(x) == float.to_bits64(y),
+        (Flag(x), Flag(y)) => x == y,
+        (Chars(x), Chars(y)) => x == y,
+        (Octets(x), Octets(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Keep each decoded group live and time just its conversion. Check the last
+/// frame against the original physical rows, including nulls and empty strings.
+fn bridge_group(g: parquet.ColumnGroup, run: BridgeRun) -> Result[BridgeTimes, String] {
+    let mut ns: List[u64] = list.with_capacity(run.repeats)
+    let mut last: Option[dataframe.Frame] = None
+    for _ in 0u64 .. run.repeats {
+        last = None
+        let now = host.mono_ns(run.clock)
+        let answer = dataframe.from_parquet_group(g)
+        let elapsed = host.mono_ns(run.clock) - now
+        last = Some(answer ?=> |_| "cannot convert column group")
+        list.push(mut ns, elapsed)
+    }
+    let f = option.unwrap(take last)
+    let rows = parquet.group_surviving_rows(g)
+    if dataframe.frame_rows(f) != rows {
+        return Error("unexpected surviving row count")
+    }
+    let col = dataframe.frame_column(f, parquet.group_fields(g)[0].name) ?=> |_| "missing column"
+    let physical = parquet.group_rows(g)
+    let all = parquet.group_all_pass(g)
+    let mask = parquet.group_row_mask(g)
+    let mut out = 0u64
+    for i in 0u64 .. physical {
+        if all || mask[i] != 0 {
+            if !bridge_equal(parquet.col_cell(g, 0, i), dataframe.col_cell(col, out)) {
+                return Error("value mismatch at physical row \(i)")
+            }
+            out += 1
+        }
+    }
+    if out != rows {
+        return Error("incorrect row mask")
+    }
+    let dictionary = rows != 0
+        && match parquet.col_layout(g, 0) {
+            Dict32Layout | Dict64Layout | DictVarLayout => true,
+            BoolLayout | Fixed32Layout | Fixed64Layout | VarLayout => false,
+        }
+    if rows != 0 && (dataframe.col_encoding(col) == Dict) != dictionary {
+        return Error("unexpected dictionary conversion")
+    }
+    Ok(BridgeTimes(ns: take ns, rows, physical, dictionary))
+}
+
+pub fn bridge_bench(
+    d: Dir,
+    path: String,
+    repeats: u64,
+    field: String,
+    mode: String,
+    predicate: String,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] {
+    let filter: Option[parquet.Pred] = match mode {
+        "all" => None,
+        "empty" => Some(Eq(clone(predicate), Octets([]))),
+        "nonempty" => Some(Gt(clone(predicate), Octets([]))),
+        "null" => Some(IsNull(clone(predicate))),
+        "present" => Some(NotNull(clone(predicate))),
+        _ => return Error("expected all, empty, nonempty, null or present"),
+    }
+    let mut data: Bytes = list.new()
+    std.file.read(d, mut data, path) ?=> |_| "cannot read Parquet file"
+    let limits = parquet.limits()
+    let file = parquet.open(data, limits) ?=> |_| "cannot open Parquet file"
+    let query = parquet.Query(columns: Some([clone(field)]), groups: None, filter: take filter)
+    let plan = parquet.plan(file, query) ?=> |_| "invalid projection or filter"
+    let times = order.max(1, repeats)
+    let run = BridgeRun(clock, repeats: times)
+    let groups = parquet.fold_column_groups(file, plan, data, [], limits, run, bridge_group)
+        ?=> |e| if let Over(limit) = e {
+            "Parquet limit: \(limit)"
+        } else {
+            "cannot decode groups"
+        }
+    let mut ns = list.filled(times, 0u64)
+    let mut rows = 0u64
+    let mut physical = 0u64
+    let mut coded = 0u64
+    for take answer in take groups {
+        let group = answer?
+        rows += group.rows
+        physical += group.physical
+        if group.dictionary {
+            coded += 1
+        }
+        for i in 0u64 .. times {
+            ns[i] += group.ns[i]
+        }
+    }
+    if rows == 0 {
+        return Error("no surviving rows to measure")
+    }
+    let mut report = string.new()
+    for elapsed in ns {
+        string.push(mut report, "query \(elapsed)\n")
+    }
+    string.push(
+        mut report, "rows \(rows) physical \(physical) groups \(list.len(plan.groups)) dictionary \(coded)\n",
+    )
+    stdout.write(out, report) ?=> |_| "output"
+    Ok(())
+}

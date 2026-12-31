@@ -11,6 +11,7 @@ pkg_v1.Package(
         ("ordered.hirsel", "main"),
         ("parallel_join.hirsel", "main"),
         ("growth.hirsel", "main"),
+        ("bridge.hirsel", "main"),
     ],
     dependencies: [
         (

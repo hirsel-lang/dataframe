@@ -1050,3 +1050,158 @@ fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), Strin
     }
     Ok(())
 }
+
+/// A single surviving value fits even when the omitted plain payload does not.
+fn check_selected_body(g: parquet.ColumnGroup, target: parquet.Cell) -> Result[(), String] {
+    let plain = parquet.group_index(g) == 1
+    let layout = parquet.col_layout(g, 0)
+    if plain != (layout == VarLayout) || (!plain && layout != DictVarLayout) {
+        return Error("unexpected blob layout")
+    }
+    let Ok(Ok(f)) = (
+        bound bytes 32768u64 {
+            from_parquet_group(g)
+        }
+    ) else {
+        return Error("selected value exceeded 32 KiB")
+    }
+    let c = result.unwrap(frame_column(f, "b"))
+    let expected = if plain {
+        1u64
+    } else {
+        68u64
+    }
+    if frame_rows(f) != expected {
+        return Error("unexpected matches")
+    }
+    for i in 0u64 .. expected {
+        if !same_cell(col_cell(c, i), target) {
+            return Error("selected value changed")
+        }
+    }
+    if (col_encoding(c) == Plain) != plain {
+        return Error("changed dictionary encoding")
+    }
+    let tiny = bound bytes 128u64 {
+        from_parquet_group(g)
+    }
+    if let Ok(Error(Capacity(_))) = tiny {
+        return Ok(())
+    }
+    Error("missing capacity refusal")
+}
+
+@test
+fn filtered_parquet_keeps_mixed_bodies(_fixtures: Dir, scratch: Dir) -> Result[(), String] {
+    let cols: List[
+        parquet.Column,
+    ] = [
+        parquet.Column(name: "i", kind: Int(64), nullable: false),
+        parquet.Column(name: "s", kind: Text, nullable: true),
+        parquet.Column(name: "b", kind: Blob, nullable: true),
+    ]
+    let mut w = result.unwrap(parquet.writer(take cols, Uncompressed, 4096))
+    let mut expected: List[Row] = list.new()
+    for group in 0u64 .. 3 {
+        let mut ids: List[i64] = list.new()
+        let mut text = string.new()
+        let mut blob: Bytes = list.new()
+        let mut t_offsets: List[u64] = [0]
+        let mut b_offsets: List[u64] = [0]
+        let mut t_valid: Bytes = list.new()
+        let mut b_valid: Bytes = list.new()
+        for i in 0u64 .. 160 {
+            let code = if group == 1 {
+                i
+            } else {
+                i % 2
+            }
+            let t = if i % 13 == 0 {
+                ""
+            } else {
+                "é\(group)-\(code)"
+            }
+            let mut b: Bytes = list.new()
+            if i % 11 != 0 {
+                list.fill(mut b, 1024, int.truncate(255u64 - code))
+            }
+            list.push(mut ids, int.narrow(i))
+            string.push(mut text, t)
+            list.append(mut blob, b)
+            list.push(mut t_offsets, list.len(string.as_bytes(text)))
+            list.push(mut b_offsets, list.len(blob))
+            list.push(
+                mut t_valid,
+                if i % 7 == 0 {
+                    0
+                } else {
+                    1
+                },
+            )
+            list.push(
+                mut b_valid,
+                if i % 17 == 0 {
+                    0
+                } else {
+                    1
+                },
+            )
+            if i > 57 {
+                list.push(
+                    mut expected,
+                    [
+                        if i % 17 == 0 {
+                            Missing
+                        } else {
+                            Octets(take b)
+                        },
+                        if i % 7 == 0 {
+                            Missing
+                        } else {
+                            Chars(take t)
+                        },
+                        Signed(int.narrow(i)),
+                    ],
+                )
+            }
+        }
+        result
+            .unwrap(parquet.push_column_group(
+            mut w,
+            [
+                Int64Col(take ids, []),
+                TextCol(take text, take t_offsets, take t_valid),
+                BlobCol(take blob, take b_offsets, take b_valid),
+            ],
+        ))
+    }
+    let data = parquet.finish(take w)
+    let limits = parquet.limits()
+    let file = result.unwrap(parquet.open(data, limits))
+    let target: parquet.Cell = Octets(list.filled(1024, 254u8))
+    let query = parquet.Query(
+        columns: Some(["b"]),
+        groups: None,
+        filter: Some(Eq("b", clone(target))),
+    )
+    let plan = result.unwrap(parquet.plan(file, query))
+    let checked = result
+        .unwrap(parquet.fold_column_groups(
+        file,
+        plan,
+        data,
+        [],
+        limits,
+        target,
+        check_selected_body,
+    ))
+    assert(list.len(checked) == 3)
+    for take answer in take checked {
+        answer?
+    }
+    let mut source = stored_bytes(scratch, data)
+    let fields: List[String] = ["b", "s", "i"]
+    let f = result.unwrap(read_parquet(mut source, Some(clone(fields)), Some(Gt("i", Signed(57)))))
+    assert(frame_names(f) == fields)
+    holds(f, fields, expected)
+}

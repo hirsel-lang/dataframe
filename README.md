@@ -191,3 +191,28 @@ first half shares one key. With `front`, the first eighth is distinct and the re
 `null` makes every fourth key null. `pairs` combines two narrow columns into distinct pairs.
 Try row counts just above powers of two to expose a final resize. For a Parquet comparison,
 run [partial and parallel groups](PARTIAL.md) on the same input.
+
+### Converting decoded Parquet groups
+
+`bridge FILE REPEATS COLUMN MODE [FILTER_COLUMN]` times `from_parquet_group` on a
+projection of one column. Use `all` as the unfiltered control, `empty` or `nonempty`
+for bytes or text, and `null` or `present` for any type. The filter defaults to the
+projected column. Supply a separate filter column to select fixed-width rows using a
+string predicate, for example.
+
+```sh
+hirsel build bench --release -o frames
+./frames bridge hits.parquet 8 Referer nonempty
+./frames bridge hits.parquet 8 Referer all
+./frames bridge hits.parquet 8 UserID nonempty Referer
+hirsel prof run bench --release --out bridge.hprof -- bridge hits.parquet 12 Referer nonempty
+hirsel prof top bridge.hprof
+hirsel prof annotate bridge.hprof hirsel.ai/dataframe@1/dataframe/append_group --code
+```
+
+The driver reads the file into memory and decodes each group once. Each `query`
+line sums the conversion time in nanoseconds for one repeat across the groups.
+After timing, it checks the last frame against every surviving physical cell in order.
+The report gives surviving and physical row counts, planned groups and how many
+nonempty groups used a dictionary. Record these counts when comparing files.
+The whole-process profile also includes decoding and the cell checks.

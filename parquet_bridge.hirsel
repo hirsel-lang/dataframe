@@ -202,6 +202,33 @@ fn append_strings(
     }
 }
 
+/// Append the selected physical rows directly. Null and empty values both
+/// contribute zero bytes, but only the column validity mask marks nulls.
+fn append_selected_strings(mut onto: Body, g: parquet.ColumnGroup, c: u64, picks: List[u32]) {
+    if let Vars(mut offsets, mut chars) = onto.data {
+        let mut total = 0u64
+        for row in picks {
+            total += parquet.col_var_len(g, c, int.widen(row))
+        }
+        list.reserve(mut chars, total)
+        for row in picks {
+            list.append(mut chars, parquet.col_var_bytes(g, c, int.widen(row)))
+            list.push(mut offsets, list.len(chars))
+        }
+    }
+    let valid = parquet.col_valid(g, c)
+    let len = list.len(picks)
+    append_nulls(
+        mut onto.nulls,
+        if list.is_empty(valid) {
+            mask_all_valid(len)
+        } else {
+            pick_mask(mask_from_byte_flags(valid), picks)
+        },
+    )
+    onto.len += len
+}
+
 fn append_nulls(mut onto: NullMask, more: NullMask) {
     if onto.nulls + more.nulls != 0 {
         if onto.nulls == 0 {
@@ -259,7 +286,7 @@ fn is_dict(g: parquet.ColumnGroup, c: u64) -> bool {
 }
 
 /// A dictionary column of a group, with its codes and its dictionary.
-fn coded_group(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
+fn coded_group(g: parquet.ColumnGroup, c: u64, t: DType, picks: List[u32]) -> Body {
     let count = parquet.col_dict_entry_count(g, c)
     let mut data = empty_data(t, count)
     append_words32(mut data, bytes32(parquet.col_dict_u32(g, c)))
@@ -268,10 +295,17 @@ fn coded_group(g: parquet.ColumnGroup, c: u64, t: DType) -> Body {
         let mut reserved = true
         append_strings(mut data, g, c, 0, no_hint(), mut reserved)
     }
-    let codes = narrow_ids(parquet.col_dict_ids(g, c), count)
+    let ids = parquet.col_dict_ids(g, c)
+    let codes = if parquet.group_all_pass(g) {
+        narrow_ids(ids, count)
+    } else if count > 65535 {
+        Codes32(pick_dense(ids, picks, NONE))
+    } else {
+        gather_codes_dense(narrow_ids(ids, count), picks)
+    }
     let dict = shared.new(full_body(t, count, take data))
     if !parquet.group_fields(g)[c].nullable {
-        coded_with_nulls(take codes, take dict, mask_all_valid(parquet.group_rows(g)))
+        coded_with_nulls(take codes, take dict, mask_all_valid(parquet.group_surviving_rows(g)))
     } else {
         coded_from(take codes, take dict)
     }
@@ -398,10 +432,13 @@ fn make_plain(mut parts: List[Body], t: DType, rows: u64) {
 
 /// Adds rows to a column, which is one plain body or coded bodies with different dictionaries.
 fn append_part(mut parts: List[Body], take b: Body, rows: u64) {
-    let coded = is_coded(b)
-    if coded && (list.is_empty(parts) || is_coded(parts[0])) {
-        let last = list.len(parts)
-        if last == 0 || !append_coded(mut parts[last - 1], b) {
+    if list.is_empty(parts) {
+        list.push(mut parts, take b)
+        return
+    }
+    if is_coded(b) && is_coded(parts[0]) {
+        let last = list.len(parts) - 1
+        if !append_coded(mut parts[last], b) {
             list.push(mut parts, take b)
         }
         return
@@ -647,7 +684,16 @@ fn append_group(
     }
     for c in 0u64 .. list.len(types) {
         let t = types[c]
-        if all && !is_dict(g, c) {
+        if is_dict(g, c) {
+            append_part(mut into.cols[c], coded_group(g, c, t, picks), rows)
+            continue
+        }
+        if !all && parquet.col_layout(g, c) == VarLayout {
+            make_plain(mut into.cols[c], t, kept)
+            append_selected_strings(mut into.cols[c][0], g, c, picks)
+            continue
+        }
+        if all {
             make_plain(mut into.cols[c], t, rows)
             let mut res = into.reserved[c]
             if c < list.len(hints) {
@@ -658,24 +704,11 @@ fn append_group(
             into.reserved[c] = res
             continue
         }
-        let b = if is_dict(g, c) {
-            coded_group(g, c, t)
-        } else {
-            let n = parquet.group_rows(g)
-            let mut b = full_body(t, 0, empty_data(t, n))
-            let mut res = true
-            append_group_plain(mut b, g, c, n, no_hint(), mut res)
-            take b
-        }
-        append_part(
-            mut into.cols[c],
-            if all {
-                take b
-            } else {
-                gather(b, picks)
-            },
-            rows,
-        )
+        let n = parquet.group_rows(g)
+        let mut b = full_body(t, 0, empty_data(t, n))
+        let mut res = true
+        append_group_plain(mut b, g, c, n, no_hint(), mut res)
+        append_part(mut into.cols[c], gather_dense(b, picks), rows)
     }
     Ok(())
 }
