@@ -139,3 +139,139 @@ fn report_regions(
     stdout.write(out, report) ?=> |_| "output"
     Ok(())
 }
+
+type MergeShape {
+    batches: u64,
+    per_batch: u64,
+    common: u64,
+    prefix: String,
+}
+
+fn merge_input(shape: MergeShape, batch: u64) -> dataframe.GroupPartial {
+    let mut keys: Bytes = list.new()
+    let mut values: Bytes = list.new()
+    let mut ko: List[u64] = [0]
+    let mut vo: List[u64] = [0]
+    for i in 0u64 .. shape.per_batch {
+        let id = if i < shape.common {
+            (i + batch) % shape.common
+        } else {
+            i + batch * (shape.per_batch - shape.common)
+        }
+        let mark = if (id + batch) % 2 == 0 {
+            "a"
+        } else {
+            "z"
+        }
+        list.append(mut keys, string.as_bytes("\(shape.prefix)k\(id)"))
+        list.append(mut values, string.as_bytes("\(shape.prefix)\(shape.prefix)\(mark)\(id)"))
+        list.push(mut ko, list.len(keys))
+        list.push(mut vo, list.len(values))
+    }
+    let ids = result.unwrap(dataframe.col_text("k", take ko, take keys, None))
+    let words = result.unwrap(dataframe.col_text("v", take vo, take values, None))
+    let ns: List[i64] = list.filled(shape.per_batch, int.narrow(batch + 1))
+    let seq = result.unwrap(dataframe.col_i64("b", take ns, None))
+    let f = result.unwrap(dataframe.frame_new([take ids, take words, take seq]))
+    result
+        .unwrap(dataframe.partial_group_by(
+        f,
+        ["k"],
+        [("total", Sum("b")), ("n", Count("v")), ("least", Min("v"))],
+    ))
+}
+
+fn verify_merged(shape: MergeShape, answer: dataframe.Frame) -> Result[(), String] {
+    let distinct = shape.per_batch - shape.common
+    let size = shape.common + distinct * shape.batches
+    if dataframe.frame_rows(answer) != size {
+        return Error("unexpected group count")
+    }
+    let k = result.unwrap(dataframe.frame_column(answer, "k"))
+    let v = result.unwrap(dataframe.frame_column(answer, "least"))
+    let n = result.unwrap(dataframe.frame_column(answer, "n"))
+    let s = result.unwrap(dataframe.frame_column(answer, "total"))
+    for i in 0u64 .. size {
+        let (count, sum, mark) = if i < shape.common {
+            (shape.batches, shape.batches * (shape.batches + 1) / 2, "a")
+        } else {
+            let at = (i - shape.common) / distinct
+            (
+                1u64,
+                at + 1,
+                if i % 2 == at % 2 {
+                    "a"
+                } else {
+                    "z"
+                },
+            )
+        }
+        let Chars(key) = dataframe.col_cell(k, i) else {
+            return Error("missing string key")
+        }
+        let Chars(value) = dataframe.col_cell(v, i) else {
+            return Error("missing string minimum")
+        }
+        let Signed(rows) = dataframe.col_cell(n, i) else {
+            return Error("missing count")
+        }
+        let Signed(total) = dataframe.col_cell(s, i) else {
+            return Error("missing sum")
+        }
+        if rows != int.narrow(count)
+            || total != int.narrow(sum)
+            || key != "\(shape.prefix)k\(i)"
+            || value != "\(shape.prefix)\(shape.prefix)\(mark)\(i)" {
+            return Error("unexpected result at group \(i)")
+        }
+    }
+    Ok(())
+}
+
+pub fn merge_bench(
+    mode: String,
+    repeats: u64,
+    batches: u64,
+    per_batch: u64,
+    width: u64,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] {
+    if batches < 2 || per_batch == 0 || batches > 0xfffffffe / per_batch {
+        return Error("need at least two batches with 1 to 4294967294 total rows")
+    }
+    let common = match mode {
+        "apart" => 0u64,
+        "half" => per_batch / 2,
+        "same" => per_batch,
+        _ => return Error("expected apart, half or same"),
+    }
+    let mut prefix = string.new()
+    for _ in 0u64 .. width {
+        string.push(mut prefix, "x")
+    }
+    let shape = MergeShape(batches, per_batch, common, prefix: take prefix)
+    let mut parts: List[dataframe.GroupPartial] = list.with_capacity(batches)
+    for i in 0u64 .. batches {
+        list.push(mut parts, merge_input(shape, i))
+    }
+    let mut report = string.new()
+    let mut last: Option[dataframe.Frame] = None
+    for _ in 0u64 .. order.max(1, repeats) {
+        last = None
+        let now = host.mono_ns(clock)
+        let mut fold = result.unwrap(dataframe.group_fold(parts[0]))
+        for i in 1u64 .. batches {
+            fold = result.unwrap(dataframe.push_groups(fold, parts[i]))
+        }
+        let merged = result.unwrap(dataframe.folded_groups(fold))
+        last = Some(result.unwrap(dataframe.finish_groups(merged)))
+        let elapsed = host.mono_ns(clock) - now
+        string.push(mut report, "query \(elapsed)\n")
+    }
+    let answer = option.unwrap(take last)
+    verify_merged(shape, answer)?
+    string.push(mut report, "rows \(dataframe.frame_rows(answer))\n")
+    stdout.write(out, report) ?=> |_| "output"
+    Ok(())
+}

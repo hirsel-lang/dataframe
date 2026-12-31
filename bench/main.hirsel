@@ -153,6 +153,12 @@ pub fn main(
         }
         return parallel_join_bench(tasks, cores, root, hits, repeats, workers, clock, out)
     }
+    if q == "merge-groups" {
+        let batches: u64 = int.parse(option.unwrap(args.get(argv, 3))) ?=> |_| "provide batches"
+        let size: u64 = int.parse(option.unwrap(args.get(argv, 4))) ?=> |_| "provide batch size"
+        let width: u64 = int.parse(option.unwrap(args.get(argv, 5))) ?=> |_| "provide prefix length"
+        return merge_bench(hits, repeats, batches, size, width, clock, out)
+    }
     if q == "partial" {
         return partial_bench(root, hits, repeats, clock, out)
     }

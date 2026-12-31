@@ -115,3 +115,27 @@ hirsel prof tail tasks.hprof
 hirsel prof run bench --release --frozen --source-root "$PWD" --no-cpu --mem=sampled --out memory.hprof -- parallel-groups hits_0.parquet 5 2
 hirsel prof peak-mem memory.hprof
 ```
+
+### Merging precomputed string groups
+
+Use `merge-groups MODE REPEATS BATCHES GROUPS PREFIX` to separate merging from input
+decoding and the first reduction. Each batch contains `GROUPS` distinct text keys.
+`apart` gives each batch new keys. `half` shares the first half of each batch across
+all batches. `same` shares every key and rotates their input order. Set `PREFIX` to
+the number of shared ASCII bytes before the key suffix. The string minimum compares
+twice that prefix length.
+
+```sh
+hirsel build bench --release --frozen -o frames
+./frames merge-groups apart 5 8 8192 80
+./frames merge-groups half 5 8 8192 80
+./frames merge-groups same 5 8 8192 80
+hirsel prof run bench --release --frozen --out merge.hprof -- merge-groups half 24 8 8192 80
+hirsel prof top merge.hprof
+hirsel prof annotate merge.hprof hirsel.ai/dataframe@1/dataframe/selected_strings --code
+```
+
+Each `query` line reports nanoseconds to fold the ordered partials and finish the
+result. At least two batches are required. The driver checks every key, count,
+integer sum and minimum of the final result against the input construction. The
+whole-process profile also includes input preparation and verification.

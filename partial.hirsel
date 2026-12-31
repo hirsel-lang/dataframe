@@ -290,11 +290,103 @@ pub fn finish_groups(state: GroupPartial) -> Result[Frame, Fault] {
     ))
 }
 
+/// Pick from the two decoded bodies without allocating their concatenation. Adjacent
+/// rows from one body share a single copy, even across a run of empty strings.
+fn selected_strings(a: Shared[Body], b: Shared[Body], rows: List[u32]) -> Shared[Body] {
+    let (Vars(ax, ac), Vars(bx, bc)) = (view a.data, view b.data) else {
+        fail("expected decoded string partials")
+    }
+    let n = list.len(rows)
+    let mut offsets: List[u64] = list.with_capacity(n + 1)
+    list.push(mut offsets, 0)
+    let mut total = 0u64
+    for row in rows {
+        let i: u64 = int.widen(row)
+        total += if i < a.len {
+            ax[i + 1] - ax[i]
+        } else {
+            let j = i - a.len
+            bx[j + 1] - bx[j]
+        }
+        list.push(mut offsets, total)
+    }
+    let mut chars: Bytes = list.with_capacity(total)
+    let mut start = 0u64
+    for end in 1u64 .. n + 1 {
+        let last: u64 = int.widen(rows[end - 1])
+        if end < n && last + 1 != a.len && int.widen(rows[end]) == last + 1 {
+            continue
+        }
+        let first: u64 = int.widen(rows[start])
+        if last < a.len {
+            list.append(mut chars, list.slice(ac, ax[first], ax[last + 1]))
+        } else {
+            list.append(mut chars, list.slice(bc, bx[first - a.len], bx[last + 1 - a.len]))
+        }
+        start = end
+    }
+    let nulls = if a.nulls.nulls + b.nulls.nulls == 0 {
+        mask_all_valid(n)
+    } else {
+        let mut both = clone(a.nulls)
+        append_nulls(mut both, b.nulls)
+        pick_mask(both, rows)
+    }
+    shared
+        .new(Body(dtype: a.dtype, len: n, nulls: take nulls, data: Vars(take offsets, take chars)))
+}
+
+/// Each partial has unique keys. Look up only the right keys and keep the
+/// first occurrence in left-to-right order, including the single null key.
+fn merge_string_keys(a: Column, b: Column) -> Result[(Groups, List[Column]), Fault] {
+    same_column(a, b)?
+    let x = view a.body
+    let y = view b.body
+    let n = x.len + y.len
+    if n > MAX_ROWS {
+        return Error(LengthMismatch(n, MAX_ROWS))
+    }
+    let Keys(
+        index: take index,
+        ids: take left,
+        firsts: take first,
+    ) = factorize(x, All(x.len), Keyed, true)
+    let found = find_values(index, y, All(y.len))
+    let mut ids = take left
+    let mut firsts = take first
+    list.reserve(mut ids, y.len)
+    list.reserve(mut firsts, y.len)
+    for i in 0u64 .. y.len {
+        let id = if y.nulls.nulls != 0 && !mask_is_valid(y.nulls, i) {
+            index.null_id
+        } else {
+            found[i]
+        }
+        if id == NONE {
+            list.push(mut ids, int.narrow(list.len(firsts)))
+            list.push(mut firsts, int.narrow(x.len + i))
+        } else {
+            list.push(mut ids, id)
+        }
+    }
+    let count = list.len(firsts)
+    let body = if count == x.len {
+        shared.share(x)
+    } else {
+        selected_strings(x, y, firsts)
+    }
+    let g = Groups(whole: false, count, ids: take ids, firsts: take firsts)
+    Ok((take g, [Column(name: clone(a.name), body: take body)]))
+}
+
 fn merge_keys(left: GroupPartial, right: GroupPartial) -> Result[(Groups, List[Column]), Fault] {
     let a = parts(left.keys)
     let b = parts(right.keys)
     if list.len(a) != list.len(b) {
         return Error(LengthMismatch(list.len(a), list.len(b)))
+    }
+    if list.len(a) == 1 && family(a[0].head.body.dtype) == Chars {
+        return merge_string_keys(a[0].head, b[0].head)
     }
     let mut cols: List[Column] = list.with_capacity(list.len(a))
     for k in 0u64 .. list.len(a) {
@@ -368,6 +460,39 @@ fn same_measure(a: Measure, b: Measure) -> Result[(), Fault] {
     Ok(())
 }
 
+/// Each existing group has at most one challenger, so compare only shared
+/// groups. Keep the left value for ties and omit null challengers.
+fn merge_string_extrema(x: Shared[Body], y: Shared[Body], g: Groups, most: bool) -> Reduction {
+    let mut winners: List[u32] = if g.whole {
+        [0u32]
+    } else {
+        clone(g.firsts)
+    }
+    let want = if most {
+        Greater
+    } else {
+        Less
+    }
+    let mut changed = g.count != x.len
+    for i in 0u64 .. y.len {
+        let j = right_group(g, x.len, i)
+        if j < x.len
+            && mask_is_valid(y.nulls, i)
+            && (
+                !mask_is_valid(x.nulls, j)
+                    || list.compare_bytes(string_at(y, i), string_at(x, j)) == want
+            ) {
+            winners[j] = int.narrow(x.len + i)
+            changed = true
+        }
+    }
+    if changed {
+        PerGroup(selected_strings(x, y, winners))
+    } else {
+        PerGroup(shared.share(x))
+    }
+}
+
 fn merge_measure(a: Measure, b: Measure, left: u64, g: Groups) -> Result[Measure, Fault] {
     same_measure(a, b)?
     let state = match (a.state, b.state) {
@@ -381,14 +506,18 @@ fn merge_measure(a: Measure, b: Measure, left: u64, g: Groups) -> Result[Measure
                 merge_counts(xs, ys, g)
             },
             Min(_) | Max(_) => {
-                let both = concat_bodies(x, y)?
                 let most = if let Max(_) = a.agg {
                     true
                 } else {
                     false
                 }
-                let winners = best_rows(both, All(both.len), g, most)
-                PerGroup(shared.new(gather(both, winners)))
+                if family(x.dtype) == Chars {
+                    merge_string_extrema(x, y, g, most)
+                } else {
+                    let both = concat_bodies(x, y)?
+                    let winners = best_rows(both, All(both.len), g, most)
+                    PerGroup(shared.new(gather(both, winners)))
+                }
             },
             CountDistinct(_) | Sum(_) | Mean(_) => return Error(BadColumn(clone(b.name))),
         },
