@@ -83,7 +83,7 @@ before any row of that batch enters the stream. Correct the input and retry.
 A failed spill or record admission returns `Spill(...)` and poisons the stream.
 
 The three workspace arguments are sorter memory bytes, scratch file bytes and
-merge fan-in. The [spill package](https://github.com/hirsel-lang/collections/tree/5c598c304571c293a6cd449787c08ffe7151b25e/spill)
+merge fan-in. The [spill package](https://github.com/hirsel-lang/collections/tree/cbd8da47811c1cc0ffa8a35cb665ceef51493cb2/spill)
 owns the sort and equal-key replay. A packed key and its projections must fit
 in one record. `RecordLimit(n)` reports the permitted byte count. The caller's
 memory budget also covers the input batch, schema, one reusable record buffer,

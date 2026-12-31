@@ -58,10 +58,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/spill",
                     major: 1,
-                    root: "sha256:4d19dcb9f022988acd90ebbdd059231c751a1be7d866a2863f86e4c697344f08",
+                    root: "sha256:323c907c5eae3f5bcfaa68792912e7b24c47c509c92f00114670396bc5ef7a16",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/collections",
-                        rev: "cb04a16d936caae9db034bbdc1e82bd9f0956cbb",
+                        rev: "cbd8da47811c1cc0ffa8a35cb665ceef51493cb2",
                         dir: Some("spill"),
                     ),
                     authority: [Dir],
