@@ -32,10 +32,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/parquet",
                     major: 3,
-                    root: "sha256:21c0e28761c978cf4e409853f4c38c452aa83819af87c21afdb070423f01ab7f",
+                    root: "sha256:35cae95785b85026d220ed512d6fd389c400e0cf1d820f4fb51cc95b6403e131",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/parquet",
-                        rev: "11c20051fdab87b2181b915fc22dd511e9d5ef0b",
+                        rev: "f93eb76c3f67b443b67744e8f73ecb466585750f",
                     ),
                     authority: [Tasks],
                 ),
@@ -58,10 +58,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/spill",
                     major: 1,
-                    root: "sha256:407030adda85f2576cfbf9f7ee324b9b66f03313060442cf09c59a2b1fa2d1a3",
+                    root: "sha256:f39030220f68a48d5d3369d61c2e08f39907a1ac8921c0948b3fe4e4138722dc",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/collections",
-                        rev: "7bbcc72bd9813f2e272d3fa1f43c0859d1f2a162",
+                        rev: "5c598c304571c293a6cd449787c08ffe7151b25e",
                         dir: Some("spill"),
                     ),
                     authority: [Dir],

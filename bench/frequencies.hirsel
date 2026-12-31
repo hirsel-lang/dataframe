@@ -5,15 +5,23 @@ fn frequency_once(
     keys: List[String],
     distinct: Option[String],
     sums: List[String],
-) -> Result[dataframe.Frequencies, String] waits {
+    clock: Clock,
+) -> Result[(dataframe.Frequencies, u64, u64, u64), String] waits {
     let mut groups = dataframe.frequencies(root, budget, 64u64 << 30, 16)
         ?=> |_| "workspace refused"
+    let mut prepare = 0u64
+    let mut push = 0u64
     for batch in parts {
+        let start = host.mono_ns(clock)
         let piece = dataframe.frequency_batch(batch, keys, distinct, sums) ?=> |_| "bad input"
+        let ready = host.mono_ns(clock)
         dataframe.push_frequencies(mut groups, take piece) ?=> |_| "cannot enqueue run"
+        prepare += ready - start
+        push += host.mono_ns(clock) - ready
     }
+    let start = host.mono_ns(clock)
     let result = dataframe.finish_frequencies(take groups, 10, MostRows) ?=> |_| "cannot merge runs"
-    Ok(take result)
+    Ok((take result, prepare, push, host.mono_ns(clock) - start))
 }
 
 fn frequency_output(f: dataframe.Frequencies) -> String {
@@ -43,9 +51,18 @@ pub fn frequency_bench(
     out: Stdout,
 ) -> Result[(), String] waits {
     let (keys, distinct, sums): (List[String], Option[String], List[String]) = match q {
-        "frequencies" => (["RegionID"], Some("UserID"), ["AdvEngineID", "ResolutionWidth"]),
+        "frequencies"
+            | "frequent-clustered" => (
+            ["RegionID"],
+            Some("UserID"),
+            ["AdvEngineID", "ResolutionWidth"],
+        ),
         "frequent-values" => (["URL"], None, []),
         "frequent-pairs" => (["WatchID", "ClientIP"], None, ["IsRefresh", "ResolutionWidth"]),
+        "frequent-ids" => (["UserID"], None, []),
+        "frequent-mixed" => (["UserID", "SearchPhrase"], None, []),
+        "frequent-skew" => (["SearchPhrase"], None, []),
+        "frequent-sparse" => (["MobilePhoneModel"], Some("UserID"), []),
         _ => return Error("expected a frequency workload"),
     }
     let mut columns = clone(keys)
@@ -55,11 +72,31 @@ pub fn frequency_bench(
     for name in sums {
         list.push(mut columns, clone(name))
     }
-    let batches = partial_batches(load(root, hits, columns))
+    let frame = load(root, hits, columns)
+    let mut batches: List[dataframe.Frame] = match q {
+        "frequent-clustered" | "frequent-ids" | "frequent-mixed" => [take frame],
+        _ => partial_batches(frame),
+    }
+    if q == "frequent-sparse" {
+        for i in 0u64 .. list.len(batches) {
+            let keep: dataframe.Expr = Lt(box.new(LitText("")), col("MobilePhoneModel"))
+            let selected = dataframe.frame_filter(batches[i], keep)
+            batches[i] = result.unwrap(take selected)
+        }
+    }
+    let mut visible = 0u64
+    for batch in batches {
+        visible += dataframe.frame_rows(batch)
+    }
     let mut answer = string.new()
     for i in 0u64 .. order.max(1, repeats) {
         let start = host.mono_ns(clock)
-        let result = frequency_once(root, batches, budget, keys, distinct, sums)?
+        let (
+            take result,
+            prepare,
+            push,
+            finish,
+        ) = frequency_once(root, batches, budget, keys, distinct, sums, clock)?
         let ns = host.mono_ns(clock) - start
         let text = frequency_output(result)
         if i > 0 && text != answer {
@@ -69,7 +106,7 @@ pub fn frequency_bench(
         if repeats > 0 {
             let io = result.io
             stdout.write(
-                out, "query \(ns) runs \(io.runs) passes \(io.passes) write \(io.bytes_written) read \(io.bytes_read) peak \(io.peak_scratch_bytes)\n",
+                out, "query \(ns) runs \(io.runs) passes \(io.passes) write \(io.bytes_written) read \(io.bytes_read) peak \(io.peak_scratch_bytes) prepare \(prepare) push \(push) finish \(finish) visible \(visible) records \(io.rows) tuples \(io.groups)\n",
             )
                 ?=> |_| "write"
         }

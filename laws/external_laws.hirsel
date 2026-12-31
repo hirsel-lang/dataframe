@@ -267,6 +267,60 @@ fn external_groups_combine_weighted_and_individual_records(_fixtures: Dir, scrat
 }
 
 @test
+fn external_groups_combine_clustered_visible_tuples_across_runs(
+    _fixtures: Dir,
+    scratch: Dir,
+) waits {
+    let values = [-536870913i32, -536870912i32, 536870911i32, 536870912i32]
+    let mut keys: List[i64] = []
+    let mut users: List[i64] = []
+    let mut widths: List[i32] = []
+    let mut live: List[i64] = []
+    for row in 0u64 .. 16386 {
+        let user = row / 8
+        let key = user % 4
+        list.push(mut keys, int.narrow(key))
+        list.push(mut users, int.narrow(user))
+        list.push(mut widths, values[key])
+        list.push(mut live, int.narrow(row % 2))
+    }
+    let f = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("k", take keys, None)),
+        result.unwrap(col_i64("u", take users, None)),
+        column("v", full_body(I32, 16386, I32s(take widths))),
+        result.unwrap(col_i64("live", take live, None)),
+    ]))
+    let selected = result.unwrap(frame_filter(f, Eq(box.new(Col("live")), box.new(LitI64(1)))))
+    let single = result.unwrap(frame_take(selected, [0, 4, 8, 12]))
+    for budget in [8192u64, 1048576u64] {
+        let mut table = frequency_input(scratch, budget)
+        for _ in 0u64 .. 2 {
+            let batch = result.unwrap(frequency_batch(selected, ["k"], Some("u"), ["v"]))
+            result.unwrap(push_frequencies(mut table, take batch))
+        }
+        let batch = result.unwrap(frequency_batch(single, ["k"], Some("u"), ["v"]))
+        result.unwrap(push_frequencies(mut table, take batch))
+        let answer = result.unwrap(finish_frequencies(take table, 4, MostDistinct))
+        assert(answer.groups == 4 && list.len(answer.top) == 4)
+        assert(answer.io.rows == 4102 && answer.io.groups == 2049)
+        assert((answer.io.runs > 1) == (budget == 8192))
+        for j in 0u64 .. 4 {
+            let (expected, distinct) = if j == 0 {
+                (4099u64, 513u64)
+            } else {
+                (4097u64, 512u64)
+            }
+            let row = answer.top[j]
+            assert(same_cell(row.key[0], Signed(int.narrow(j))))
+            assert(row.rows == expected && row.distinct == distinct)
+            let total = int.widen::[i32, i64](values[j]) * int.narrow::[u64, i64](expected)
+            assert(same_cell(row.sums[0], Signed(total)))
+        }
+    }
+}
+
+@test
 fn sparse_keys_preserve_repeated_absent_and_reordered_positions() {
     let mut words: List[String] = []
     let mut ends: List[u64] = []

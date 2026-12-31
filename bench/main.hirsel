@@ -120,7 +120,7 @@ pub fn main(
     let hits = string.from(option.unwrap(args.get(argv, 1)))
     let repeats: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))
     let stream = q == "external-order" || q == "external-join"
-    if stream || q == "frequencies" || q == "frequent-values" || q == "frequent-pairs" {
+    if stream || q == "frequencies" || string.starts_with(q, "frequent-") {
         let workspace: u64 = int.parse(option.unwrap(args.get(argv, 3)))
             ?=> |_| "provide a workspace size in bytes"
         if stream {

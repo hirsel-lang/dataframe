@@ -44,8 +44,10 @@ For high-cardinality streaming joins and sort, see [ordered runs](ORDERED.md).
 
 For repeated keys a batch may combine equal tuples before sorting. The tuple includes
 the distinct metric, so a user appearing in two batches is counted once per group.
-The row weight preserves event counts. Sampling only decides whether to try combining
-and can never discard rows. `summary.io.rows` counts records entering the sorter
+The row weight preserves event counts. The sample takes adjacent pairs of visible
+rows across the batch. This catches clusters shorter than the interval between
+samples. Sampling only decides whether to try combining and can never discard
+rows. `summary.io.rows` counts records entering the sorter
 after this reduction. `summary.io.groups` counts sorted tuples including a distinct
 suffix when present. The I/O fields count bytes in scratch operations, excluding
 filesystem metadata and device write amplification.
@@ -63,6 +65,11 @@ and almost-unique pairs in the same experiment.
 hirsel test . --frozen --grant Fs --filter external_groups --filter external_totals --filter sparse_keys
 hirsel build bench --release --frozen -o frames
 ./frames frequencies hits_0.parquet 5 8388608
+./frames frequent-clustered hits_0.parquet 5 8388608
+./frames frequent-ids hits_0.parquet 5 8388608
+./frames frequent-mixed hits_0.parquet 5 8388608
+./frames frequent-skew hits_0.parquet 5 8388608
+./frames frequent-sparse hits_0.parquet 5 8388608
 ./frames frequent-values hits_0.parquet 5 8388608
 ./frames frequent-pairs hits_0.parquet 5 8388608
 hirsel prof run bench --frozen --release --set host.prof.stack_bytes=65408 --out counts.hprof -- frequencies hits_0.parquet 40 8388608
@@ -70,8 +77,17 @@ hirsel prof top counts.hprof
 ```
 
 Supply [the first ClickBench Parquet shard](https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet).
-The [driver](bench/frequencies.hirsel) loads and splits it once. Each timed iteration
-includes local grouping, key encoding, sorting, I/O, reduction and selection. Formatting
-and output comparison follow the timer. The three cases respectively use a region and
-distinct user with two sums, URLs with common prefixes, and pairs of IDs with two sums.
-Repeat with a larger workspace and compare the final output as well as the run counters.
+The [driver](bench/frequencies.hirsel) loads and prepares the input once.
+`frequencies` counts distinct users and two sums per region in 65,536-row batches.
+`frequent-clustered` does the same work in one batch. The output must match,
+including ties. `frequent-ids` and `frequent-mixed` also use one batch, grouping
+by user alone and by user with search phrase. The remaining cases use 65,536-row
+batches. They cover skewed search phrases, distinct users per nonempty phone
+model, URLs with common prefixes and nearly unique ID pairs with two sums.
+
+Each iteration reports nanoseconds for the whole query and its three stages.
+`prepare` includes local grouping and encoding, `push` includes any run flushes,
+and `finish` includes the remaining sort, merge, reduction and selection.
+`visible`, `records` and `tuples` show the input, sorter and distinct tuple counts.
+Formatting and output comparison follow the timer. Repeat with a larger workspace
+and compare the final output as well as the run counters.

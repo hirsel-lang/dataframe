@@ -118,7 +118,8 @@ type LocalGroups {
     sums: List[List[Total]],
 }
 
-/// Only combine keys when a small, evenly spaced sample repeats.
+/// Sample adjacent pairs across the batch so a stride longer than most
+/// runs does not hide clustered repeats.
 /// Include the distinct column in the key so the global reducer can
 /// still recognize a value that appears in several earlier batches.
 fn local_groups(
@@ -145,10 +146,13 @@ fn local_groups(
     if let Some(i) = extra {
         list.push(mut keys, share_column(f.cols[i]))
     }
-    let sample = order.min(n, 2048)
+    let pairs = order.min(n / 2, 1024)
+    let sample = 2 * pairs
     let mut indices: List[u32] = list.with_capacity(sample)
-    for i in 0u64 .. sample {
-        list.push(mut indices, int.narrow(row_at(rows, i * n / sample)))
+    for i in 0u64 .. pairs {
+        let at = i * n / pairs
+        list.push(mut indices, int.narrow(row_at(rows, at)))
+        list.push(mut indices, int.narrow(row_at(rows, at + 1)))
     }
     let seen = group_rows(keys, Listed(take indices)).count
     if seen * 64 > sample * 63 {
@@ -217,15 +221,22 @@ pub fn frequency_batch(
                 }
                 let end = list.len(out)
                 if option.is_some(extra) {
-                    list.put_word_le(mut out, prefix)
+                    // The sorter rejects keys longer than u32 before the fold.
+                    list.put_word_le(mut out, int.truncate::[u64, u32](prefix))
                 }
                 match local {
                     None => {
                         for k in measures {
                             let b = view f.cols[k].body
                             if body_valid(b, row) {
-                                list.push(mut out, 1)
-                                list.put_word_le(mut out, order_number(b, row) ^ SIGN)
+                                let word = order_number(b, row) ^ SIGN
+                                if b.dtype == I32 {
+                                    list.push(mut out, 4)
+                                    list.put_word_le(mut out, int.truncate::[u64, u32](word))
+                                } else {
+                                    list.push(mut out, 8)
+                                    list.put_word_le(mut out, word)
+                                }
                             } else {
                                 list.push(mut out, 0)
                             }
@@ -240,7 +251,7 @@ pub fn frequency_batch(
                                 if total.high != signed_of(total.low) >> 63 {
                                     return Error(SumOverflow("local aggregation"))
                                 }
-                                list.push(mut out, 1)
+                                list.push(mut out, 8)
                                 list.put_word_le(mut out, total.low)
                             }
                         }
@@ -442,7 +453,7 @@ fn fold_record(
 ) -> Result[(), FrequencyError] {
     let extended = option.is_some(layout.distinct)
     let end: u64 = if extended {
-        list.word_le(value, 0)
+        int.widen(list.word_le::[u32](value, 0))
     } else {
         list.len(key)
     }
@@ -461,16 +472,21 @@ fn fold_record(
         acc.distinct += 1
     }
     let mut at = if extended {
-        8u64
+        4u64
     } else {
         0u64
     }
     for i in 0u64 .. list.len(acc.totals) {
-        if value[at] != 0 {
-            add_word(mut acc.totals[i], Signed, list.word_le(value, at + 1))
-            at += 8
+        let width = value[at]
+        if width != 0 {
+            let word = if width == 4 {
+                word_i32(list.word_le::[i32](value, at + 1))
+            } else {
+                list.word_le(value, at + 1)
+            }
+            add_word(mut acc.totals[i], Signed, word)
         }
-        at += 1
+        at += 1 + int.widen::[u8, u64](width)
     }
     let weight = if at == list.len(value) {
         1u64
