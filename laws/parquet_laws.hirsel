@@ -1,4 +1,4 @@
-fn stored(scratch: Dir, take w: parquet.Writer) -> HostFile waits {
+fn stored(scratch: Dir, take w: parquet.Writer) -> HostFile {
     result.unwrap(std.file.write(scratch, "f.parquet", parquet.finish(take w)))
     result.unwrap(std.file.open(scratch, "f.parquet", Read))
 }
@@ -117,7 +117,7 @@ fn accepts(p: parquet.Pred, row: Row) -> bool {
     }
 }
 
-fn stored_bytes(scratch: Dir, raw: Bytes) -> HostFile waits {
+fn stored_bytes(scratch: Dir, raw: Bytes) -> HostFile {
     result.unwrap(std.file.write(scratch, "f.parquet", raw))
     result.unwrap(std.file.open(scratch, "f.parquet", Read))
 }
@@ -204,7 +204,7 @@ fn dict_schema() -> List[parquet.Column] {
 /// Multi-group same, overlapping, different, and last-entry-only-different dictionaries for
 /// integers, strings, and floats (with -0.0, 0.0, and two NaN bit patterns), with nulls in no
 /// group, some groups, or all of a group.
-fn check_dict_groups(scratch: Dir) -> Result[(), String] waits {
+fn check_dict_groups(scratch: Dir) -> Result[(), String] {
     let names: List[String] = ["n", "s", "x"]
     // Modes 0=same, 1=overlapping, 2=disjoint, 3=last-entry -0.0 vs 0.0, 4=last-entry NaN1 vs NaN2.
     for mode in 0u64 .. 5 {
@@ -404,7 +404,7 @@ fn replace_bytes_once(take raw: Bytes, needle: Bytes, with: Bytes) -> Result[Byt
 
 /// Patches an uncompressed dictionary page so one string appears twice as distinct dictionary
 /// entries; grouping and joining on that column must treat the two entries as one.
-fn check_duplicate_dict(scratch: Dir) -> Result[(), String] waits {
+fn check_duplicate_dict(scratch: Dir) -> Result[(), String] {
     let schema: List[
         parquet.Column,
     ] = [
@@ -528,7 +528,7 @@ fn check_duplicate_dict(scratch: Dir) -> Result[(), String] waits {
 
 /// Checks an empty file, an empty surviving middle group, and an all-filtered-out file: columns
 /// and types must survive.
-fn check_empty_shapes(scratch: Dir) -> Result[(), String] waits {
+fn check_empty_shapes(scratch: Dir) -> Result[(), String] {
     let cols = typed_columns()
     let mut names: List[String] = list.new()
     let mut dtypes: List[DType] = list.new()
@@ -606,7 +606,7 @@ fn check_empty_shapes(scratch: Dir) -> Result[(), String] waits {
 /// Reproduces an over-reservation when the first row group has a few long strings and later
 /// groups have many short strings: the whole file fits comfortably inside a memory bound that
 /// the first-group mean * total_rows guess would exhaust.
-fn check_skewed_string_bound(scratch: Dir) -> Result[(), String] waits {
+fn check_skewed_string_bound(scratch: Dir) -> Result[(), String] {
     let cols: List[
         parquet.Column,
     ] = [
@@ -727,7 +727,7 @@ fn check_bound_sweep_frame(f: Frame) -> Result[(), String] {
 /// Sweeps memory bounds from 4 KB up past the full frame size over a 6-row-group Snappy fixture
 /// containing plain strings, dictionary strings and nullable integers. Every limit must yield
 /// either `Error(Capacity(_))` or the complete verified frame, and both must occur.
-fn check_bound_sweep(fixtures: Dir) -> Result[(), String] waits {
+fn check_bound_sweep(fixtures: Dir) -> Result[(), String] {
     let mut limit = 4096u64
     let mut refused = 0u64
     let mut good = 0u64
@@ -761,7 +761,7 @@ fn check_bound_sweep(fixtures: Dir) -> Result[(), String] waits {
 /// group without a dictionary beside one that has it, nulls moved by a group that ends inside a
 /// mask word, filtered rows written or read back, and columns returned out of their order.
 @test
-fn frames_survive_parquet(fixtures: Dir, scratch: Dir) -> Result[(), String] waits {
+fn frames_survive_parquet(fixtures: Dir, scratch: Dir) -> Result[(), String] {
     check_dict_groups(scratch)?
     check_duplicate_dict(scratch)?
     check_empty_shapes(scratch)?
@@ -909,7 +909,7 @@ fn check_i32_boundary(
     ranges: List[(u64, u64)],
     expect_dict: bool,
     label: String,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut w = result
         .unwrap(parquet.writer(
         [parquet.Column(name: "k", kind: Int(32), nullable: true)],
@@ -970,7 +970,7 @@ fn check_i32_boundary(
 
 /// Checks 254..257 and 65,534..65,537 distinct values with nulls, both within one group and
 /// across multiple groups (crossing Codes8 -> Codes16 -> Codes32).
-fn check_dict_boundaries(scratch: Dir) -> Result[(), String] waits {
+fn check_dict_boundaries(scratch: Dir) -> Result[(), String] {
     // Within a single row group.
     check_i32_boundary(scratch, [(0, 254)], true, "1g-254")?
     check_i32_boundary(scratch, [(0, 255)], true, "1g-255")?
@@ -997,7 +997,7 @@ fn check_dict_boundaries(scratch: Dir) -> Result[(), String] waits {
 /// Catches a sign or the top bit lost on the way in or out, a type read as its neighbour, and
 /// values shifted by nulls, in dictionary pages and in plain ones.
 @test
-fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), String] waits {
+fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), String] {
     check_dict_boundaries(scratch)?
     let kinds = typed_columns()
     let mut names: List[String] = list.new()

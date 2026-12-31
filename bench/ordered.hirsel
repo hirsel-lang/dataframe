@@ -28,7 +28,7 @@ pub fn ordered_bench(
     budget: u64,
     clock: Clock,
     out: Stdout,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let ordering = q == "external-order"
     let key = if ordering {
         "RegionID"
@@ -63,7 +63,7 @@ pub fn ordered_bench(
                 scoped fn(
                     mut a: OrderedAnswer,
                     row: List[parquet.Cell],
-                ) -> Result[(), String] waits {
+                ) -> Result[(), String] {
                     ordered_answer(mut a, row[0], row[1])
                 },
             )
@@ -92,7 +92,7 @@ pub fn ordered_bench(
                     mut a: OrderedAnswer,
                     l: List[parquet.Cell],
                     r: List[parquet.Cell],
-                ) -> Result[(), String] waits {
+                ) -> Result[(), String] {
                     ordered_answer(mut a, l[0], r[0])
                 },
             )

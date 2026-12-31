@@ -4,7 +4,7 @@ pub type TimeUnit: key = Minute | Hour | Day
 fn map_entries(
     c: Column,
     name: String,
-    apply: scoped[view] fn(Body) -> Result[(DType, Data), Fault],
+    apply: scoped[view] fn(Body) -> Result[(DType, Data), Fault] nowait,
 ) -> Result[Column, Fault] {
     settle(isolate(
         fn() -> Result[Column, Fault] {
@@ -80,7 +80,7 @@ pub fn col_byte_len(c: Column, name: String) -> Result[Column, Fault] {
 pub fn col_map_bytes(
     c: Column,
     name: String,
-    transform: scoped[view] fn(Bytes) -> Bytes,
+    transform: scoped[view] fn(Bytes) -> Bytes nowait,
 ) -> Result[Column, Fault] {
     map_entries(
         c,

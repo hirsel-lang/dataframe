@@ -66,7 +66,7 @@ fn join_phase(
     width: u64,
     build: JoinBuild,
     live: Shared[NullMask],
-) -> Result[List[JoinPart], JoinFault] waits {
+) -> Result[List[JoinPart], JoinFault] {
     let block_rows = if build.sparse {
         64u64
     } else {
@@ -100,7 +100,7 @@ fn join_phase(
                 Error((cap, _)) => Error(cap),
             }
         },
-        fn(take h: Task[JoinPartial]) -> Result[JoinPartial, JoinError] waits {
+        fn(take h: Task[JoinPartial]) -> Result[JoinPartial, JoinError] {
             task.join(take h)
         },
         scoped fn(mut unused: JoinPart, take p: JoinPart) {
@@ -141,7 +141,7 @@ pub fn frame_join_parallel(
     right: Frame,
     on: List[(String, String)],
     kind: JoinKind,
-) -> Result[Frame, JoinFault] waits {
+) -> Result[Frame, JoinFault] {
     if workers == 0 {
         return Error(BadWorkers)
     }

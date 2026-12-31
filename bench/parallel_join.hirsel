@@ -9,7 +9,7 @@ pub fn parallel_join_bench(
     workers: u64,
     clock: Clock,
     out: Stdout,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let order_rows = load(
         root, "\(hits)/orders.parquet",
         ["o_orderkey", "o_orderdate", "o_orderpriority"],

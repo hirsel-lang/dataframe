@@ -384,7 +384,7 @@ fn distinct_handles_sparse_and_dense_group_overlap() -> Result[(), String] {
 fn parallel_groups_preserve_order_counts_and_worker_grants(
     tasks: Tasks,
     pool: Cores,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let before = cores.available(pool)
     assert(before >= 3)
     let aggs: List[
@@ -427,7 +427,7 @@ fn parallel_groups_preserve_order_counts_and_worker_grants(
 fn parallel_groups_surface_failures_without_partial_results(
     tasks: Tasks,
     pool: Cores,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let initial = cores.available(pool)
     let f = result.unwrap(frame_new([result.unwrap(col_i64("x", [int.I64_MAX, 1], None))]))
     let sums: List[(String, Agg)] = [("s", Sum("x"))]
@@ -460,7 +460,7 @@ fn parallel_groups_surface_failures_without_partial_results(
 fn parallel_group_tree_is_independent_of_worker_count(
     tasks: Tasks,
     pool: Cores,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut values: List[f64] = list.new()
     for _ in 0u64 .. 555 {
         list.append(mut values, [10000000000000000.0, 1.0, -10000000000000000.0, 2.0])

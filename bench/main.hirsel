@@ -1,6 +1,6 @@
 //! Loads Parquet files and times one query over the frames. The README has the SQL.
 
-fn load(d: Dir, path: String, cols: List[String]) -> dataframe.Frame waits {
+fn load(d: Dir, path: String, cols: List[String]) -> dataframe.Frame {
     let mut file = result.unwrap(std.file.open(d, path, Read))
     result.unwrap(dataframe.read_parquet(mut file, Some(clone(cols)), None))
 }
@@ -115,7 +115,7 @@ pub fn main(
     out: Stdout,
     tasks: Tasks,
     cores: Cores,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let q = string.from(option.unwrap(args.get(argv, 0)))
     let hits = string.from(option.unwrap(args.get(argv, 1)))
     let repeats: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))

@@ -23,7 +23,7 @@ for f in batches {
 let mut written = 0u64
 let stats = result.unwrap(dataframe.drain_order(
     take rows, mut written,
-    scoped fn(mut n: u64, row: List[parquet.Cell]) -> Result[(), String] waits {
+    scoped fn(mut n: u64, row: List[parquet.Cell]) -> Result[(), String] {
         let Signed(id) = row[0] else {
             return Error("expected an event ID")
         }

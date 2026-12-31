@@ -299,7 +299,7 @@ fn same_layout(a: RunLayout, b: RunLayout) -> bool {
 pub fn push_frequencies(
     mut table: FrequencyTable,
     take batch: FrequencyBatch,
-) -> Result[(), FrequencyError] waits {
+) -> Result[(), FrequencyError] {
     if let Some(schema) = table.layout {
         if !same_layout(schema, batch.layout) {
             return Error(DifferentLayout)
@@ -506,7 +506,7 @@ pub fn finish_frequencies(
     take input: FrequencyTable,
     k: u64,
     by: FrequencyOrder,
-) -> Result[Frequencies, FrequencyError] waits {
+) -> Result[Frequencies, FrequencyError] {
     let FrequencyTable(layout: take shape, sorter: take sorter) = take input
     let layout = match take shape {
         None => RunLayout(keys: None, distinct: None, sums: None),
@@ -534,7 +534,7 @@ pub fn finish_frequencies(
             key: Bytes,
             value: Bytes,
             first: bool,
-        ) -> Result[(), FrequencyError] waits {
+        ) -> Result[(), FrequencyError] {
             fold_record(mut acc, layout, key, value, first, k, by)
         },
     )

@@ -181,8 +181,8 @@ fn stream_rows[A](
     other: List[DType],
     join: bool,
     f: Frame,
-    push: scoped fn(mut A, Bytes, Bytes) -> Result[(), spill.Fault] waits,
-) -> Result[(), RunFault] waits {
+    push: scoped fn(mut A, Bytes, Bytes) -> Result[(), spill.Fault],
+) -> Result[(), RunFault] {
     if record.poisoned {
         return Error(Spill(Poisoned))
     }
@@ -239,7 +239,7 @@ fn stream_rows[A](
     Ok(())
 }
 
-pub fn push_order(mut input: OrderedRows, f: Frame) -> Result[(), RunFault] waits {
+pub fn push_order(mut input: OrderedRows, f: Frame) -> Result[(), RunFault] {
     stream_rows(mut input.sorter, mut input.record, mut input.source, [], false, f, spill.push)
 }
 
@@ -247,7 +247,7 @@ pub fn push_join(
     mut input: OrderedJoin,
     side: JoinInputSide,
     f: Frame,
-) -> Result[(), RunFault] waits {
+) -> Result[(), RunFault] {
     match side {
         LeftInput => stream_rows(
             mut input.joiner,
@@ -319,8 +319,8 @@ fn drain_result[T, E](
 pub fn drain_order[A, E](
     take input: OrderedRows,
     mut state: A,
-    visit: scoped fn(mut A, List[parquet.Cell]) -> Result[(), E] waits,
-) -> Result[spill.Stats, spill.DrainError[E]] waits {
+    visit: scoped fn(mut A, List[parquet.Cell]) -> Result[(), E],
+) -> Result[spill.Stats, spill.DrainError[E]] {
     if input.record.poisoned {
         return Error(Sort(Poisoned))
     }
@@ -334,7 +334,7 @@ pub fn drain_order[A, E](
             _key: Bytes,
             value: Bytes,
             _first: bool,
-        ) -> Result[(), spill.DrainError[E]] waits {
+        ) -> Result[(), spill.DrainError[E]] {
             projected_row(mut cells, source, value) ?=> |e| Sort(take e)
             visit(mut acc, cells) ?=> |e| Visit(take e)
             Ok(())
@@ -346,8 +346,8 @@ pub fn drain_order[A, E](
 pub fn drain_join[A, E](
     take input: OrderedJoin,
     mut state: A,
-    visit: scoped fn(mut A, List[parquet.Cell], List[parquet.Cell]) -> Result[(), E] waits,
-) -> Result[spill.JoinStats, spill.DrainError[E]] waits {
+    visit: scoped fn(mut A, List[parquet.Cell], List[parquet.Cell]) -> Result[(), E],
+) -> Result[spill.JoinStats, spill.DrainError[E]] {
     if input.record.poisoned {
         return Error(Sort(Poisoned))
     }
@@ -362,7 +362,7 @@ pub fn drain_join[A, E](
             _key: Bytes,
             a: Bytes,
             b: Bytes,
-        ) -> Result[(), spill.DrainError[E]] waits {
+        ) -> Result[(), spill.DrainError[E]] {
             projected_row(mut left, l, a) ?=> |e| Sort(take e)
             projected_row(mut right, r, b) ?=> |e| Sort(take e)
             visit(mut acc, left, right) ?=> |e| Visit(take e)

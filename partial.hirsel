@@ -630,7 +630,7 @@ pub fn parallel_group_by(
     aggs: List[(String, Agg)],
     plan: GroupPlan,
     worker_bytes: u64,
-) -> Result[Frame, GroupFault] waits {
+) -> Result[Frame, GroupFault] {
     if plan.block_rows == 0 || plan.max_partials == 0 || plan.workers == 0 {
         return Error(InvalidPlan)
     }
@@ -663,7 +663,7 @@ pub fn parallel_group_by(
                 Error((cap, _)) => Error(cap),
             }
         },
-        fn(take handle: Task[GroupPiece]) -> Result[GroupPiece, JoinError] waits {
+        fn(take handle: Task[GroupPiece]) -> Result[GroupPiece, JoinError] {
             task.join(take handle)
         },
         scoped fn(mut current: Option[GroupFold], take next: Option[GroupFold]) {

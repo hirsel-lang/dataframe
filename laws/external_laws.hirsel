@@ -8,7 +8,7 @@ fn check_frequency_partition(
     by: FrequencyOrder,
     k: u64,
     budget: u64,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let source = sample_rows(c.input)
     let whole = split_frame(source, c, 0)
     let mut keys: List[String] = []
@@ -73,7 +73,7 @@ fn check_frequency_partition(
 fn external_groups_match_resident_across_encodings_and_splits(
     _fixtures: Dir,
     scratch: Dir,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let cfg = std.prop.config()
     let gen = split_cases()
     for i in 0u64 .. 128 {
@@ -92,7 +92,7 @@ fn external_groups_match_resident_across_encodings_and_splits(
 fn external_groups_count_across_runs_and_preserve_every_key_byte(
     _fixtures: Dir,
     scratch: Dir,
-) waits {
+) {
     let f = result
         .unwrap(frame_new([
         text_case(
@@ -135,7 +135,7 @@ fn number_batch(take numbers: List[i64]) -> FrequencyBatch {
 fn external_totals_cancel_before_narrowing_and_reject_bad_layout(
     _fixtures: Dir,
     scratch: Dir,
-) waits {
+) {
     let mut t = frequency_input(scratch, 8192)
     result.unwrap(push_frequencies(mut t, number_batch([int.I64_MAX, int.I64_MAX])))
     let wrong = result.unwrap(frame_new([result.unwrap(col_i64("m", [1], None))]))
@@ -155,7 +155,7 @@ fn external_totals_cancel_before_narrowing_and_reject_bad_layout(
 }
 
 @test
-fn external_groups_refuse_spill_failure_without_partial_result(_fixtures: Dir, scratch: Dir) waits {
+fn external_groups_refuse_spill_failure_without_partial_result(_fixtures: Dir, scratch: Dir) {
     let mut t = result.unwrap(frequencies(scratch, 8192, 0, 3))
     let batch = number_batch(list.filled(4096, 2i64))
     let Error(Sort(ScratchLimit)) = push_frequencies(mut t, take batch) else {
@@ -215,7 +215,7 @@ fn repeated_rows(n: u64) -> Frame {
 }
 
 @test
-fn external_groups_combine_weighted_and_individual_records(_fixtures: Dir, scratch: Dir) waits {
+fn external_groups_combine_weighted_and_individual_records(_fixtures: Dir, scratch: Dir) {
     let f = repeated_rows(8192)
     let short = repeated_rows(127)
     for budget in [8192u64, 1048576u64] {
@@ -270,7 +270,7 @@ fn external_groups_combine_weighted_and_individual_records(_fixtures: Dir, scrat
 fn external_groups_combine_clustered_visible_tuples_across_runs(
     _fixtures: Dir,
     scratch: Dir,
-) waits {
+) {
     let values = [-536870913i32, -536870912i32, 536870911i32, 536870912i32]
     let mut keys: List[i64] = []
     let mut users: List[i64] = []

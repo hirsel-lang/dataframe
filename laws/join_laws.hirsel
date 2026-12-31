@@ -40,7 +40,7 @@ fn key_frame(rows: List[Row], id: String, suffix: String, how: u64) -> Frame {
 /// repeated by a semi join or lost by an anti join, and an empty side that is not. The answers
 /// are DuckDB's.
 @test
-fn joins_match_as_duckdb_does(fixtures: Dir) -> Result[(), String] waits {
+fn joins_match_as_duckdb_does(fixtures: Dir) -> Result[(), String] {
     let text = load_fixture(fixtures, "joins.txt")
     let left = golden_rows(text, "left rows")
     let right = golden_rows(text, "right rows")

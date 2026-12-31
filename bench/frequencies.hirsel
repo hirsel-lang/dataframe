@@ -6,7 +6,7 @@ fn frequency_once(
     distinct: Option[String],
     sums: List[String],
     clock: Clock,
-) -> Result[(dataframe.Frequencies, u64, u64, u64), String] waits {
+) -> Result[(dataframe.Frequencies, u64, u64, u64), String] {
     let mut groups = dataframe.frequencies(root, budget, 64u64 << 30, 16)
         ?=> |_| "workspace refused"
     let mut prepare = 0u64
@@ -49,7 +49,7 @@ pub fn frequency_bench(
     budget: u64,
     clock: Clock,
     out: Stdout,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let (keys, distinct, sums): (List[String], Option[String], List[String]) = match q {
         "frequencies"
             | "frequent-clustered" => (

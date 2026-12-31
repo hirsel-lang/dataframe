@@ -11,7 +11,7 @@ fn check_projected(row: Row, expected: Row, at: u64) -> Result[(), String] {
 }
 
 @test
-fn ordered_batches_agree_with_visible_rows(_fixtures: Dir, d: Dir) -> Result[(), String] waits {
+fn ordered_batches_agree_with_visible_rows(_fixtures: Dir, d: Dir) -> Result[(), String] {
     let gen = split_cases()
     for seed in 0u64 .. 96 {
         let (take c, _) = option.unwrap(std.prop.seeded(std.prop.config(), gen, seed))
@@ -63,7 +63,7 @@ fn ordered_batches_agree_with_visible_rows(_fixtures: Dir, d: Dir) -> Result[(),
         let stats = drain_order(
             take stream,
             mut count,
-            scoped fn(mut n: u64, row: Row) -> Result[(), String] waits {
+            scoped fn(mut n: u64, row: Row) -> Result[(), String] {
                 check_projected(row, rows[ids[n]], n)?
                 n += 1
                 Ok(())
@@ -79,7 +79,7 @@ fn ordered_batches_agree_with_visible_rows(_fixtures: Dir, d: Dir) -> Result[(),
 }
 
 @test
-fn ordered_ties_and_descending_prefixes_survive_many_runs(_fixtures: Dir, d: Dir) waits {
+fn ordered_ties_and_descending_prefixes_survive_many_runs(_fixtures: Dir, d: Dir) {
     let keys: List[(String, bool, NullOrder)] = [("s", true, NullsFirst)]
     let input: List[String] = ["a", "a\x00", "a\x00a", "", "é", "ignored", "a"]
     let positions: List[u64] = [5u64, 4, 2, 1, 0, 6, 3]
@@ -103,7 +103,7 @@ fn ordered_ties_and_descending_prefixes_survive_many_runs(_fixtures: Dir, d: Dir
             .unwrap(drain_order(
             take stream,
             mut count,
-            scoped fn(mut n: u64, row: Row) -> Result[(), String] waits {
+            scoped fn(mut n: u64, row: Row) -> Result[(), String] {
                 let mut batch = n % batches
                 let mut pos = positions[n / batches]
                 if n >= 4 * batches && n < 6 * batches {
@@ -127,7 +127,7 @@ fn ordered_ties_and_descending_prefixes_survive_many_runs(_fixtures: Dir, d: Dir
 }
 
 @test
-fn ordered_all_dtypes_survive_projection_and_key_order(_fixtures: Dir, d: Dir) waits {
+fn ordered_all_dtypes_survive_projection_and_key_order(_fixtures: Dir, d: Dir) {
     let columns = typed_columns()
     let mut w = result.unwrap(parquet.writer(typed_columns(), Uncompressed, 41))
     let mut rows: List[Row] = []
@@ -184,7 +184,7 @@ fn ordered_all_dtypes_survive_projection_and_key_order(_fixtures: Dir, d: Dir) w
             .unwrap(drain_order(
             take stream,
             mut count,
-            scoped fn(mut n: u64, row: Row) -> Result[(), String] waits {
+            scoped fn(mut n: u64, row: Row) -> Result[(), String] {
                 check_projected(row, rows[ids[n]], n)?
                 n += 1
                 Ok(())
@@ -195,7 +195,7 @@ fn ordered_all_dtypes_survive_projection_and_key_order(_fixtures: Dir, d: Dir) w
 }
 
 @test
-fn ordered_join_matches_duckdb_pairs_in_key_order(fixtures: Dir, d: Dir) waits {
+fn ordered_join_matches_duckdb_pairs_in_key_order(fixtures: Dir, d: Dir) {
     let text = load_fixture(fixtures, "joins.txt")
     let left = golden_rows(text, "left rows")
     let right = golden_rows(text, "right rows")
@@ -234,7 +234,7 @@ fn ordered_join_matches_duckdb_pairs_in_key_order(fixtures: Dir, d: Dir) waits {
             .unwrap(drain_join(
             take stream,
             mut count,
-            scoped fn(mut n: u64, a: Row, b: Row) -> Result[(), String] waits {
+            scoped fn(mut n: u64, a: Row, b: Row) -> Result[(), String] {
                 let (Signed(i), Signed(j)) = (pairs[n][0], pairs[n][1]) else {
                     fail("pair ids")
                 }
@@ -250,7 +250,7 @@ fn ordered_join_matches_duckdb_pairs_in_key_order(fixtures: Dir, d: Dir) waits {
     }
 }
 
-fn hot_pairs(d: Dir, n: u64, limit: u64) -> OrderedJoin waits {
+fn hot_pairs(d: Dir, n: u64, limit: u64) -> OrderedJoin {
     let mut keys = list.filled(n + 2, 1i64)
     keys[0] = 0
     let mut ids: List[i64] = []
@@ -272,10 +272,10 @@ fn hot_pairs(d: Dir, n: u64, limit: u64) -> OrderedJoin waits {
 }
 
 @test
-fn ordered_join_replays_filtered_ties_and_refuses_a_whole_group(_fixtures: Dir, d: Dir) waits {
+fn ordered_join_replays_filtered_ties_and_refuses_a_whole_group(_fixtures: Dir, d: Dir) {
     let n = 127u64
     let size = n * n + 1
-    let compare = scoped fn(mut at: u64, a: Row, b: Row) -> Result[(), String] waits {
+    let compare = scoped fn(mut at: u64, a: Row, b: Row) -> Result[(), String] {
         let i = if at == 0 {
             0u64
         } else {
@@ -311,7 +311,7 @@ fn ordered_join_replays_filtered_ties_and_refuses_a_whole_group(_fixtures: Dir, 
     ) = drain_join(
         hot_pairs(d, n, size),
         mut count,
-        scoped fn(mut k: u64, _a: Row, _b: Row) -> Result[(), u64] waits {
+        scoped fn(mut k: u64, _a: Row, _b: Row) -> Result[(), u64] {
             k += 1
             if k == 5 {
                 Error(k)
@@ -325,14 +325,14 @@ fn ordered_join_replays_filtered_ties_and_refuses_a_whole_group(_fixtures: Dir, 
     assert(at == 5 && count == 5)
 }
 
-fn count_empty(mut count: u64, row: Row) -> Result[(), String] waits {
+fn count_empty(mut count: u64, row: Row) -> Result[(), String] {
     assert(list.is_empty(row))
     count += 1
     Ok(())
 }
 
 @test
-fn ordered_schema_refusal_is_retryable_even_after_an_empty_batch(_fixtures: Dir, d: Dir) waits {
+fn ordered_schema_refusal_is_retryable_even_after_an_empty_batch(_fixtures: Dir, d: Dir) {
     let config = external_join(d, 8192, 0, 2, 1, [], [], [])
     let Error(Input(LengthMismatch(0, 1))) = config else {
         fail("cross join")
@@ -358,7 +358,7 @@ fn ordered_schema_refusal_is_retryable_even_after_an_empty_batch(_fixtures: Dir,
         .unwrap(drain_join(
         take j,
         mut count,
-        scoped fn(mut n: u64, a: Row, b: Row) -> Result[(), String] waits {
+        scoped fn(mut n: u64, a: Row, b: Row) -> Result[(), String] {
             assert(list.is_empty(b))
             count_empty(mut n, a)
         },
@@ -375,7 +375,7 @@ fn ordered_schema_refusal_is_retryable_even_after_an_empty_batch(_fixtures: Dir,
     ) = drain_order(
         take s,
         mut count,
-        scoped fn(mut n: u64, row: Row) -> Result[(), u64] waits {
+        scoped fn(mut n: u64, row: Row) -> Result[(), u64] {
             assert(same_cell(row[0], Signed(3)))
             n += 1
             Error(n)
@@ -387,7 +387,7 @@ fn ordered_schema_refusal_is_retryable_even_after_an_empty_batch(_fixtures: Dir,
 }
 
 @test
-fn ordered_refuses_invalid_workspace_records_and_scratch(_fixtures: Dir, d: Dir) waits {
+fn ordered_refuses_invalid_workspace_records_and_scratch(_fixtures: Dir, d: Dir) {
     let Error(Spill(InvalidConfig)) = external_order(d, 1, 0, 2, [], []) else {
         fail("invalid config")
     }
@@ -421,14 +421,14 @@ fn ordered_refuses_invalid_workspace_records_and_scratch(_fixtures: Dir, d: Dir)
     assert(stats.rows == 0 && count == 0)
 }
 
-fn bounded_projection(d: Dir, f: Frame, fields: List[String]) -> Result[u64, RunFault] waits {
+fn bounded_projection(d: Dir, f: Frame, fields: List[String]) -> Result[u64, RunFault] {
     let mut stream = external_order(d, 8192, 0, 2, [], fields)?
     push_order(mut stream, f)?
     let mut seen = 0u64
     let stats = drain_order(
         take stream,
         mut seen,
-        scoped fn(mut n: u64, row: Row) -> Result[(), String] waits {
+        scoped fn(mut n: u64, row: Row) -> Result[(), String] {
             for c in row {
                 let Chars(s) = c else {
                     fail("missing payload")
@@ -449,7 +449,7 @@ fn bounded_projection(d: Dir, f: Frame, fields: List[String]) -> Result[u64, Run
 }
 
 @test
-fn ordered_admission_returns_capacity_or_the_whole_row(_fixtures: Dir, d: Dir) waits {
+fn ordered_admission_returns_capacity_or_the_whole_row(_fixtures: Dir, d: Dir) {
     let f = result.unwrap(frame_new([text_case(["abc\x00def"], [1], 0)]))
     let mut fields: List[String] = []
     for _ in 0u64 .. 32 {

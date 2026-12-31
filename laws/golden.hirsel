@@ -78,7 +78,7 @@ fn golden_ints(rows: List[Row], c: u64) -> (List[i64], NullMask) {
     (take xs, mask_from_byte_flags(valid))
 }
 
-fn load_fixture(fixtures: Dir, name: String) -> String waits {
+fn load_fixture(fixtures: Dir, name: String) -> String {
     let mut text = string.new()
     result.unwrap(std.file.read_string(fixtures, mut text, name))
     take text
@@ -135,7 +135,7 @@ fn by_cells(f: Frame, names: List[String], want: List[Row]) -> Result[(), String
 /// infinity or null, reverses ties, or loses a null group. The answers are DuckDB's and Polars
 /// gives the same ones.
 @test
-fn floats_group_and_sort_as_duckdb_does(fixtures: Dir) -> Result[(), String] waits {
+fn floats_group_and_sort_as_duckdb_does(fixtures: Dir) -> Result[(), String] {
     let text = load_fixture(fixtures, "floats.txt")
     let rows = golden_rows(text, "rows")
     assert(list.len(rows) == 60)

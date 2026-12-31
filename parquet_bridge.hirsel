@@ -830,7 +830,7 @@ fn read_spans(
     spans: List[(u64, u64)],
     mut piece: Bytes,
     mut data: Bytes,
-) -> Result[(), Fault] waits {
+) -> Result[(), Fault] {
     let mut size = 0u64
     for (_, len) in spans {
         size += len
@@ -879,7 +879,7 @@ pub fn read_parquet(
     mut file: HostFile,
     cols: Option[List[String]],
     pushdown: Option[parquet.Pred],
-) -> Result[Frame, Fault] waits {
+) -> Result[Frame, Fault] {
     let size = (host.stat_file(mut file) ?=> |e| Io(e)).size
     let mut limits = parquet.limits()
     limits.file_bytes = size

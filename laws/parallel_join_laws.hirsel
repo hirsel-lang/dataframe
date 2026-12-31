@@ -1,6 +1,6 @@
 /// DuckDB's matched ids in physical order, including encoded nulls and repeated dictionary entries.
 @test
-fn parallel_join_duckdb(tasks: Tasks, pool: Cores, fixtures: Dir) -> Result[(), String] waits {
+fn parallel_join_duckdb(tasks: Tasks, pool: Cores, fixtures: Dir) -> Result[(), String] {
     let count = cores.available(pool)
     assert(count >= 2)
     let text = load_fixture(fixtures, "joins.txt")
@@ -43,7 +43,7 @@ fn parallel_join_duckdb(tasks: Tasks, pool: Cores, fixtures: Dir) -> Result[(), 
 
 /// DuckDB test_join_duplicates.test and a skewed cross product too large to materialize.
 @test
-fn parallel_join_skew(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+fn parallel_join_skew(tasks: Tasks, pool: Cores) -> Result[(), String] {
     let count = cores.available(pool)
     let l = result
         .unwrap(frame_new([
@@ -78,7 +78,7 @@ fn parallel_join_skew(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
 
 /// Polars test_semi_anti_join, with duplicate composite keys and a non-unique build side.
 @test
-fn parallel_join_semi_anti(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+fn parallel_join_semi_anti(tasks: Tasks, pool: Cores) -> Result[(), String] {
     let left: List[
         Row,
     ] = [
@@ -128,7 +128,7 @@ fn parallel_join_semi_anti(tasks: Tasks, pool: Cores) -> Result[(), String] wait
 /// Check every cell including the payload columns. The inputs have live masks,
 /// dictionary and run encodings, signed zero, NaN and nulls on both sides.
 @test
-fn parallel_join_filtered(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+fn parallel_join_filtered(tasks: Tasks, pool: Cores) -> Result[(), String] {
     let count = cores.available(pool)
     let left = sample_rows(Sample(seed: 1234, rows: 5171, encodings: []))
     let right = sample_rows(Sample(seed: 885, rows: 79, encodings: []))
@@ -170,7 +170,7 @@ fn parallel_join_filtered(tasks: Tasks, pool: Cores) -> Result[(), String] waits
 }
 
 @test
-fn parallel_join_bound(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+fn parallel_join_bound(tasks: Tasks, pool: Cores) -> Result[(), String] {
     let count = cores.available(pool)
     let l = result.unwrap(frame_new([result.unwrap(col_i64("x", list.filled(7000, 3i64), None))]))
     let r = result.unwrap(frame_new([result.unwrap(col_i64("y", [3, 2], None))]))
@@ -202,7 +202,7 @@ fn parallel_join_bound(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
 /// Live masks cross both 64-row words and probe blocks. The build side has
 /// holes in its physical row numbers. Matches straddle every helper boundary.
 @test
-fn parallel_join_ranges(tasks: Tasks, pool: Cores) -> Result[(), String] waits {
+fn parallel_join_ranges(tasks: Tasks, pool: Cores) -> Result[(), String] {
     let count = cores.available(pool)
     let mut keys: List[i64] = []
     let mut payload: List[i64] = []

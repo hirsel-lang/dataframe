@@ -57,7 +57,7 @@ pub fn partial_bench(
     repeats: u64,
     clock: Clock,
     out: Stdout,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let start = host.mono_ns(clock)
     let batches = partial_batches(load(
         d,
@@ -85,7 +85,7 @@ pub fn parallel_group_bench(
     workers: u64,
     clock: Clock,
     out: Stdout,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let start = host.mono_ns(clock)
     let f = load(d, hits, ["RegionID", "AdvEngineID", "ResolutionWidth", "UserID"])
     let mut report = "load \(host.mono_ns(clock) - start)\n"
@@ -115,7 +115,7 @@ fn report_regions(
     take report: String,
     f: dataframe.Frame,
     repeats: u64,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut report = take report
     let n = dataframe.frame_rows(f)
     string.push(mut report, "rows \(n)\n")
