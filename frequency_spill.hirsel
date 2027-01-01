@@ -104,6 +104,7 @@ type Split {
     held: u64,
     base: u64,
     shift: u64,
+    crowd: bool,
     rows: List[u64],
     chars: List[u64],
     totals: List[u64],
@@ -149,6 +150,7 @@ fn open_split(
         held: 0,
         base: r.base,
         shift: shift,
+        crowd: r.crowd,
         rows: list.filled(count, 0u64),
         chars: list.filled(count, 0u64),
         totals: list.filled(count, 0u64),
@@ -157,7 +159,7 @@ fn open_split(
 }
 
 fn part_range(p: Split, part: u64) -> HashRange noalloc {
-    HashRange(base: p.base + (part << p.shift), parts: 1, shift: p.shift)
+    HashRange(base: p.base + (part << p.shift), parts: 1, shift: p.shift, crowd: p.crowd)
 }
 
 /// The slab with room for `n` more bytes, if memory for one is left.

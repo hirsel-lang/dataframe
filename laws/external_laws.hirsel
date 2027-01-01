@@ -758,6 +758,120 @@ fn external_groups_high_cardinality_tuples_match_resident(
 }
 
 @test
+fn external_groups_count_values_of_many_keys_like_resident(
+    _fixtures: Dir,
+    scratch: Dir,
+    tasks: Tasks,
+) {
+    let mut s: List[String] = []
+    let mut a: List[i64] = []
+    let mut v: List[i64] = []
+    let mut w: List[String] = []
+    let mut some: List[u8] = []
+    for row in 0u64 .. 16384 {
+        // The last rows repeat the first.
+        let i = row % 16320
+        // Keys repeat near by and far away, both with old values and with new ones.
+        let key = if i % 8 == 7 {
+            i * 7 % 5003
+        } else {
+            i / 2048 * 625 + i % 2048 % 625
+        }
+        let mut text = "\(key)"
+        string.push_repeat(mut text, "é", key % 3 * 12)
+        list.push(mut s, take text)
+        list.push(mut a, int.narrow::[u64, i64](key % 71))
+        let value = i / 1250 % 3
+        list.push(mut v, int.narrow::[u64, i64](value) - 1)
+        let mut link = "\(value)"
+        string.push_repeat(mut link, "x", i % 2 * 18)
+        list.push(mut w, take link)
+        list.push(
+            mut some,
+            if (key + value) % 4 == 0 {
+                0u8
+            } else {
+                1u8
+            },
+        )
+    }
+    let link = text_case(w, some, 0)
+    let f = result
+        .unwrap(frame_new([
+        text_case(s, list.filled(16384, 1u8), 0),
+        result.unwrap(col_i64("a", take a, None)),
+        result.unwrap(col_i64("v", take v, Some(mask_from_byte_flags(some)))),
+        Column(name: "w", body: shared.share(link.body)),
+    ]))
+    for (
+        budget,
+        lanes,
+        step,
+        fields,
+        metric,
+        by,
+    ) in [
+        (1048576u64, 1u64, 1024u64, 2u64, "v", MostDistinct),
+        (1048576u64, 3u64, 16384u64, 2u64, "w", MostRows),
+        (5242880u64, 1u64, 2048u64, 16u64, "v", ByKey),
+        (5242880u64, 1u64, 2048u64, 16u64, "w", MostDistinct),
+        // This lane splits even the pairs of one partition.
+        (24576u64, 1u64, 2048u64, 2u64, "w", MostDistinct),
+    ] {
+        let mut keys: List[String] = ["s"]
+        for _ in 1u64 .. fields {
+            list.push(mut keys, "a")
+        }
+        let grouped = result
+            .unwrap(frame_group_by(
+            f,
+            ["s", "a"],
+            [("hits", Count("a")), ("different", CountDistinct(clone(metric))), ("sum", Sum("v"))],
+        ))
+        let mut sorting: List[(String, bool, NullOrder)] = []
+        match by {
+            MostRows => list.push(mut sorting, ("hits", true, NullsLast)),
+            MostDistinct => list.push(mut sorting, ("different", true, NullsLast)),
+            ByKey => {},
+        }
+        list.push(mut sorting, ("s", false, NullsLast))
+        let expected = result.unwrap(frame_sort(grouped, sorting))
+        let table = frequency_input(tasks, scratch, budget, lanes, true)
+        let feed = frequency_feed(table)
+        let mut lo = 0u64
+        while lo < 16384 {
+            // The last feeds are too short to tell whether their keys are many.
+            let hi = if lo < 16320 {
+                order.min(lo + step, 16320)
+            } else {
+                lo + 1
+            }
+            let mut rows: List[u64] = []
+            for row in lo .. hi {
+                list.push(mut rows, row)
+            }
+            let part = result.unwrap(frame_take(f, rows))
+            result.unwrap(feed_frequencies(feed, part, keys, Some(clone(metric)), ["v"], []))
+            lo = hi
+        }
+        drop(take feed)
+        let got = result.unwrap(finish_frequencies(take table, 3300, by))
+        assert(got.groups == frame_rows(expected) && list.len(got.top) == 3300)
+        for i in 0u64 .. 3300 {
+            let row = got.top[i]
+            let cell = fn(f: Frame, name: String, i: u64) -> parquet.Cell {
+                col_cell(result.unwrap(frame_column(f, name)), i)
+            }
+            assert(same_cell(row.key[0], cell(expected, "s", i)))
+            assert(same_cell(row.key[fields - 1], cell(expected, "a", i)))
+            assert(same_cell(row.sums[0], cell(expected, "sum", i)))
+            assert(same_cell(Signed(int.narrow(row.rows)), cell(expected, "hits", i)))
+            assert(same_cell(Signed(int.narrow(row.distinct)), cell(expected, "different", i)))
+        }
+    }
+}
+
+@test
 fn external_groups_combine_clustered_visible_tuples_across_runs(
     _fixtures: Dir,
     scratch: Dir,

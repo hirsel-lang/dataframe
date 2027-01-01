@@ -134,6 +134,34 @@ fn row_shape(layout: RunLayout, pairs: bool) -> Shape {
     )
 }
 
+/// Rows of pairs seen as groups of their keys alone. The first word of the distinct value
+/// counts the values.
+fn key_view(pairs: Shape) -> Shape {
+    let last = list.len(pairs.keys) - 1
+    let distinct = pairs.keys[last].at
+    let mut keys: List[KeyField] = []
+    for f in 0u64 .. last {
+        list.push(mut keys, pairs.keys[f])
+    }
+    let mut texts: List[TextField] = []
+    for text in pairs.texts {
+        if text.at != distinct {
+            list.push(mut texts, text)
+        }
+    }
+    Shape(
+        keys: take keys,
+        texts: take texts,
+        hashed: pairs.hashed,
+        head: pairs.head,
+        marks: pairs.marks,
+        sums: clone(pairs.sums),
+        mins: [],
+        distinct: distinct,
+        width: pairs.width,
+    )
+}
+
 type RowSet: shareable + cross {
     words: List[u64],
     chars: Bytes,
@@ -404,21 +432,28 @@ const FAR_WORDS: u64 = 65536
 
 const SLOT_PLACE: u64 = (1 << 40) - 1
 
-/// The hashes of `parts` steps of 1 << `shift` from `base`.
+/// The hashes of `parts` steps of 1 << `shift` from `base`. If they `crowd` in some of their
+/// partitions, only the bits after the partition tell where they go in an index.
 type HashRange: plain {
     base: u64,
     parts: u64,
     shift: u64,
+    crowd: bool,
 }
 
 fn partition_range(first: u64, stop: u64) -> HashRange noalloc {
-    HashRange(base: first << PARTITION_SHIFT, parts: stop - first, shift: PARTITION_SHIFT)
+    HashRange(
+        base: first << PARTITION_SHIFT,
+        parts: stop - first,
+        shift: PARTITION_SHIFT,
+        crowd: false,
+    )
 }
 
 /// Groups in the order they arrived, and a hash index of them. A slot is 0 or
 /// the low 24 hash bits above one more than where the group starts. Slots follow
 /// the hash within the table's range, so the rows of one partition touch one part of
-/// the index.
+/// the index, unless they crowd.
 type GroupTable {
     rows: RowSet,
     index: List[u64],
@@ -435,7 +470,11 @@ type GroupTable {
 }
 
 fn slot_scale(slots: u64, r: HashRange) -> u64 noalloc {
-    (slots << (64 - r.shift)) / r.parts
+    if r.crowd && r.shift >= PARTITION_SHIFT {
+        slots << PARTITION_BITS
+    } else {
+        (slots << (64 - r.shift)) / r.parts
+    }
 }
 
 /// Half of a table's memory is for long strings, if its rows have strings.
@@ -556,9 +595,10 @@ fn hash_rows(s: Shape, words: List[u64], at: u64, n: u64, mut hashes: List[u64])
 }
 
 fn prefetch_slots(index: List[u64], base: u64, scale: u64, hashes: List[u64], n: u64) noalloc {
+    let mask = list.len(index) - 1
     for i in 0u64 .. n {
         let (at, _) = int.mul_wide(int.wrapping_sub(hashes[i], base), scale)
-        list.prefetch(index, at)
+        list.prefetch(index, at & mask)
     }
 }
 
@@ -570,10 +610,11 @@ fn prefetch_groups(
     hashes: List[u64],
     n: u64,
 ) noalloc {
+    let mask = list.len(index) - 1
     for i in 0u64 .. n {
         let (at, _) = int.mul_wide(int.wrapping_sub(hashes[i], base), scale)
         // An empty slot prefetches past the rows, which reads nothing.
-        list.prefetch(words, int.wrapping_sub(index[at] & SLOT_PLACE, 1))
+        list.prefetch(words, int.wrapping_sub(index[at & mask] & SLOT_PLACE, 1))
     }
 }
 
@@ -590,7 +631,7 @@ fn place_groups(
     for i in 0u64 .. n {
         let hash = hashes[i]
         let (start, _) = int.mul_wide(int.wrapping_sub(hash, base), scale)
-        let mut at = start
+        let mut at = start & mask
         while index[at] != 0 limit mask + 1 {
             at = (at + 1) & mask
         }
@@ -786,7 +827,7 @@ fn find_hashes(
         }
         let next = end + order * width
         let (start, _) = int.mul_wide(int.wrapping_sub(hash, base), scale)
-        let mut at = start
+        let mut at = start & mask
         let mut place = next
         while true {
             let slot = index[at]
@@ -816,7 +857,7 @@ fn find_hashes(
 fn seek_apart(s: Shape, t: GroupTable, words: List[u64], row: u64, chars: Bytes) -> u64 {
     let mask = list.len(t.index) - 1
     let (start, _) = int.mul_wide(int.wrapping_sub(words[row], t.range.base), t.scale)
-    let mut at = start
+    let mut at = start & mask
     while t.index[at] != 0 {
         if same_key(s, t.rows, (t.index[at] & SLOT_PLACE) - 1, words, row, chars) {
             break
@@ -843,6 +884,8 @@ fn note_keys(
         let mut mask = int.U64_MAX
         if j == s.head {
             mask = ~COUNT_MASK
+        } else if j >= s.distinct {
+            mask = 0
         }
         for key in s.keys {
             if key.text && j == key.at + 1 {
@@ -1256,6 +1299,44 @@ fn claim_rows(s: Shape, mut t: GroupTable, from: u64, to: u64) -> u64 {
         lo += n
     }
     lost
+}
+
+/// Turns `n` pairs from word `first` into groups of their keys with one value each, or none
+/// if the value is missing. They keep the partition they came by.
+fn single_groups(keyed: Shape, mut rows: RowSet, first: u64, n: u64) noalloc {
+    let fields = list.len(keyed.keys)
+    let (missing, bit) = missing_value(keyed)
+    let mut keep = int.U64_MAX
+    if fields < HEAD_FLAGS {
+        keep = ~(1u64 << bit)
+    }
+    for i in 0u64 .. n {
+        let row = first + i * keyed.width
+        let lead = key_hash(keyed, fields, rows.words, row, rows.chars)
+        rows.words[row] = rows.words[row] & ~LEAD_MASK | lead & LEAD_MASK
+        rows.words[row + keyed.distinct] = (rows.words[row + missing] >> bit ^ 1) & 1
+        rows.words[row + keyed.head] = rows.words[row + keyed.head] & keep
+    }
+}
+
+// The part of a hash after the partition.
+const LEAD_MASK: u64 = (1 << PARTITION_SHIFT) - 1
+
+const HOT_SLOTS: u64 = 1024
+
+/// Whether a key is hot, by its hash without the partition.
+fn is_hot(hot: List[u64], lead: u64) -> bool noalloc {
+    hot[lead % HOT_SLOTS] == lead
+}
+
+/// The word and the bit that tell whether the distinct value of a pair is missing.
+fn missing_value(keyed: Shape) -> (u64, u64) noalloc {
+    let fields = list.len(keyed.keys)
+    if fields < HEAD_FLAGS {
+        (keyed.head, COUNT_BITS + fields)
+    } else {
+        (keyed.head - 1, 0u64)
+    }
 }
 
 /// Puts the `live` of `n` rows from word `first` that have a count before the others.

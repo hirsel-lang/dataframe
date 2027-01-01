@@ -50,6 +50,7 @@ type RunSchema: shareable + cross {
 
 type RowBlock: shareable + cross {
     layout: RunLayout,
+    hot: Option[Shared[List[u64]]],
     rows: Shared[RunRows],
 }
 
@@ -57,12 +58,14 @@ pub opaque type FrequencyTable {
     distinct: bool,
     intake: Lanes,
     owners: Option[Lanes],
+    router: Option[Router],
 }
 
 /// Adds rows to one table. Each unit that reads input takes its own.
 pub opaque type FrequencyFeed: cross {
     distinct: bool,
     lanes: Client[Delivery],
+    router: Option[Client[Route]],
 }
 
 /// Starts the lanes. Each takes an equal share of the memory and scratch. With
@@ -85,15 +88,28 @@ pub fn frequencies(
     }
     if !distinct {
         let intake = start_lanes(tasks, scratch, share(4), lanes, None)?
-        return Ok(FrequencyTable(distinct, intake: take intake, owners: None))
+        return Ok(FrequencyTable(distinct, intake: take intake, owners: None, router: None))
     }
     let owners = start_lanes(tasks, scratch, share(1), lanes, None)?
     let intake = start_lanes(tasks, scratch, share(3), lanes, Some(conn.client(owners.entry)))?
-    Ok(FrequencyTable(distinct, intake: take intake, owners: Some(take owners)))
+    let router = start_router(tasks)?
+    Ok(FrequencyTable(
+        distinct,
+        intake: take intake,
+        owners: Some(take owners),
+        router: Some(take router),
+    ))
 }
 
 pub fn frequency_feed(table: FrequencyTable) -> FrequencyFeed {
-    FrequencyFeed(distinct: table.distinct, lanes: conn.client(table.intake.entry))
+    FrequencyFeed(
+        distinct: table.distinct,
+        lanes: conn.client(table.intake.entry),
+        router: match table.router {
+            Some(r) => Some(conn.client(r.entry)),
+            None => None,
+        },
+    )
 }
 
 /// A column computed from the fields of a Parquet group. `Computed` has a value per
@@ -707,10 +723,12 @@ type KeyColumn {
 }
 
 /// A block of rows by column, of which only the new ones are written. Row i goes to word
-/// `to[i]` of the outgoing block. With `runs`, only adjacent rows combine and nothing is hashed.
+/// `to[i]` of the outgoing block. With `runs`, only adjacent rows combine and nothing is
+/// hashed. `leads` are the hashes of all key fields but the last, if anything needs them.
 type NearRows {
     runs: bool,
     slots: List[u64],
+    leads: List[u64],
     keys: List[KeyColumn],
     heads: List[u64],
     hashes: List[u64],
@@ -723,7 +741,7 @@ type NearRows {
     apart: List[u64],
 }
 
-fn open_near(s: Shape) -> NearRows {
+fn open_near(s: Shape, leads: bool) -> NearRows {
     let column = fn(used: bool) -> List[u64] {
         list.filled(
             if used {
@@ -755,6 +773,7 @@ fn open_near(s: Shape) -> NearRows {
     NearRows(
         runs: runs,
         slots: take slots,
+        leads: column(leads),
         keys: take keys,
         heads: column(true),
         hashes: column(true),
@@ -798,6 +817,9 @@ fn load_keys(
     for f in 0u64 .. list.len(s.keys) {
         let field = view fields.cells[f]
         let text = s.keys[f].text
+        if f + 1 == list.len(s.keys) && !list.is_empty(near.leads) {
+            list.copy_from_slice(mut near.leads, 0, list.slice(near.hashes, 0, n))
+        }
         if text {
             load_entries(input, field.column, lo, hi, mut room.places)
             load_texts(input, field, room.places, mut near.keys[f], mut near.hashes)
@@ -1180,9 +1202,10 @@ fn open_block(s: Shape, left: u64) -> OutRows {
 fn send_block(
     feed: FrequencyFeed,
     layout: RunLayout,
+    hot: Option[Shared[List[u64]]],
     take rows: RunRows,
 ) -> Result[(), FrequencyError] {
-    let block = RowBlock(layout: clone(layout), rows: shared.new(take rows))
+    let block = RowBlock(layout: clone(layout), hot: clone(hot), rows: shared.new(take rows))
     conn.send(feed.lanes, Records(take block)) ?=> |_| Stopped
     Ok(())
 }
@@ -1191,6 +1214,7 @@ fn send_block(
 fn send_rows_of(
     feed: FrequencyFeed,
     layout: RunLayout,
+    hot: Option[Shared[List[u64]]],
     s: Shape,
     input: RowInput,
     fields: RowFields,
@@ -1207,7 +1231,7 @@ fn send_rows_of(
             }
             rows.texts[p + 1] = list.len(rows.set.chars)
         }
-        send_block(feed, layout, take rows)?
+        send_block(feed, layout, hot, take rows)?
     }
     list.clear(mut out.words)
     out.texts = 0
@@ -1273,7 +1297,7 @@ fn count_dictionary(
         }
         list.push(mut out.words, count)
         if list.len(out.words) * 8 + out.texts >= SEND_BYTES {
-            send_rows_of(feed, layout, s, input, fields, mut out)?
+            send_rows_of(feed, layout, None, s, input, fields, mut out)?
         }
     }
     if missing > 0 {
@@ -1286,7 +1310,7 @@ fn count_dictionary(
         }
         list.push(mut out.words, missing | (1u64 << COUNT_BITS))
     }
-    send_rows_of(feed, layout, s, input, fields, mut out)
+    send_rows_of(feed, layout, None, s, input, fields, mut out)
 }
 
 fn low_words(
@@ -1447,6 +1471,72 @@ fn stored_field(g: parquet.ColumnGroup, field: RowField) -> bool {
     }
 }
 
+/// Whether pairs of this shape can go to lanes by their key.
+fn routes_keys(s: Shape, layout: RunLayout) -> bool noalloc {
+    if option.is_none(layout.distinct) || !list.is_empty(s.mins) {
+        return false
+    }
+    for f in 0u64 .. list.len(s.keys) - 1 {
+        if s.keys[f].text {
+            return true
+        }
+    }
+    false
+}
+
+/// The keys with more than one value among these rows. The few that have many values in all
+/// rows are most likely among them, and the others cost little.
+fn hot_keys(leads: List[u64], hashes: List[u64], n: u64) -> List[u64] {
+    let mut hot = list.filled(HOT_SLOTS, 0u64)
+    let mut keys = list.filled(HOT_SLOTS, 0u64)
+    let mut pairs = list.filled(HOT_SLOTS, 0u64)
+    let mut votes = list.filled(HOT_SLOTS, 0u64)
+    for i in 0u64 .. n {
+        let lead = leads[i] & LEAD_MASK
+        let slot = lead % HOT_SLOTS
+        if votes[slot] == 0 {
+            hot[slot] = 0
+            keys[slot] = lead
+            pairs[slot] = hashes[i]
+        }
+        // The key with most of the rows keeps a slot.
+        if keys[slot] == lead {
+            votes[slot] += 1
+            if pairs[slot] != hashes[i] {
+                hot[slot] = lead
+            }
+        } else {
+            votes[slot] -= 1
+        }
+    }
+    hot
+}
+
+/// Gives rows the partition of their key, unless that is hot.
+fn lead_hashes(hot: List[u64], leads: List[u64], n: u64, mut hashes: List[u64]) noalloc {
+    for i in 0u64 .. n {
+        if !is_hot(hot, leads[i] & LEAD_MASK) {
+            hashes[i] = leads[i] & ~LEAD_MASK | hashes[i] >> PARTITION_BITS
+        }
+    }
+}
+
+fn agree_hot(
+    feed: FrequencyFeed,
+    take offer: List[u64],
+) -> Result[Option[Shared[List[u64]]], FrequencyError] {
+    let Some(router) = view feed.router else {
+        return Ok(None)
+    }
+    let (
+        take tx,
+        take rx,
+    ) = conn.new::[Shared[List[u64]]](1, bytes 16384) ?=> |c| Frame(Capacity(c))
+    conn.send(router, Ask(take offer, take tx)) ?=> |_| Stopped
+    let hot = conn.receive(rx) ?=> |_| Stopped
+    Ok(Some(take hot))
+}
+
 /// Folds any rows into equal ones near them before they travel.
 fn feed_near(
     feed: FrequencyFeed,
@@ -1461,19 +1551,29 @@ fn feed_near(
         fields.cells[text.source].entries = take entries
     }
     let mut out = open_block(s, n)
-    let mut near = open_near(s)
+    let routes = routes_keys(s, layout)
+    let mut hot: Option[Shared[List[u64]]] = None
+    let mut near = open_near(s, routes)
     let mut room = open_room()
     let mut lo = 0u64
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
         let count = hi - lo
         if list.len(out.words) * 8 + out.texts >= SEND_BYTES {
-            send_rows_of(feed, layout, s, input, fields, mut out)?
+            send_rows_of(feed, layout, hot, s, input, fields, mut out)?
             if !near.runs {
                 forget_rows(mut near.slots)
             }
         }
         load_keys(s, input, fields, lo, hi, mut room, mut near)
+        if routes {
+            if lo == 0 {
+                hot = agree_hot(feed, hot_keys(near.leads, near.hashes, count))?
+            }
+            if let Some(keys) = view hot {
+                lead_hashes(keys, near.leads, count, mut near.hashes)
+            }
+        }
         if near.runs {
             place_runs(s, mut near, mut out.words, count)
         } else {
@@ -1528,7 +1628,7 @@ fn feed_near(
         }
         lo = hi
     }
-    send_rows_of(feed, layout, s, input, fields, mut out)
+    send_rows_of(feed, layout, hot, s, input, fields, mut out)
 }
 
 fn check_page_columns(
@@ -1602,7 +1702,7 @@ pub fn feed_parquet_frequencies(
     // layout so an incompatible or stopped lane reports its usual error.
     if n == 0 {
         let mut none = OutRows(words: [], texts: 0)
-        return send_rows_of(feed, layout, s, whole, fields, mut none)
+        return send_rows_of(feed, layout, None, s, whole, fields, mut none)
     }
     let plain = list.is_empty(s.sums) && list.is_empty(s.mins)
     if plain && list.len(s.keys) == 1 && stored_field(g, fields.cells[0]) {
@@ -1738,7 +1838,15 @@ pub fn finish_frequencies(
     k: u64,
     by: FrequencyOrder,
 ) -> Result[Frequencies, FrequencyError] {
-    let FrequencyTable(distinct, intake: take intake, owners: take owners) = take input
+    let FrequencyTable(
+        distinct,
+        intake: take intake,
+        owners: take owners,
+        router: take router,
+    ) = take input
+    if let Some(take r) = take router {
+        stop_router(take r)
+    }
     if by == MostDistinct && !distinct {
         return Error(NoDistinctColumn)
     }
@@ -1750,9 +1858,9 @@ pub fn finish_frequencies(
         add_io(mut io, a.io)
     }
     if let Some(take lanes) = take owners {
-        answers = finish_lanes(take lanes, k, by)?
-        for a in answers {
+        for take a in finish_lanes(take lanes, k, by)? {
             add_io(mut io, a.io)
+            list.push(mut answers, take a)
         }
     }
     let mut groups = 0u64

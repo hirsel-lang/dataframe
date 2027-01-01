@@ -26,9 +26,10 @@ type LaneFault: cross = Reduce(spill.Fault) | Sum(String) | Layout | Abandoned
 type Delivery: cross = Records(RowBlock) | Finish(u64, FrequencyOrder)
 
 /// Every lane passes each delivery on to the next before it takes its own rows out. One
-/// with owners groups by key and distinct value together, then sends one record per pair to
-/// the lane that owns the key alone. That spreads the distinct values of a single huge key
-/// over every such lane.
+/// with owners groups by key and distinct value together. If the rows came by their keys, it
+/// then groups its pairs by key and ranks those itself. Pairs of hot keys come by both, which
+/// spreads the values of a single huge key over every such lane, and it sends what it has of
+/// those to the lane that owns the key alone. Without hot keys all pairs travel like that.
 type LaneJob: cross {
     scratch: Dir,
     budget: LaneBudget,
@@ -474,23 +475,52 @@ fn kept_whole(s: Shape, l: LaneTable, p: Split) -> bool {
     true
 }
 
+/// `n` rows from word `first`.
+type Span: plain {
+    first: u64,
+    n: u64,
+}
+
+/// Turns the rows of all spans into groups where they are. Returns how many rows of each
+/// span went to an earlier group.
+fn claim_spans(s: Shape, mut t: GroupTable, spans: List[Span]) -> List[u64] {
+    let mut lost: List[u64] = []
+    for span in spans {
+        let from = span.first / s.width
+        list.push(mut lost, claim_rows(s, mut t, from, from + span.n))
+    }
+    lost
+}
+
+/// Takes the rows that `claim_spans` lost out of their spans. The table no longer knows
+/// where its groups are.
+fn close_spans(s: Shape, mut words: List[u64], mut spans: List[Span], lost: List[u64]) {
+    for i in 0u64 .. list.len(lost) {
+        if lost[i] > 0 {
+            let Span(first, n) = spans[i]
+            close_gaps(mut words, first, n, n - lost[i], s.width, s.head)
+            spans[i].n = n - lost[i]
+        }
+    }
+}
+
 /// `drain_lane` for rows that the lane kept whole. They turn into groups where they are.
 fn drain_kept[A](
     s: Shape,
     mut l: LaneTable,
     take p: Split,
     mut state: A,
-    visit: scoped fn(mut A, RowSet, u64, u64) -> Result[(), LaneFault],
+    visit: scoped fn(mut A, mut GroupTable, mut List[Span]) -> Result[(), LaneFault],
 ) -> Result[(), LaneFault] {
     let mut p = take p
     let Kept(words: take kept, bounds: take bounds, ..) = option.unwrap(list.pop(mut p.kept))
+    let tail = list.len(kept)
+    let texts = list.len(p.texts[0])
     l.table.rows = RowSet(words: take kept, chars: option.unwrap(list.pop(mut p.texts)))
-    let tail = list.len(l.table.rows.words)
-    let texts = list.len(l.table.rows.chars)
     let stride = list.len(p.blocks) + 1
     let mut raw: Bytes = []
     let mut set = new_rows()
-    let mut lost: List[u64] = []
+    let mut spans: List[Span] = []
     for part in 0u64 .. list.len(p.blocks) {
         let total = p.totals[part]
         if total == 0 {
@@ -498,13 +528,15 @@ fn drain_kept[A](
         }
         let room = list.capacity(l.table.rows.chars)
         l.table.room = TableRoom(groups: total, slots: int.U64_MAX, chars: room)
-        move_groups(mut l.table, part_range(p, part), total) ?=> |e| Reduce(take e)
-        list.clear(mut lost)
+        list.clear(mut spans)
         let mut at = part
         while at < list.len(bounds) {
-            list.push(mut lost, claim_rows(s, mut l.table, bounds[at], bounds[at + 1]))
+            let n = bounds[at + 1] - bounds[at]
+            list.push(mut spans, Span(first: bounds[at] * s.width, n: n))
             at += stride
         }
+        move_groups(mut l.table, part_range(p, part), total) ?=> |e| Reduce(take e)
+        let lost = claim_spans(s, mut l.table, spans)
         for b in replace(mut p.blocks[part], []) {
             if option.is_none(b.slab) {
                 l.io.blocks += 1
@@ -515,33 +547,29 @@ fn drain_kept[A](
             let _ = reduce_rows(s, mut l.table, set.words, set.chars, 0, n) ?=> |e| Reduce(take e)
         }
         l.io.groups += l.table.groups
-        for d in 0u64 .. list.len(lost) {
-            let from = bounds[d * stride + part]
-            let n = bounds[d * stride + part + 1] - from
-            let first = from * s.width
-            if lost[d] > 0 {
-                close_gaps(mut l.table.rows.words, first, n, n - lost[d], s.width, s.head)
-            }
-            visit(mut state, l.table.rows, first, n - lost[d])?
-        }
-        visit(mut state, l.table.rows, tail, (list.len(l.table.rows.words) - tail) / s.width)?
+        close_spans(s, mut l.table.rows.words, mut spans, lost)
+        let rest = (list.len(l.table.rows.words) - tail) / s.width
+        list.push(mut spans, Span(first: tail, n: rest))
+        visit(mut state, mut l.table, mut spans)?
         list.truncate(mut l.table.rows.words, tail)
         list.truncate(mut l.table.rows.chars, texts)
     }
     Ok(())
 }
 
-/// Visits every group once, in no order, in ranges of `n` from a word.
+/// Visits every group once, in no order. A visit gets the spans of all groups in the hash
+/// range of the table and may change them.
 fn drain_lane[A](
     s: Shape,
     mut l: LaneTable,
     depth: u64,
     mut state: A,
-    visit: scoped fn(mut A, RowSet, u64, u64) -> Result[(), LaneFault],
+    visit: scoped fn(mut A, mut GroupTable, mut List[Span]) -> Result[(), LaneFault],
 ) -> Result[(), LaneFault] {
     if option.is_none(l.split) {
         l.io.groups += l.table.groups
-        return visit(mut state, l.table.rows, 0, l.table.groups)
+        let mut all: List[Span] = [Span(first: 0, n: l.table.groups)]
+        return visit(mut state, mut l.table, mut all)
     }
     let mut p = close_split(s, mut l) ?=> |e| Reduce(take e)
     l.io.splits = order.max(l.io.splits, depth + 1)
@@ -613,7 +641,7 @@ fn send_rows(out: Emitter, set: RowSet) -> Result[(), LaneFault] {
     for take part in partition_words(out.shape, set.words, text_bytes) {
         let mut rows = take part
         own_partitions(out.shape, mut rows, set.chars)
-        let block = RowBlock(layout: clone(out.layout), rows: shared.new(take rows))
+        let block = RowBlock(layout: clone(out.layout), hot: None, rows: shared.new(take rows))
         conn.send(out.owners, Records(take block)) ?=> |_| Abandoned
     }
     Ok(())
@@ -747,6 +775,114 @@ fn emit_pairs(
     Ok(())
 }
 
+/// `emit_pairs` for pairs that already are groups of their keys.
+fn emit_groups(
+    keyed: Shape,
+    mut out: Emitter,
+    rows: RowSet,
+    first: u64,
+    n: u64,
+) -> Result[(), LaneFault] {
+    let width = out.shape.width
+    list.fill(mut out.block, n * width, 0u64)
+    move_fields(keyed, out.shape, rows.words, first, mut out.block, n)
+    for i in 0u64 .. n {
+        let row = first + i * keyed.width
+        let fields = list.len(keyed.keys)
+        out.block[i * width] = key_hash(keyed, fields, rows.words, row, rows.chars)
+    }
+    group_pairs(mut out, rows.chars)
+}
+
+/// Copies `n` groups to another shape with the same keys.
+fn move_fields(
+    s: Shape,
+    out: Shape,
+    from: List[u64],
+    first: u64,
+    mut to: List[u64],
+    n: u64,
+) noalloc {
+    copy_words(from, first, s.width, mut to, 0, out.width, out.head, n)
+    let sums = out.distinct - out.head
+    copy_words(from, first + s.head, s.width, mut to, out.head, out.width, sums, n)
+    copy_words(from, first + s.distinct, s.width, mut to, out.distinct, out.width, 1, n)
+}
+
+/// What a lane with owners does with its pairs.
+type PairSink {
+    out: Emitter,
+    best: Ranking,
+}
+
+/// Groups pairs by key where they are. Only this lane has pairs of keys that are not hot,
+/// so it ranks those. Hot ones go to their owners.
+fn settle_pairs(
+    keyed: Shape,
+    hot: List[u64],
+    mut to: PairSink,
+    mut t: GroupTable,
+    mut spans: List[Span],
+) -> Result[(), LaneFault] {
+    let mut total = 0u64
+    for span in spans {
+        single_groups(keyed, mut t.rows, span.first, span.n)
+        total += span.n
+    }
+    let mut range = t.range
+    range.crowd = false
+    move_groups(mut t, range, total) ?=> |e| Reduce(take e)
+    let lost = claim_spans(keyed, mut t, spans)
+    close_spans(keyed, mut t.rows.words, mut spans, lost)
+    for span in spans {
+        let mut from = 0u64
+        for i in 0u64 .. span.n {
+            let row = span.first + i * keyed.width
+            if is_hot(hot, t.rows.words[row] & LEAD_MASK) {
+                let first = span.first + from * keyed.width
+                rank_groups(keyed, to.out.layout, mut to.best, t.rows, first, i - from)?
+                emit_groups(keyed, mut to.out, t.rows, row, 1)?
+                from = i + 1
+            }
+        }
+        let first = span.first + from * keyed.width
+        rank_groups(keyed, to.out.layout, mut to.best, t.rows, first, span.n - from)?
+    }
+    Ok(())
+}
+
+/// Ends the ranking of a lane. Its rows had shape `s` and get shape `out`.
+fn lane_answer(
+    s: Shape,
+    out: Shape,
+    io: FrequencyIo,
+    take layout: RunLayout,
+    take best: Ranking,
+) -> LaneAnswer {
+    let mut r = take best
+    prune(s, mut r)
+    let Ranking(groups, rows: take rows, entries: take entries, ..) = take r
+    let RowSet(words: take words, chars: take chars) = take rows
+    let n = list.len(entries)
+    let mut moved: List[u64] = take words
+    let mut ranked: List[Entry] = take entries
+    if s.head != out.head {
+        let from = take moved
+        moved = list.filled(n * out.width, 0u64)
+        move_fields(s, out, from, 0, mut moved, n)
+        for i in 0u64 .. n {
+            ranked[i] = Entry(score: ranked[i].score, at: i * out.width)
+        }
+    }
+    LaneAnswer(
+        io: io,
+        layout: Some(take layout),
+        groups: groups,
+        rows: RowSet(words: take moved, chars: take chars),
+        entries: take ranked,
+    )
+}
+
 fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
     let LaneJob(
         scratch,
@@ -767,6 +903,7 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
     let stop = (lane + 1) * PARTITIONS / lanes
     let mut opened: Option[(RunLayout, Shape, LaneTable)] = None
     let mut goal: Option[(u64, FrequencyOrder)] = None
+    let mut hot: Option[Shared[List[u64]]] = None
     while let Ok(take message) = conn.receive(rx) forever {
         match take message {
             Finish(k, by) => {
@@ -782,13 +919,18 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
                 }
                 if option.is_none(opened) {
                     let shape = row_shape(batch.layout, option.is_some(owners))
-                    let range = partition_range(first, stop)
+                    let mut range = partition_range(first, stop)
+                    // The pairs of a key share its partition.
+                    range.crowd = option.is_some(owners) && routes_keys(shape, batch.layout)
                     let table = open_lane(shape, scratch, budget, range) ?=> |e| Reduce(take e)
                     opened = Some((clone(batch.layout), take shape, take table))
                 }
                 if let Some((layout, shape, mut l)) = opened {
                     if !same_layout(layout, batch.layout) {
                         return Error(Layout)
+                    }
+                    if option.is_none(hot) {
+                        hot = clone(batch.hot)
                     }
                     l.io.rows += batch.rows.bounds[stop] - batch.rows.bounds[first]
                     feed_block(shape, mut l, batch.rows, first, stop) ?=> |e| Reduce(take e)
@@ -803,48 +945,64 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
         return Ok(LaneAnswer(io: no_io(), layout: None, groups: 0, rows: new_rows(), entries: []))
     }
     let mut l = take table
+    let best = Ranking(k: k, by: by, groups: 0, rows: new_rows(), entries: [], floor: None)
     if let Some(take owners) = take owners {
         let keyed = row_shape(layout, false)
         let all = partition_range(0, PARTITIONS)
         let groups = open_groups(keyed, lane_room(keyed, LOCAL_BYTES), all) ?=> |e| Reduce(take e)
-        let mut out = Emitter(
-            layout: take layout,
+        let out = Emitter(
+            layout: clone(layout),
             owners: take owners,
-            shape: take keyed,
+            shape: clone(keyed),
             table: take groups,
             block: [],
         )
+        let mut sink = PairSink(out: take out, best: take best)
+        let pairs = key_view(shape)
         drain_lane(
             shape,
             mut l,
             0,
-            mut out,
-            scoped fn(mut out: Emitter, rows: RowSet, first: u64, n: u64) -> Result[(), LaneFault] {
-                emit_pairs(shape, mut out, rows, first, n)
+            mut sink,
+            scoped fn(
+                mut to: PairSink,
+                mut t: GroupTable,
+                mut spans: List[Span],
+            ) -> Result[(), LaneFault] {
+                if let Some(keys) = view hot {
+                    // A finer range has only some of the pairs of a key.
+                    if t.range.shift >= PARTITION_SHIFT {
+                        return settle_pairs(pairs, keys, mut to, mut t, mut spans)
+                    }
+                }
+                for span in spans {
+                    emit_pairs(shape, mut to.out, t.rows, span.first, span.n)?
+                }
+                Ok(())
             },
         )?
-        send_groups(mut out)?
-        return Ok(LaneAnswer(io: l.io, layout: None, groups: 0, rows: new_rows(), entries: []))
+        send_groups(mut sink.out)?
+        let PairSink(best: take best, ..) = take sink
+        return Ok(lane_answer(pairs, keyed, l.io, take layout, take best))
     }
-    let mut best = Ranking(k: k, by: by, groups: 0, rows: new_rows(), entries: [], floor: None)
+    let mut ranking = take best
     drain_lane(
         shape,
         mut l,
         0,
-        mut best,
-        scoped fn(mut r: Ranking, rows: RowSet, first: u64, n: u64) -> Result[(), LaneFault] {
-            rank_groups(shape, layout, mut r, rows, first, n)
+        mut ranking,
+        scoped fn(
+            mut r: Ranking,
+            mut t: GroupTable,
+            mut spans: List[Span],
+        ) -> Result[(), LaneFault] {
+            for span in spans {
+                rank_groups(shape, layout, mut r, t.rows, span.first, span.n)?
+            }
+            Ok(())
         },
     )?
-    prune(shape, mut best)
-    let Ranking(groups, rows: take rows, entries: take entries, ..) = take best
-    Ok(LaneAnswer(
-        io: l.io,
-        layout: Some(take layout),
-        groups: groups,
-        rows: take rows,
-        entries: take entries,
-    ))
+    Ok(lane_answer(shape, shape, l.io, take layout, take ranking))
 }
 
 // A lane needs room beside its table for its inbox, outgoing pairs and winners.
@@ -905,6 +1063,55 @@ fn start_lanes(
         return Error(Spill(InvalidConfig))
     }
     Ok(Lanes(entry: take entry, tasks: take tasks))
+}
+
+/// Offers keys that look hot and asks for those that are. Rows with a distinct value go to
+/// lanes by their key alone, except for those of hot keys. All units that feed a table must
+/// agree on the hot keys, so the first of them decides.
+type Route: cross = Ask(List[u64], Client[Shared[List[u64]]]) | Stop
+
+type Router {
+    entry: Client[Route],
+    task: Task[()],
+}
+
+const ROUTER_BYTES: u64 = 262144
+
+fn run_router(take ready: Client[Client[Route]]) -> () {
+    let Ok((take tx, take rx)) = conn.new::[Route](64, bytes 65536) else {
+        return ()
+    }
+    let _ = conn.send(ready, take tx)
+    drop(take ready)
+    let mut choice: Option[Shared[List[u64]]] = None
+    while let Ok(take message) = conn.receive(rx) forever {
+        let Ask(take offer, take reply) = take message else {
+            break
+        }
+        let hot = match take choice {
+            Some(take first) => first,
+            None => shared.new(take offer),
+        }
+        let _ = conn.send(reply, clone(hot))
+        choice = Some(take hot)
+    }
+}
+
+fn start_router(t: Tasks) -> Result[Router, FrequencyError] {
+    let (take tx, take rx) = conn.new::[Client[Route]](1, bytes 4096) ?=> |c| Frame(Capacity(c))
+    match task.try_spawn_unit(t, bytes ROUTER_BYTES, take tx, run_router) {
+        Ok(take h) => {
+            let entry = conn.receive(rx) ?=> |_| Stopped
+            Ok(Router(entry: take entry, task: take h))
+        },
+        Error((cap, _)) => Error(Frame(Capacity(cap))),
+    }
+}
+
+fn stop_router(take r: Router) {
+    let Router(entry, task: take h) = take r
+    let _ = conn.send(entry, Stop)
+    let _ = task.join(take h)
 }
 
 /// A lane that only lost its peer yields to the lane that failed first.
