@@ -191,11 +191,20 @@ fn joins_like_rows(c: JoinCase) -> Result[(), String] {
             list.push(mut want, take row)
         }
     }
-    holds(result.unwrap(frame_join(l, r, on, kind_of(c.kind))), names, want)
+    holds(result.unwrap(frame_join(l, r, on, kind_of(c.kind))), names, want)?
+    let mut left_keys: List[String] = list.new()
+    let mut right_keys: List[String] = list.new()
+    for (a, b) in on {
+        list.push(mut left_keys, clone(a))
+        list.push(mut right_keys, clone(b))
+    }
+    let index = result.unwrap(join_index(r, right_keys))
+    holds(result.unwrap(join_with(l, index, left_keys, kind_of(c.kind))), names, want)
 }
 
 /// Catches a key matched by its code or run in place of its value, rows of a filtered frame
-/// that still match, and matches lost past the first block.
+/// that still match, matches lost past the first block, and an index that answers otherwise than
+/// a join of the two frames.
 @test
 fn joins_agree_with_rows_under_every_encoding() -> Result[(), String] {
     let mut cfg = std.prop.config()

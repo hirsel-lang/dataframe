@@ -21,9 +21,10 @@ The [consumer example](examples/consumer/main.hirsel) is the whole program.
 | Group a frame or combine batches in order | [GroupPartial and GroupFold](PARTIAL.md) | Keys, states and distinct values retained at each merge level |
 | Spread a resident group-by or join over cores | [parallel_group_by](PARTIAL.md) or [frame_join_parallel](JOIN.md) | Input, helper state and output frame |
 | Count, sum, count distinct values or find the least string per key in parallel under a memory budget | [feed_frequencies](FREQUENCIES.md) | Input frames, lane workspaces and retained winners |
+| Join many batches with one smaller frame | [join_index and join_with](JOIN.md) | The indexed frame and its table, and each output frame |
 | Stream sorted rows or inner-join results | [Ordered runs](ORDERED.md) | Input batch, sort workspace and caller-retained output |
 | Select the first K rows or compute a window | [Ranking and windows](RANK.md) | Selected rows for top K, ordered rows for windows |
-| Filter substrings, transform bytes or group by time | [Column expressions](EXPRESSIONS.md) | Visible rows or encoded entries |
+| Compute a column, filter substrings, transform bytes or group by time | [Column expressions](EXPRESSIONS.md) | Visible rows or encoded entries |
 
 Each guide includes executable tests and a benchmark mode. The same [benchmark driver](bench/main.hirsel)
 accepts a Parquet input and a repeat count so a profile can cover several identical operations.
@@ -68,6 +69,10 @@ one. If a row group stores the column without a dictionary, the result is plain.
 Use `from_parquet_group_lengths(g, [("url", "size")])` to replace the text or binary
 column `url` with its byte lengths as `I64` in `size`. This reads offsets without copying
 the payload and preserves nulls and the scan's row selection.
+
+A Parquet `DATE` arrives as `I32` days since 1970-01-01, and a `DECIMAL` stored in an integer
+arrives as that integer, so 12.34 with two fraction digits is 1234. `parquet.group_fields`
+gives each column's unit. Written frames do not carry units.
 
 `write_parquet(f, mut w)` appends row groups of at most 1048576 rows to a `parquet.Writer` that
 was opened with `parquet_columns(f)`. After an error the writer may hold some of the groups.

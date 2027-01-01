@@ -14,6 +14,17 @@ The smaller input builds one immutable lookup table per key and a table of combi
 
 The output count is checked before expanding duplicate matches. A refusal returns `JoinInput(LengthMismatch(actual, limit))`, where the effective limit is the smaller of the requested limit and the frame limit. The limit covers rows. The caller's byte budget independently covers indexes, retained matches, worker allocations, and result columns. A refusal can occur before counting finishes. Allocation failures return `JoinInput(Capacity(...))`. The caller gets `JoinWorker(...)` if a helper fails to join.
 
+## Join batches with one index
+
+A scan delivers its rows in batches. `join_index` builds the right side once, and `join_with` joins each batch with it. A `JoinIndex` can cross to scan workers, which then share the table and the right columns without copying them.
+
+```hirsel
+let index = dataframe.join_index(orders, ["id"])?
+let placed = dataframe.join_with(items, index, ["order_id"], Inner)?
+```
+
+The index always holds the right frame, however small the batch is, so put the smaller input there. The result has the columns, order and errors of `frame_join`. Filter and select the right frame before indexing it. The index keeps its columns alive, and an inner or left join copies every one of them that is not a key.
+
 ## Reproduce
 
 From the repository root, with the two TPC-H scale factor 1 Parquet inputs from the [inner benchmark](README.md) under `data/`:

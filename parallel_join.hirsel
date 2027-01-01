@@ -3,7 +3,8 @@
 pub type JoinFault = BadWorkers | JoinInput(Fault) | JoinWorker(JoinError)
 
 type JoinJob: cross {
-    lookup: Shared[JoinLookup],
+    table: Shared[JoinTable],
+    probes: Shared[Probes],
     live: Shared[NullMask],
     sparse: bool,
     lo: u64,
@@ -18,14 +19,15 @@ type JoinPart: cross {
 type JoinPartial = collections.reduce.Partial[JoinPart, Capacity]
 
 fn probe_join_range(
-    lookup: JoinLookup,
+    table: JoinTable,
+    probes: Probes,
     live: NullMask,
     sparse: bool,
     lo: u64,
     hi: u64,
 ) -> JoinPart {
     if sparse {
-        let (take rows, take ids) = probe_join_hits(lookup, live, lo, hi)
+        let (take rows, take ids) = probe_join_hits(table, probes, live, lo, hi)
         return JoinPart(rows: take rows, ids: take ids)
     }
     let mut rs = valid_rows(mask_slice(live, lo, hi))
@@ -34,7 +36,7 @@ fn probe_join_range(
         rs[i] += base
     }
     let listed = Listed(take rs)
-    let ids = probe_join(lookup, listed)
+    let ids = probe_join(table, probes, listed)
     let Listed(take rows) = take listed else {
         fail("missing probe rows")
     }
@@ -43,7 +45,8 @@ fn probe_join_range(
 
 fn join_job(build: JoinBuild, live: Shared[NullMask], lo: u64, hi: u64) -> JoinJob {
     JoinJob(
-        lookup: shared.share(build.lookup),
+        table: shared.share(build.table),
+        probes: shared.share(build.probes),
         live: shared.share(live),
         sparse: build.sparse,
         lo,
@@ -54,7 +57,7 @@ fn join_job(build: JoinBuild, live: Shared[NullMask], lo: u64, hi: u64) -> JoinJ
 fn join_piece(take job: JoinJob) -> JoinPartial {
     let isolated = isolate(
         fn() -> JoinPart {
-            probe_join_range(job.lookup, job.live, job.sparse, job.lo, job.hi)
+            probe_join_range(job.table, job.probes, job.live, job.sparse, job.lo, job.hi)
         },
     )
     range_result(take isolated)
@@ -150,12 +153,15 @@ pub fn frame_join_parallel(
     if width <= 1 || frame_rows(left) == 0 || frame_rows(right) == 0 {
         return Ok(frame_join_limit(left, right, on, kind, limit) ?=> |e| JoinInput(take e))
     }
-    let (take build, omitted) = settle(isolate(
-        fn() -> Result[(JoinBuild, List[u64]), Fault] {
+    let (
+        take build,
+        take payload,
+    ) = settle(isolate(
+        fn() -> Result[(JoinBuild, List[Column]), Fault] {
             let k = join_keys(left, right, on)?
             let build = start_join(left, right, k, kind)
-            let JoinKeys(omitted: take omitted, ..) = take k
-            Ok((take build, take omitted))
+            let JoinKeys(payload: take payload, ..) = take k
+            Ok((take build, take payload))
         },
     ))
         ?=> |e| JoinInput(take e)
@@ -170,7 +176,7 @@ pub fn frame_join_parallel(
         settle(isolate(
             fn() -> Result[Frame, Fault] {
                 let JoinPart(rows: take rows, ids: take ids) = collect_join(parts)
-                finish_join(left, right, omitted, side, sparse, Listed(take rows), ids, kind, limit)
+                finish_join(left, payload, side, sparse, Listed(take rows), ids, kind, limit)
             },
         ))
             ?=> |e| JoinInput(take e),

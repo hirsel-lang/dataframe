@@ -1326,6 +1326,15 @@ fn math_column(cols: List[Column], e: Expr, within: bool) -> Option[String] {
     }
 }
 
+fn overflowed(cols: List[Column], e: Expr) -> Fault {
+    SumOverflow(
+        match math_column(cols, e, false) {
+            Some(take name) => take name,
+            None => string.new(),
+        },
+    )
+}
+
 fn fill_vars_empty(
     offsets: List[u64],
     mut words: List[u64],
@@ -1516,11 +1525,7 @@ pub fn frame_filter(f: Frame, pred: Expr) -> Result[Frame, Fault] {
             while lo < n {
                 let hi = order.min(lo + BLOCK, n)
                 let first = lo / 64
-                let mut any = 0u64
-                for i in 0u64 .. word_count(hi - lo) {
-                    any |= mask_word(f.live, first + i)
-                }
-                if any == 0 {
+                if !block_lives(f.live, lo, hi) {
                     list.fill(mut words, word_count(hi - lo), 0u64)
                     lo = hi
                     continue
@@ -1530,12 +1535,7 @@ pub fn frame_filter(f: Frame, pred: Expr) -> Result[Frame, Fault] {
                 for i in 0u64 .. list.len(truth) {
                     let live = mask_word(f.live, first + i)
                     if over[i] & live != 0 {
-                        return Error(SumOverflow(
-                            match math_column(f.cols, pred, false) {
-                                Some(take name) => take name,
-                                None => string.new(),
-                            },
-                        ))
+                        return Error(overflowed(f.cols, pred))
                     }
                     list.push(mut words, truth[i] & live)
                 }
@@ -1546,6 +1546,156 @@ pub fn frame_filter(f: Frame, pred: Expr) -> Result[Frame, Fault] {
                 list.push(mut cols, share_column(c))
             }
             Ok(Frame(cols: take cols, live: shared.new(mask_from_words(take words, n))))
+        },
+    ))
+}
+
+/// Any bit of `f.live` in the block `lo .. hi`.
+fn block_lives(live: NullMask, lo: u64, hi: u64) -> bool noalloc {
+    let mut any = 0u64
+    for i in lo / 64 .. lo / 64 + word_count(hi - lo) {
+        any |= mask_word(live, i)
+    }
+    any != 0
+}
+
+/// Whether arithmetic overflowed for a row still in the frame.
+fn over_live(over: List[u64], live: NullMask, lo: u64) -> bool noalloc {
+    let mut any = 0u64
+    for i in 0u64 .. list.len(over) {
+        any |= over[i] & mask_word(live, lo / 64 + i)
+    }
+    any != 0
+}
+
+/// Evaluates `x` a block at a time. Rows that are not in the frame hold any value.
+fn computed[T: plain](
+    f: Frame,
+    e: Expr,
+    x: Number,
+    absent: T,
+    value: fn(u64) -> T noalloc,
+) -> Result[(List[T], NullMask), Fault] {
+    let n = f.live.len
+    let mut out: List[T] = list.with_capacity(n)
+    let mut valid: List[u64] = list.with_capacity(word_count(n))
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        if block_lives(f.live, lo, hi) {
+            let mut over = no_bits(lo, hi)
+            let (words, known) = numbers(x, lo, hi, mut over)
+            if over_live(over, f.live, lo) {
+                return Error(overflowed(f.cols, e))
+            }
+            for w in words {
+                list.push(mut out, value(w))
+            }
+            list.append(mut valid, known)
+        } else {
+            list.fill(mut out, hi - lo, absent)
+            list.fill(mut valid, word_count(hi - lo), int.U64_MAX)
+        }
+        lo = hi
+    }
+    Ok((take out, mask_from_words(take valid, n)))
+}
+
+/// `value` for each of `len` rows.
+fn repeated(len: u64, take value: Body) -> Body {
+    if len == 0 {
+        gather(value, [])
+    } else {
+        run_body([len], shared.new(take value))
+    }
+}
+
+fn one_word(t: DType, w: u64) -> Body {
+    let data = if t == F64 {
+        F64s([float.from_bits64(w)])
+    } else if t == U64 {
+        U64s([w])
+    } else {
+        I64s([signed_of(w)])
+    }
+    Body(dtype: t, len: 1, nulls: mask_all_valid(1), data: take data)
+}
+
+fn worked_body(f: Frame, e: Expr, t: DType, x: Number) -> Result[Body, Fault] {
+    let n = f.live.len
+    if t == F64 {
+        let (take xs, take nulls) = computed(f, e, x, 0.0f64, real_of)?
+        return Ok(Body(dtype: F64, len: n, nulls: take nulls, data: F64s(take xs)))
+    }
+    if t == U64 {
+        let (take xs, take nulls) = computed(f, e, x, 0u64, word_u64)?
+        return Ok(Body(dtype: U64, len: n, nulls: take nulls, data: U64s(take xs)))
+    }
+    let (take xs, take nulls) = computed(f, e, x, 0i64, signed_of)?
+    Ok(Body(dtype: I64, len: n, nulls: take nulls, data: I64s(take xs)))
+}
+
+fn body_of(f: Frame, e: Expr) -> Result[Shared[Body], Fault] {
+    let n = f.live.len
+    let body = match bind(f.cols, e)? {
+        Counted(t, take x) => {
+            if let Loaded(b) = x {
+                return Ok(shared.share(b))
+            }
+            if let Fixed(w) = x {
+                repeated(n, one_word(t, w))
+            } else {
+                worked_body(f, e, t, x)?
+            }
+        },
+        Spelled(_, Stored(take b)) => return Ok(take b),
+        Spelled(_, Written(s)) => {
+            let text = clone(string.as_bytes(s))
+            let value = Body(
+                dtype: Text,
+                len: 1,
+                nulls: mask_all_valid(1),
+                data: Vars([0, list.len(text)], take text),
+            )
+            repeated(n, take value)
+        },
+        Truths(take t) => {
+            let x = Flagged(box.new(take t))
+            let (take xs, take nulls) = computed(f, e, x, 0u8, flag_of)?
+            Body(dtype: Bool, len: n, nulls: take nulls, data: Flags(take xs))
+        },
+        Nothing => {
+            Body(dtype: Bool, len: n, nulls: mask_none_valid(n), data: Flags(list.filled(n, 0u8)))
+        },
+    }
+    Ok(shared.new(take body))
+}
+
+fn flag_of(w: u64) -> u8 noalloc {
+    int.truncate(w)
+}
+
+fn real_of(w: u64) -> f64 noalloc {
+    float.from_bits64(w)
+}
+
+/// The same rows with one more column, `name`, that holds `e`. A column keeps its type and its
+/// values are shared. Arithmetic gives `I64`, `U64` or `F64`, and a test or `LitNull` gives
+/// `Bool`. A row whose answer is unknown is null. Fails with `SumOverflow` as `frame_filter` does
+/// and with `DuplicateName`.
+pub fn frame_with(f: Frame, name: String, e: Expr) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let body = body_of(f, e)?
+            let mut cols: List[Column] = list.with_capacity(list.len(f.cols) + 1)
+            for c in f.cols {
+                if c.name == name {
+                    return Error(DuplicateName(clone(name)))
+                }
+                list.push(mut cols, share_column(c))
+            }
+            list.push(mut cols, Column(name: clone(name), body: take body))
+            Ok(Frame(cols: take cols, live: shared.share(f.live)))
         },
     ))
 }

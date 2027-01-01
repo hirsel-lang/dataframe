@@ -21,6 +21,10 @@ fn by_minute(f: dataframe.Frame, keyword: Bytes) -> Result[dataframe.Frame, data
   non-null value. A null value yields unknown, including under `Not`. The bound predicate uses
   `list.prepare_bytes` and `list.find_prepared`. Single-column filters can evaluate dictionary
   entries or runs once and spread those answers to the original rows.
+- `frame_with(f, name, e)` adds the value of an expression as a column, for example
+  `Mul(price, Sub(one, discount))`. Integers use checked 64-bit arithmetic, and `SumOverflow`
+  names the first column of an operation that overflowed in a row still in the frame. A test
+  gives Bool, and a row whose answer is unknown is null.
 - `col_byte_len(c, name)` counts bytes as I64, including zero bytes and every byte of UTF-8.
 - `col_map_bytes(c, name, transform)` passes each used, non-null Text or Bytes value to a
   `scoped[view] fn(Bytes) -> Bytes`. Treat the callback as a pure transformation. It can run

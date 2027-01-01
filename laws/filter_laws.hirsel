@@ -213,6 +213,18 @@ type FilterCase {
     sample: Sample,
     first: Expr,
     second: Expr,
+    value: Expr,
+}
+
+fn value_expr(mut s: std.prop.Source) -> Expr {
+    match std.prop.below(mut s, 8) {
+        0 => test_expr(mut s, 1),
+        1 => Mul(box.new(Col("x")), box.new(Sub(box.new(LitF64(1.5)), box.new(Col("x"))))),
+        2 => LitText("nine byte"),
+        3 => LitNull,
+        4 => Col("s"),
+        _ => number_expr(mut s, 2),
+    }
 }
 
 fn filter_gen() -> std.prop.Gen[FilterCase] {
@@ -221,7 +233,13 @@ fn filter_gen() -> std.prop.Gen[FilterCase] {
             let sample = std.prop.draw(mut s, sample_gen())
             let first = test_expr(mut s, 2)
             let second = test_expr(mut s, 1)
-            FilterCase(sample: take sample, first: take first, second: take second)
+            let value = value_expr(mut s)
+            FilterCase(
+                sample: take sample,
+                first: take first,
+                second: take second,
+                value: take value,
+            )
         },
         fn(c: FilterCase, mut out: String) {
             let g = sample_gen()
@@ -230,12 +248,15 @@ fn filter_gen() -> std.prop.Gen[FilterCase] {
             show_expr(c.first, mut out)
             string.push(mut out, " and then ")
             show_expr(c.second, mut out)
+            string.push(mut out, " with ")
+            show_expr(c.value, mut out)
         },
     )
 }
 
 /// Catches a predicate decided wrongly for an encoded column, a null taken as false, a lost run
-/// or block boundary, and an overflow reported for a row that an earlier filter removed.
+/// or block boundary, and an overflow reported for a row that an earlier filter removed. The same
+/// holds for a new column computed from the rows that are left.
 @test
 fn filters_agree_with_rows_under_every_encoding() -> Result[(), String] {
     let mut cfg = std.prop.config()
@@ -279,7 +300,26 @@ fn filters_agree_with_rows_under_every_encoding() -> Result[(), String] {
                     },
                 }
             }
-            Ok(())
+            let mut over = false
+            for i in 0u64 .. list.len(rows) {
+                let value = row_value(c.value, rows[i], mut over)
+                list.push(mut rows[i], take value)
+            }
+            match frame_with(f, "v", c.value) {
+                Ok(take g) => {
+                    if over {
+                        return Error("an overflow of a new column was not reported")
+                    }
+                    let mut names = all_names()
+                    list.push(mut names, "v")
+                    holds(g, names, rows)
+                },
+                Error(fault) => if over_named(fault) == over {
+                    Ok(())
+                } else {
+                    Error("a new column was refused")
+                },
+            }
         },
     )
     result_of(law)

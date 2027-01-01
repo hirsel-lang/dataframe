@@ -9,6 +9,8 @@ fn operation(k: u64, how: u64, l: Frame, r: Frame) -> Result[Frame, Fault] {
         },
         2 => frame_sort(l, [("s", false, NullsLast), ("n", true, NullsFirst)]),
         3 => frame_join(l, r, on, Inner),
+        4 => join_with(l, join_index(r, ["k"])?, ["m"], Left),
+        5 => frame_with(l, "v", Add(box.new(Col("m")), box.new(LitI64(1)))),
         _ => {
             let enc: Encoding = if how % 2 == 0 {
                 Dict
@@ -57,7 +59,7 @@ fn a_memory_bound_refuses_or_changes_nothing() -> Result[(), String] {
             "k",
         ))
         let r = result.unwrap(frame_rename(r, "x", "y"))
-        for k in 0u64 .. 5 {
+        for k in 0u64 .. 7 {
             let whole = result.unwrap(operation(k, how, l, r))
             let want = cells(whole)
             let names = frame_names(whole)
