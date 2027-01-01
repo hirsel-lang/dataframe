@@ -453,7 +453,8 @@ fn partition_range(first: u64, stop: u64) -> HashRange noalloc {
 /// Groups in the order they arrived, and a hash index of them. A slot is 0 or
 /// the low 24 hash bits above one more than where the group starts. Slots follow
 /// the hash within the table's range, so the rows of one partition touch one part of
-/// the index, unless they crowd.
+/// the index, unless they crowd. Groups of one number have no index, as their rows are the
+/// slots.
 type GroupTable {
     rows: RowSet,
     index: List[u64],
@@ -496,6 +497,9 @@ type TableRoom: plain {
 /// Shares `memory` between rows, their index and `chars` bytes of long strings.
 fn table_room(s: Shape, memory: u64, chars: u64) -> TableRoom noalloc {
     let room = memory - chars
+    if only_number(s) {
+        return number_room(room)
+    }
     let mut best = TableRoom(groups: 0, slots: 16, chars: chars)
     let mut slots = 16u64
     // Growing the index holds the old one and one at least twice its size.
@@ -512,6 +516,9 @@ fn table_room(s: Shape, memory: u64, chars: u64) -> TableRoom noalloc {
 
 /// Reserves the memory for all the rows a table may hold.
 fn extend_rows(s: Shape, mut t: GroupTable) -> Result[(), spill.Fault] {
+    if only_number(s) {
+        return Ok(())
+    }
     let words = t.room.groups * s.width - list.len(t.rows.words)
     let chars = t.room.chars - list.len(t.rows.chars)
     list.try_reserve(mut t.rows.words, words) ?=> |c| Allocation(c)
@@ -523,16 +530,12 @@ fn open_groups(s: Shape, room: TableRoom, range: HashRange) -> Result[GroupTable
     if room.groups == 0 {
         return Error(InvalidConfig)
     }
-    let n = order.min(room.slots, FIRST_SLOTS)
-    let mut index: List[u64] = []
-    list.try_reserve(mut index, n) ?=> |c| Allocation(c)
-    list.fill(mut index, n, 0u64)
     let mut t = GroupTable(
         rows: new_rows(),
-        index: take index,
+        index: [],
         groups: 0,
         range: range,
-        scale: slot_scale(n, range),
+        scale: 0,
         room: room,
         hashes: list.filled(PROBE, 0u64),
         places: list.filled(PROBE, 0u64),
@@ -541,35 +544,73 @@ fn open_groups(s: Shape, room: TableRoom, range: HashRange) -> Result[GroupTable
         apart: list.filled(PROBE, 0u64),
         moved: list.filled(PROBE * s.width, 0u64),
     )
+    forget_groups(s, mut t, order.min(room.slots, FIRST_SLOTS))?
     extend_rows(s, mut t)?
     Ok(take t)
 }
 
-/// Forgets the groups, but not their rows, and leaves `slots` empty slots.
-fn forget_groups(mut t: GroupTable, slots: u64) -> Result[(), spill.Fault] {
-    list.clear(mut t.index)
-    list.try_reserve(mut t.index, slots) ?=> |c| Allocation(c)
-    list.fill(mut t.index, slots, 0u64)
-    t.groups = 0
-    Ok(())
-}
-
-fn clear_groups(mut t: GroupTable) -> Result[(), spill.Fault] {
-    clear_rows(mut t.rows)
-    let slots = list.len(t.index)
-    forget_groups(mut t, slots)
-}
-
-/// Empties the index for at most `rows` rows with hashes in `range`.
-fn move_groups(mut t: GroupTable, range: HashRange, rows: u64) -> Result[(), spill.Fault] {
-    let mut n = 16u64
-    while n < t.room.slots && n < rows * 2 {
-        n *= 2
+/// Forgets the groups and leaves `slots` empty slots. The rows that an index had stay.
+fn forget_groups(s: Shape, mut t: GroupTable, slots: u64) -> Result[(), spill.Fault] {
+    if only_number(s) {
+        empty_numbers(mut t, slots)?
+    } else {
+        list.clear(mut t.index)
+        list.try_reserve(mut t.index, slots) ?=> |c| Allocation(c)
+        list.fill(mut t.index, slots, 0u64)
     }
-    forget_groups(mut t, n)?
-    t.range = range
-    t.scale = slot_scale(n, range)
+    t.groups = 0
+    t.scale = slot_scale(slots, t.range)
     Ok(())
+}
+
+/// `n` rows from word `first`.
+type Span: plain {
+    first: u64,
+    n: u64,
+}
+
+fn slot_count(s: Shape, t: GroupTable) -> u64 noalloc {
+    if only_number(s) {
+        list.len(t.rows.words) / 2
+    } else {
+        list.len(t.index)
+    }
+}
+
+/// Where the groups of a table are, unless some are among rows that a lane kept.
+fn group_span(s: Shape, t: GroupTable) -> Span noalloc {
+    let n = if only_number(s) {
+        slot_count(s, t)
+    } else {
+        t.groups
+    }
+    Span(first: 0, n: n)
+}
+
+fn clear_groups(s: Shape, mut t: GroupTable) -> Result[(), spill.Fault] {
+    let slots = slot_count(s, t)
+    clear_rows(mut t.rows)
+    forget_groups(s, mut t, slots)
+}
+
+/// Forgets the groups and makes room for at most `rows` rows with hashes in `range`.
+fn move_groups(
+    s: Shape,
+    mut t: GroupTable,
+    range: HashRange,
+    rows: u64,
+) -> Result[(), spill.Fault] {
+    let mut n = 16u64
+    if only_number(s) {
+        // No row makes it grow, as most are groups once a lane splits.
+        n = order.max(order.min(rows * 8 / 5 + 1, t.room.slots), n)
+    } else {
+        while n < t.room.slots && n < rows * 2 {
+            n *= 2
+        }
+    }
+    t.range = range
+    forget_groups(s, mut t, n)
 }
 
 fn mix_column(words: List[u64], at: u64, width: u64, n: u64, mut hashes: List[u64]) noalloc {
@@ -1194,6 +1235,9 @@ fn reduce_rows(
     from: u64,
     to: u64,
 ) -> Result[u64, spill.Fault] {
+    if only_number(s) {
+        return reduce_numbers(mut t, words, 2, from, to)
+    }
     let mut lo = from
     while lo < to {
         let wanted = order.min(to - lo, PROBE)

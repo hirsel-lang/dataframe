@@ -1,0 +1,462 @@
+// Rows of one number that only count. Adjacent equal ones combine, and nothing else does
+// before they travel: a hash costs more than it saves on rows this small. One that stands
+// for a single row goes to its lane as the number alone, the others keep their heads.
+
+/// Whether a row of this shape is one number and its head.
+fn only_number(s: Shape) -> bool noalloc {
+    s.width == 2 && s.head == 1
+}
+
+/// Rows on their way to the lanes: the first `alone` numbers of `singles`, and whole rows in
+/// the first `many` words of `counted`. The block that comes next is in `words` and `marks`,
+/// and its runs start at `starts`.
+type NumberRows {
+    singles: List[u64],
+    alone: u64,
+    counted: List[u64],
+    many: u64,
+    words: List[u64],
+    marks: List[u64],
+    starts: List[u64],
+    codes: List[u8],
+}
+
+/// Room for blocks of at most `n` rows together before they all have to leave.
+fn open_number_rows(n: u64) -> NumberRows {
+    let singles = order.min(n, SEND_BYTES / 8) + BLOCK
+    let counted = order.min(n * 2, SEND_BYTES / 8) + BLOCK * 2
+    NumberRows(
+        singles: list.filled(singles, 0u64),
+        alone: 0,
+        counted: list.filled(counted, 0u64),
+        many: 0,
+        words: [],
+        marks: list.filled(BLOCK, 0u64),
+        starts: list.filled(BLOCK + 1, 0u64),
+        codes: list.filled(singles, 0u8),
+    )
+}
+
+/// Which of at most 64 rows from `at` up differ from the row before.
+fn step_bits(words: List[u64], marks: List[u64], at: u64, n: u64) -> u64 noalloc {
+    let zero: Simd[u64, 4] = simd.splat(0u64)
+    let mut bits = 0u64
+    let mut i = 0u64
+    while i + 4 <= n {
+        let word: Simd[u64, 4] = list.lanes(words, at + i)
+        let old: Simd[u64, 4] = list.lanes(words, at + i - 1)
+        let mark: Simd[u64, 4] = list.lanes(marks, at + i)
+        let was: Simd[u64, 4] = list.lanes(marks, at + i - 1)
+        bits |= (simd.bitmask(simd.eq((word ^ old) | (mark ^ was), zero)) ^ 15) << i
+        i += 4
+    }
+    while i < n {
+        let row = at + i
+        bits |= order.min((words[row] ^ words[row - 1]) | (marks[row] ^ marks[row - 1]), 1) << i
+        i += 1
+    }
+    bits
+}
+
+/// Lists where each run of equal numbers and marks among `n` rows starts, and then `n`.
+/// Returns how many runs there are.
+fn list_runs(words: List[u64], marks: List[u64], n: u64, mut starts: List[u64]) -> u64 noalloc {
+    let mut runs = 1u64
+    starts[0] = 0
+    let mut lo = 1u64
+    while lo < n {
+        let count = order.min(n - lo, 64)
+        let mut bits = step_bits(words, marks, lo, count)
+        while bits != 0 {
+            starts[runs] = lo + int.widen(int.trailing_zeros(bits))
+            runs += 1
+            bits &= bits - 1
+        }
+        lo += count
+    }
+    starts[runs] = n
+    runs
+}
+
+/// Adds a row for each of the first `n` runs.
+fn put_runs(mut t: NumberRows, n: u64) noalloc {
+    let mut one = t.alone
+    let mut two = t.many
+    for i in 0u64 .. n {
+        let start = t.starts[i]
+        // Which kind a row is follows no pattern, so it is written as both and the next
+        // row overwrites one of them.
+        let head = t.marks[start] | (t.starts[i + 1] - start)
+        let more = order.min(head ^ 1, 1)
+        t.singles[one] = t.words[start]
+        t.counted[two] = t.words[start]
+        t.counted[two + 1] = head
+        one += more ^ 1
+        two += more * 2
+    }
+    t.alone = one
+    t.many = two
+}
+
+/// Adds a row for each of the first `n` numbers, of which there are `counts` from place `lo`,
+/// if any.
+fn put_entries(mut t: NumberRows, counts: List[u64], lo: u64, n: u64) noalloc {
+    let mut one = t.alone
+    let mut two = t.many
+    for i in 0u64 .. n {
+        let count = counts[lo + i]
+        t.singles[one] = t.words[i]
+        t.counted[two] = t.words[i]
+        t.counted[two + 1] = count
+        let more = order.min(count >> 1, 1)
+        one += order.min(count, 1) ^ more
+        two += more * 2
+    }
+    t.alone = one
+    t.many = two
+}
+
+fn low_entries(low: List[u32], lo: u64, flip: u64, base: u64, mut words: List[u64]) noalloc {
+    for i in 0u64 .. list.len(words) {
+        words[i] = int.wrapping_add(word_u32(low[lo + i]) ^ flip, base)
+    }
+}
+
+fn high_entries(high: List[u64], lo: u64, flip: u64, mut words: List[u64]) noalloc {
+    for i in 0u64 .. list.len(words) {
+        words[i] = high[lo + i] ^ flip
+    }
+}
+
+/// Reads as many numbers as `words` holds from place `lo` of a dictionary.
+fn load_dictionary(
+    low: List[u32],
+    high: List[u64],
+    t: DType,
+    lo: u64,
+    mut words: List[u64],
+) noalloc {
+    if let Some((flip, base)) = ordered_sum(t) {
+        if list.is_empty(low) {
+            high_entries(high, lo, flip, mut words)
+        } else {
+            low_entries(low, lo, flip, base, mut words)
+        }
+        return
+    }
+    for i in 0u64 .. list.len(words) {
+        let bits = if list.is_empty(low) {
+            high[lo + i]
+        } else {
+            word_u32(low[lo + i])
+        }
+        words[i] = ordered_bits(t, bits)
+    }
+}
+
+fn total_count(counts: List[u64]) -> u64 noalloc {
+    let mut total = 0u64
+    for count in counts {
+        total += count
+    }
+    total
+}
+
+/// Writes the partition of each of `n` rows to `codes` and counts them one place further.
+fn code_number_rows(
+    words: List[u64],
+    n: u64,
+    width: u64,
+    mut codes: List[u8],
+    mut bounds: List[u64],
+) noalloc {
+    for i in 0u64 .. n {
+        let p = mix_pair(words[i * width], 0) >> PARTITION_SHIFT
+        codes[i] = int.truncate(p)
+        bounds[p + 1] = bounds[p + 1] + 1
+    }
+}
+
+/// Moves `n` numbers to their partitions as a packed row has them.
+fn place_singles(
+    words: List[u64],
+    n: u64,
+    codes: List[u8],
+    mut next: List[u64],
+    mut out: List[u64],
+) noalloc {
+    for i in 0u64 .. n {
+        let p: u64 = int.widen(codes[i])
+        let at = next[p]
+        out[at] = words[i] ^ SIGN
+        next[p] = at + 1
+    }
+}
+
+fn place_counted(
+    words: List[u64],
+    n: u64,
+    codes: List[u8],
+    mut next: List[u64],
+    mut out: List[u64],
+) noalloc {
+    for i in 0u64 .. n {
+        let p: u64 = int.widen(codes[i])
+        let at = next[p]
+        out[at] = words[i * 2]
+        out[at + 1] = words[i * 2 + 1]
+        next[p] = at + 2
+    }
+}
+
+/// `n` rows of `width` words in the order of their partitions.
+fn part_number_rows(words: List[u64], n: u64, width: u64, mut codes: List[u8]) -> RunRows {
+    let mut bounds: List[u64] = list.filled(PARTITIONS + 1, 0u64)
+    code_number_rows(words, n, width, mut codes, mut bounds)
+    let mut next: List[u64] = list.with_capacity(PARTITIONS)
+    for p in 0u64 .. PARTITIONS {
+        list.push(mut next, bounds[p] * width)
+        bounds[p + 1] += bounds[p]
+    }
+    let mut out = new_rows()
+    list.fill(mut out.words, n * width, 0u64)
+    let packing = if width == 1 {
+        place_singles(words, n, codes, mut next, mut out.words)
+        Packed(packed_plan([int.U64_MAX]))
+    } else {
+        place_counted(words, n, codes, mut next, mut out.words)
+        Whole
+    }
+    RunRows(
+        packing: packing,
+        set: take out,
+        bounds: take bounds,
+        texts: list.filled(PARTITIONS + 1, 0u64),
+    )
+}
+
+/// Sends the rows of each kind that take `least` bytes or more.
+fn send_number_rows(
+    feed: FrequencyFeed,
+    layout: RunLayout,
+    mut t: NumberRows,
+    least: u64,
+) -> Result[(), FrequencyError] {
+    if t.alone * 8 >= least {
+        send_block(feed, layout, None, part_number_rows(t.singles, t.alone, 1, mut t.codes))?
+        t.alone = 0
+    }
+    if t.many * 8 >= least {
+        send_block(feed, layout, None, part_number_rows(t.counted, t.many / 2, 2, mut t.codes))?
+        t.many = 0
+    }
+    Ok(())
+}
+
+/// Sends `n` rows of the number at `field`.
+fn feed_number_rows(
+    feed: FrequencyFeed,
+    layout: RunLayout,
+    input: RowInput,
+    field: RowField,
+    n: u64,
+) -> Result[(), FrequencyError] {
+    let mut t = open_number_rows(n)
+    let mut room = open_room()
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        list.fill_slice(mut t.marks, 0, hi - lo, 0u64)
+        load_numbers(input, field, lo, hi, mut room, mut t.words, mut t.marks, 1 << COUNT_BITS)
+        let runs = list_runs(t.words, t.marks, hi - lo, mut t.starts)
+        put_runs(mut t, runs)
+        send_number_rows(feed, layout, mut t, SEND_BYTES)?
+        lo = hi
+    }
+    send_number_rows(feed, layout, mut t, 1)
+}
+
+/// Sends the numbers in a dictionary that `counts` of `n` rows have.
+fn feed_entries(
+    feed: FrequencyFeed,
+    layout: RunLayout,
+    g: parquet.ColumnGroup,
+    c: u64,
+    t: DType,
+    counts: List[u64],
+    n: u64,
+) -> Result[(), FrequencyError] {
+    let low = parquet.col_dict_u32(g, c)
+    let high = parquet.col_dict_u64(g, c)
+    let size = list.len(counts)
+    let mut out = open_number_rows(size + 1)
+    let mut lo = 0u64
+    while lo < size {
+        let count = order.min(BLOCK, size - lo)
+        list.clear(mut out.words)
+        list.fill(mut out.words, count, 0u64)
+        load_dictionary(low, high, t, lo, mut out.words)
+        put_entries(mut out, counts, lo, count)
+        send_number_rows(feed, layout, mut out, SEND_BYTES)?
+        lo += count
+    }
+    let missing = n - total_count(counts)
+    if missing > 0 {
+        out.counted[out.many] = NULL_WORD
+        out.counted[out.many + 1] = missing | 1u64 << COUNT_BITS
+        out.many += 2
+    }
+    send_number_rows(feed, layout, mut out, 1)
+}
+
+// A lane keeps groups of one number without an index. `rows` of its table are the slots, and
+// one without a count is empty. They follow the hash, so growing them goes through both lists
+// in order, and a number costs one miss instead of two.
+
+/// The slots of a table of groups of one number that may use `memory` bytes. Growing holds the
+/// old slots and at least twice as many new ones.
+fn number_room(memory: u64) -> TableRoom noalloc {
+    let slots = memory / 24
+    TableRoom(groups: slots * 5 / 8, slots: slots, chars: 0)
+}
+
+/// Makes all of `n` slots empty.
+fn empty_numbers(mut t: GroupTable, n: u64) -> Result[(), spill.Fault] {
+    if list.capacity(t.rows.words) < n * 2 {
+        t.rows = new_rows()
+    }
+    list.clear(mut t.rows.words)
+    list.try_reserve(mut t.rows.words, n * 2) ?=> |c| Allocation(c)
+    list.fill(mut t.rows.words, n * 2, 0u64)
+    Ok(())
+}
+
+/// Moves the groups in `n` slots together.
+fn close_numbers(mut words: List[u64], n: u64) noalloc {
+    let mut to = 0u64
+    for i in 0u64 .. n {
+        let head = words[i * 2 + 1]
+        words[to] = words[i * 2]
+        words[to + 1] = head
+        to += order.min(head, 1) * 2
+    }
+}
+
+/// Lists the first slots that may have each of `n` numbers, `width` words apart from word
+/// `first`.
+fn seek_numbers(
+    slots: List[u64],
+    base: u64,
+    scale: u64,
+    words: List[u64],
+    first: u64,
+    width: u64,
+    flip: u64,
+    n: u64,
+    mut places: List[u64],
+) noalloc {
+    for i in 0u64 .. n {
+        let hash = mix_pair(words[first + i * width] ^ flip, 0)
+        let (at, _) = int.mul_wide(int.wrapping_sub(hash, base), scale)
+        places[i] = at * 2
+        list.prefetch(slots, at * 2)
+    }
+}
+
+/// Adds `n` rows to the groups in their slots or starts those. Returns how many it started.
+fn count_numbers(
+    mut slots: List[u64],
+    places: List[u64],
+    words: List[u64],
+    first: u64,
+    width: u64,
+    flip: u64,
+    n: u64,
+) -> u64 noalloc {
+    let end = list.len(slots)
+    let mut fresh = 0u64
+    for i in 0u64 .. n {
+        let row = first + i * width
+        let word = words[row] ^ flip
+        let head = if width == 1 {
+            1
+        } else {
+            words[row + 1]
+        }
+        let mut at = places[i]
+        while true {
+            let old = slots[at + 1]
+            let used = order.min(old, 1)
+            let apart = (slots[at] ^ word) | (old ^ head) >> COUNT_BITS
+            // New and known numbers follow no pattern, so they take the same path.
+            if used & order.min(apart, 1) == 0 {
+                slots[at] = word
+                slots[at + 1] = (old + (head & COUNT_MASK)) | (head & ~COUNT_MASK)
+                fresh += used ^ 1
+                break
+            }
+            at += 2
+            if at == end {
+                at = 0
+            }
+        }
+    }
+    fresh
+}
+
+fn grow_numbers(mut t: GroupTable) -> Result[(), spill.Fault] {
+    let old = list.len(t.rows.words) / 2
+    // The last growth at least doubles the slots too.
+    let n = if old * 8 >= t.room.slots {
+        t.room.slots
+    } else {
+        old * 4
+    }
+    let mut wider: List[u64] = []
+    list.try_reserve(mut wider, n * 2) ?=> |c| Allocation(c)
+    list.fill(mut wider, n * 2, 0u64)
+    t.scale = slot_scale(n, t.range)
+    close_numbers(mut t.rows.words, old)
+    let mut g = 0u64
+    while g < t.groups {
+        let count = order.min(PROBE, t.groups - g)
+        let words = view t.rows.words
+        seek_numbers(wider, t.range.base, t.scale, words, g * 2, 2, 0, count, mut t.places)
+        let _ = count_numbers(mut wider, t.places, words, g * 2, 2, 0, count)
+        g += count
+    }
+    t.rows.words = take wider
+    Ok(())
+}
+
+/// `reduce_rows` for rows of one number, which are packed if they take one word.
+fn reduce_numbers(
+    mut t: GroupTable,
+    words: List[u64],
+    width: u64,
+    from: u64,
+    to: u64,
+) -> Result[u64, spill.Fault] {
+    let flip = if width == 1 {
+        SIGN
+    } else {
+        0
+    }
+    let mut lo = from
+    while lo < to {
+        let wanted = order.min(to - lo, PROBE)
+        let n = order.min(wanted, t.room.groups - t.groups)
+        if n == 0 || (n < wanted && t.groups > 0) {
+            return Ok(lo)
+        }
+        while (t.groups + n) * 16 > list.len(t.rows.words) * 5 {
+            grow_numbers(mut t)?
+        }
+        let first = lo * width
+        let base = t.range.base
+        seek_numbers(t.rows.words, base, t.scale, words, first, width, flip, n, mut t.places)
+        t.groups += count_numbers(mut t.rows.words, t.places, words, first, width, flip, n)
+        lo += n
+    }
+    Ok(to)
+}

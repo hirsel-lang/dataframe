@@ -280,6 +280,10 @@ fn split_groups(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
     if option.is_none(l.split) {
         start_split(s, mut l)?
     }
+    let slots = slot_count(s, l.table)
+    if only_number(s) {
+        close_numbers(mut l.table.rows.words, slots)
+    }
     if let Some(mut p) = l.split {
         split_rows(
             s,
@@ -293,12 +297,14 @@ fn split_groups(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
             l.table.groups,
         )?
     }
-    clear_groups(mut l.table)?
     if first {
         // Until now the rows had all the memory of the lane reserved.
         l.table.rows = new_rows()
-        extend_rows(s, mut l.table)?
+    } else {
+        clear_rows(mut l.table.rows)
     }
+    forget_groups(s, mut l.table, slots)?
+    extend_rows(s, mut l.table)?
     l.seen = 0
     l.known = 0
     Ok(())
@@ -308,7 +314,13 @@ fn split_groups(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
 fn relieve_lane(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
     let groups = l.table.groups
     let combines = (groups - l.known) * 2 <= l.seen
-    if option.is_none(l.split) && l.memory > 0 && (groups == 0 || combines) {
+    // A table that cannot double is soon full again.
+    let grows = if groups == 0 {
+        l.memory > 0
+    } else {
+        combines && l.memory >= l.room
+    }
+    if option.is_none(l.split) && grows {
         l.seen = 0
         l.known = groups
         return grow_lane(s, mut l, l.room + order.min(l.room * 3, l.memory))
@@ -388,6 +400,15 @@ fn feed_rows(
     let mut whole = replace(mut l.whole, [])
     let mut at = from
     while at < to {
+        if only_number(s) && l.direct == 0 {
+            let next = reduce_numbers(mut l.table, words, 1, at, to)?
+            l.seen += next - at
+            at = next
+            if at < to {
+                relieve_lane(s, mut l)?
+            }
+            continue
+        }
         let n = order.min(to - at, UNPACKED)
         unpack_rows(s, packed, words, at, n, mut whole)
         feed_lane(s, mut l, whole, chars, 0, n)?
@@ -466,12 +487,6 @@ fn kept_whole(s: Shape, mut l: LaneTable, mut p: Split) -> Result[bool, spill.Fa
     Ok(true)
 }
 
-/// `n` rows from word `first`.
-type Span: plain {
-    first: u64,
-    n: u64,
-}
-
 /// Turns the rows of all spans into groups where they are.
 fn claim_spans(s: Shape, mut t: GroupTable, spans: List[Span]) {
     for span in spans {
@@ -503,7 +518,7 @@ fn claim_part[A](
         list.push(mut spans, Span(first: from * s.width, n: p.kept[0].bounds[at + 1] - from))
         at += list.len(p.blocks) + 1
     }
-    move_groups(mut l.table, part_range(p, part), total) ?=> |e| Reduce(take e)
+    move_groups(s, mut l.table, part_range(p, part), total) ?=> |e| Reduce(take e)
     claim_spans(s, mut l.table, spans)
     for i in 0u64 .. list.len(p.blocks[part]) {
         let b = p.blocks[part][i]
@@ -734,7 +749,7 @@ fn drain_lane[A](
 ) -> Result[(), LaneFault] {
     if option.is_none(l.split) {
         l.io.groups += l.table.groups
-        let all = Span(first: 0, n: l.table.groups)
+        let all = group_span(s, l.table)
         l.bar = visit(mut state, mut l.table, [all])?
         return Ok(())
     }
@@ -756,7 +771,7 @@ fn drain_lane[A](
         let rows = option.unwrap_or(sifted, p.totals[part])
         clear_rows(mut l.table.rows)
         fit_lane(s, mut l, rows) ?=> |e| Reduce(take e)
-        move_groups(mut l.table, part_range(p, part), rows) ?=> |e| Reduce(take e)
+        move_groups(s, mut l.table, part_range(p, part), rows) ?=> |e| Reduce(take e)
         l.seen = 0
         l.known = 0
         l.direct = 0
@@ -797,7 +812,7 @@ fn send_rows(out: Emitter, set: RowSet) -> Result[(), LaneFault] {
 
 fn send_groups(mut out: Emitter) -> Result[(), LaneFault] {
     send_rows(out, out.table.rows)?
-    clear_groups(mut out.table) ?=> |e| Reduce(take e)
+    clear_groups(out.shape, mut out.table) ?=> |e| Reduce(take e)
     Ok(())
 }
 
@@ -984,7 +999,7 @@ fn settle_pairs(
     }
     let mut range = t.range
     range.crowd = false
-    move_groups(mut t, range, total) ?=> |e| Reduce(take e)
+    move_groups(keyed, mut t, range, total) ?=> |e| Reduce(take e)
     claim_spans(keyed, mut t, spans)
     to.best.groups += t.groups
     for span in spans {

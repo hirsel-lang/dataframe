@@ -808,6 +808,39 @@ fn external_groups_high_cardinality_tuples_match_resident(
 }
 
 @test
+fn external_groups_count_more_numbers_than_one_delivery_holds(
+    _fixtures: Dir,
+    scratch: Dir,
+    tasks: Tasks,
+) {
+    // Each of 140,000 numbers has a row, and half of them two more side by side.
+    let mut numbers: List[i64] = []
+    for i in 0u64 .. 140000 {
+        list.push(mut numbers, int.narrow(i))
+    }
+    for i in 0u64 .. 140000 {
+        list.push(mut numbers, int.narrow(i / 2))
+    }
+    let f = result.unwrap(frame_new([result.unwrap(col_i64("n", take numbers, None))]))
+    let table = frequency_input(tasks, scratch, 16777216, 2, false)
+    result.unwrap(feed_frequencies(frequency_feed(table), f, ["n"], None, [], []))
+    let got = result.unwrap(finish_frequencies(take table, 70001, MostRows))
+    assert(list.len(got.top) == 70001 && got.io.groups == 140000)
+    for i in 0u64 .. 70001 {
+        let rows: u64 = if i < 70000 {
+            3
+        } else {
+            1
+        }
+        assert(same_cell(got.top[i].key[0], Signed(int.narrow(i))) && got.top[i].rows == rows)
+    }
+    let pairs = frequency_input(tasks, scratch, 1048576, 2, true)
+    result.unwrap(feed_frequencies(frequency_feed(pairs), f, [], Some("n"), [], []))
+    let all = result.unwrap(finish_frequencies(take pairs, 1, MostRows))
+    assert(list.len(all.top) == 1 && all.top[0].rows == 280000 && all.top[0].distinct == 140000)
+}
+
+@test
 fn external_groups_find_the_most_frequent_of_many(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
     // Of 6000 keys, 24 have 264 rows each, every eighth of the others has 12 and the rest 2.
     let rows_of = fn(key: u64) -> u64 {
