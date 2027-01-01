@@ -51,12 +51,6 @@ type RowBlock: shareable + cross {
     rows: Shared[RunRows],
 }
 
-/// Rows by partition. Partition p holds rows bounds[p] .. bounds[p + 1].
-type RunRows: shareable + cross {
-    set: RowSet,
-    bounds: List[u64],
-}
-
 pub opaque type FrequencyTable {
     distinct: bool,
     intake: Lanes,

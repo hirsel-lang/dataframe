@@ -382,9 +382,11 @@ fn key_order(s: Shape, a: RowSet, at: u64, b: RowSet, bt: u64) -> Order {
 
 // The top hash bits pick a partition and each lane owns a contiguous range of
 // them, so a batch does not depend on the number of lanes.
-const PARTITION_BITS: u64 = 6
+const PARTITION_BITS: u64 = 8
 
 const PARTITIONS: u64 = 1 << PARTITION_BITS
+
+const PARTITION_SHIFT: u64 = 64 - PARTITION_BITS
 
 // Rows are hashed, found and added this many at a time, a column at a time, in
 // loops that call nothing.
@@ -405,8 +407,7 @@ type HashRange: plain {
 }
 
 fn partition_range(first: u64, stop: u64) -> HashRange noalloc {
-    let shift = 64 - PARTITION_BITS
-    HashRange(base: first << shift, parts: stop - first, shift: shift)
+    HashRange(base: first << PARTITION_SHIFT, parts: stop - first, shift: PARTITION_SHIFT)
 }
 
 /// Groups in the order they arrived, and a hash index of them. A slot is 0 or
@@ -836,8 +837,7 @@ fn add_mins(s: Shape, mut t: GroupTable, input: RowSet, first: u64, n: u64) {
             let x = t.rows.words[to]
             let y = t.rows.words[to + 1]
             if a | b == 0
-                || (x | y != 0
-                    && text_order(a, b, input.chars, x, y, t.rows.chars) != Less) {
+                || (x | y != 0 && text_order(a, b, input.chars, x, y, t.rows.chars) != Less) {
                 continue
             }
             t.rows.words[to] = a
@@ -933,7 +933,7 @@ fn reduce_rows(
 
 fn count_partitions(hashes: List[u64], n: u64, mut bounds: List[u64]) noalloc {
     for i in 0u64 .. n {
-        let p = (hashes[i] >> (64 - PARTITION_BITS)) + 1
+        let p = (hashes[i] >> PARTITION_SHIFT) + 1
         bounds[p] = bounds[p] + 1
     }
 }
@@ -948,7 +948,7 @@ fn scatter_rows(
     mut out: List[u64],
 ) noalloc {
     for i in 0u64 .. n {
-        let p = hashes[i] >> (64 - PARTITION_BITS)
+        let p = hashes[i] >> PARTITION_SHIFT
         let to = next[p]
         next[p] = to + width
         let row = first + i * width
@@ -964,30 +964,108 @@ fn scatter_rows(
     }
 }
 
+/// `count_partitions` for the bytes of long strings.
+fn count_texts(
+    s: Shape,
+    words: List[u64],
+    first: u64,
+    n: u64,
+    hashes: List[u64],
+    mut texts: List[u64],
+) noalloc {
+    for text in s.texts {
+        for i in 0u64 .. n {
+            let size = text_length(words[first + i * s.width + text.at])
+            if size > TEXT_INLINE {
+                let p = (hashes[i] >> PARTITION_SHIFT) + 1
+                texts[p] = texts[p] + size
+            }
+        }
+    }
+}
+
+/// `scatter_rows` for rows with long strings.
+fn scatter_texts(
+    s: Shape,
+    set: RowSet,
+    first: u64,
+    n: u64,
+    hashes: List[u64],
+    mut next: List[u64],
+    mut next_text: List[u64],
+    mut out: RowSet,
+) noalloc {
+    for i in 0u64 .. n {
+        let p = hashes[i] >> PARTITION_SHIFT
+        let to = next[p]
+        next[p] = to + s.width
+        let row = first + i * s.width
+        for j in 0u64 .. s.width {
+            out.words[to + j] = set.words[row + j]
+        }
+        for text in s.texts {
+            let size = text_length(set.words[row + text.at])
+            if size > TEXT_INLINE {
+                let start = set.words[row + text.at + 1]
+                let place = next_text[p]
+                next_text[p] = place + size
+                out.words[to + text.at + 1] = place
+                list.copy_from_slice(
+                    mut out.chars,
+                    place,
+                    list.slice(set.chars, start, start + size),
+                )
+            }
+        }
+    }
+}
+
+/// Rows by partition. Partition p holds rows bounds[p] .. bounds[p + 1], whose long
+/// strings are bytes texts[p] .. texts[p + 1].
+type RunRows: shareable + cross {
+    set: RowSet,
+    bounds: List[u64],
+    texts: List[u64],
+}
+
 fn partition_rows(s: Shape, take set: RowSet) -> RunRows {
     let n = list.len(set.words) / s.width
+    let long = !list.is_empty(set.chars)
     let mut bounds: List[u64] = list.filled(PARTITIONS + 1, 0u64)
+    let mut texts: List[u64] = list.filled(PARTITIONS + 1, 0u64)
     let mut hashes: List[u64] = list.filled(PROBE, 0u64)
     let mut lo = 0u64
     while lo < n {
         let count = order.min(PROBE, n - lo)
         hash_rows(s, set.words, lo * s.width, count, mut hashes)
         count_partitions(hashes, count, mut bounds)
+        if long {
+            count_texts(s, set.words, lo * s.width, count, hashes, mut texts)
+        }
         lo += count
     }
     let mut next: List[u64] = list.with_capacity(PARTITIONS)
     for p in 0u64 .. PARTITIONS {
         list.push(mut next, bounds[p] * s.width)
         bounds[p + 1] += bounds[p]
+        texts[p + 1] += texts[p]
     }
-    let mut words: List[u64] = list.filled(list.len(set.words), 0u64)
+    let mut next_text = clone(texts)
+    let mut out = RowSet(
+        words: list.filled(list.len(set.words), 0u64),
+        chars: list.filled(texts[PARTITIONS], 0u8),
+    )
     lo = 0
     while lo < n {
         let count = order.min(PROBE, n - lo)
-        hash_rows(s, set.words, lo * s.width, count, mut hashes)
-        scatter_rows(set.words, lo * s.width, count, s.width, hashes, mut next, mut words)
+        let first = lo * s.width
+        hash_rows(s, set.words, first, count, mut hashes)
+        if long {
+            scatter_texts(s, set, first, count, hashes, mut next, mut next_text, mut out)
+        } else {
+            scatter_rows(set.words, first, count, s.width, hashes, mut next, mut out.words)
+        }
         lo += count
     }
-    let RowSet(words: _, chars: take chars) = take set
-    RunRows(set: RowSet(words: take words, chars: take chars), bounds: take bounds)
+    RunRows(set: take out, bounds: take bounds, texts: take texts)
 }

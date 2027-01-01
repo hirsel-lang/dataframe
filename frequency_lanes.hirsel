@@ -352,6 +352,27 @@ fn feed_lane(
     Ok(())
 }
 
+/// Takes partitions `first .. stop` of a delivery.
+fn feed_block(
+    s: Shape,
+    mut l: LaneTable,
+    rows: RunRows,
+    first: u64,
+    stop: u64,
+) -> Result[(), spill.Fault] {
+    let from = rows.bounds[first]
+    let to = rows.bounds[stop]
+    if l.direct > 0 {
+        if let Some(mut p) = l.split {
+            if keep_rows(s, mut p, rows, stop)? {
+                l.direct = int.saturating_sub(l.direct, to - from)
+                return Ok(())
+            }
+        }
+    }
+    feed_lane(s, mut l, rows.set, from, to)
+}
+
 /// Finishes the blocks under way and takes the split out of the lane.
 fn close_split(s: Shape, mut l: LaneTable) -> Result[Split, spill.Fault] {
     split_groups(s, mut l)?
@@ -382,8 +403,8 @@ fn drain_lane[A](
     }
     let mut p = close_split(s, mut l) ?=> |e| Reduce(take e)
     l.io.splits = order.max(l.io.splits, depth + 1)
-    let held = p.slab * list.len(p.slabs)
     l.memory += p.memory
+    let stride = list.len(p.blocks) + 1
     let mut raw: Bytes = []
     let mut set = new_rows()
     for part in 0u64 .. list.len(p.blocks) {
@@ -404,9 +425,17 @@ fn drain_lane[A](
             read_rows(mut p, b, mut raw, mut set) ?=> |e| Reduce(take e)
             feed_lane(s, mut l, set, 0, list.len(set.words) / s.width) ?=> |e| Reduce(take e)
         }
+        for kept in p.kept {
+            let mut at = part
+            while at < list.len(kept.bounds) {
+                feed_lane(s, mut l, kept.set, kept.bounds[at], kept.bounds[at + 1])
+                    ?=> |e| Reduce(take e)
+                at += stride
+            }
+        }
         drain_lane(s, mut l, depth + 1, mut state, visit)?
     }
-    l.memory += held
+    l.memory += p.held
     if let Some(f) = view p.file {
         l.live_bytes -= spill.block_bytes(f)
     }
@@ -608,10 +637,8 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
                     if !same_layout(layout, batch.layout) {
                         return Error(Layout)
                     }
-                    let bounds = view batch.rows.bounds
-                    l.io.rows += bounds[stop] - bounds[first]
-                    feed_lane(shape, mut l, batch.rows.set, bounds[first], bounds[stop])
-                        ?=> |e| Reduce(take e)
+                    l.io.rows += batch.rows.bounds[stop] - batch.rows.bounds[first]
+                    feed_block(shape, mut l, batch.rows, first, stop) ?=> |e| Reduce(take e)
                 }
             },
         }

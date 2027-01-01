@@ -473,14 +473,29 @@ fn external_groups_high_cardinality_tuples_match_resident(
         (String, bool, NullOrder),
     ] = [("hits", true, NullsLast), ("a", false, NullsLast), ("s", false, NullsLast)]
     let expected = result.unwrap(frame_sort(grouped, order))
-    // Blocks of the larger budget all stay in memory.
-    for (budget, lanes) in [(32768u64, 1u64), (32768u64, 3u64), (1572864u64, 4u64)] {
+    // Blocks of the third budget all stay in memory. Short feeds follow one another.
+    for (budget, lanes, step) in [
+        (32768u64, 1u64, 8192u64),
+        (32768u64, 3u64, 8192u64),
+        (1572864u64, 4u64, 8192u64),
+        (2097152u64, 2u64, 64u64),
+    ] {
         let table = frequency_input(tasks, scratch, budget, lanes, false)
-        result
-            .unwrap(feed_frequencies(frequency_feed(table), f, ["a", "s", "c"], None, ["c"], ["u"]))
+        let feed = frequency_feed(table)
+        let mut lo = 0u64
+        while lo < 8192 {
+            let mut rows: List[u64] = []
+            for row in lo .. lo + step {
+                list.push(mut rows, row)
+            }
+            let part = result.unwrap(frame_take(f, rows))
+            result.unwrap(feed_frequencies(feed, part, ["a", "s", "c"], None, ["c"], ["u"]))
+            lo += step
+        }
+        drop(take feed)
         let got = result.unwrap(finish_frequencies(take table, 3300, MostRows))
         assert(got.groups == 5003 && list.len(got.top) == 3300)
-        assert((got.io.blocks > 0) == (budget == 32768))
+        assert(step == 64 || (got.io.blocks > 0) == (budget == 32768))
         assert(got.io.splits > 0)
         for i in 0u64 .. 3300 {
             let row = got.top[i]
