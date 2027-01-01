@@ -872,84 +872,56 @@ fn find_recent(
     count
 }
 
-fn write_words(
-    words: List[u64],
-    rows: List[u64],
-    n: u64,
-    mut out: List[u64],
-    at: u64,
-    width: u64,
-) noalloc {
-    for i in 0u64 .. n {
-        out[at + i * width] = words[rows[i]]
-    }
-}
-
 /// Writes the keys of `n` new rows after the last one.
 fn write_fresh(s: Shape, near: NearRows, n: u64, mut out: OutRows) {
     let at = list.len(out.words)
     list.fill(mut out.words, n * s.width, 0u64)
     if s.hashed {
-        write_words(near.hashes, near.fresh, n, mut out.words, at, s.width)
+        write_words(near.hashes, 0, 1, near.fresh, n, int.U64_MAX, mut out.words, at, s.width)
     }
     for f in 0u64 .. list.len(s.keys) {
         let key = s.keys[f]
         let column = view near.keys[f]
-        write_words(column.first, near.fresh, n, mut out.words, at + key.at, s.width)
+        write_words(
+            column.first,
+            0,
+            1,
+            near.fresh,
+            n,
+            int.U64_MAX,
+            mut out.words,
+            at + key.at,
+            s.width,
+        )
         if key.text {
-            write_words(column.second, near.fresh, n, mut out.words, at + key.at + 1, s.width)
+            write_words(
+                column.second,
+                0,
+                1,
+                near.fresh,
+                n,
+                int.U64_MAX,
+                mut out.words,
+                at + key.at + 1,
+                s.width,
+            )
         }
         if f >= HEAD_FLAGS {
-            write_words(column.marks, near.fresh, n, mut out.words, at + key.mark, s.width)
+            write_words(
+                column.marks,
+                0,
+                1,
+                near.fresh,
+                n,
+                int.U64_MAX,
+                mut out.words,
+                at + key.mark,
+                s.width,
+            )
         }
     }
-    write_words(near.heads, near.fresh, n, mut out.words, at + s.head, s.width)
+    write_words(near.heads, 0, 1, near.fresh, n, int.U64_MAX, mut out.words, at + s.head, s.width)
     out.texts += long_bytes(s, out.words, at, n)
-}
-
-/// Notes in `apart` which repeats differ from their row in word `at`.
-fn note_change(
-    words: List[u64],
-    repeats: List[u64],
-    n: u64,
-    to: List[u64],
-    out: List[u64],
-    at: u64,
-    mask: u64,
-    mut apart: List[u64],
-) noalloc {
-    for i in 0u64 .. n {
-        let row = repeats[i]
-        apart[i] = apart[i] | (words[row] ^ out[to[row] + at]) & mask
-    }
-}
-
-/// `note_change` for the second word of a string, which may be equal at another place.
-fn note_texts(
-    first: List[u64],
-    second: List[u64],
-    repeats: List[u64],
-    n: u64,
-    to: List[u64],
-    out: List[u64],
-    at: u64,
-    chars: List[u8],
-    mut apart: List[u64],
-) noalloc {
-    for i in 0u64 .. n {
-        let row = repeats[i]
-        let x = second[row]
-        let y = out[to[row] + at]
-        let size = text_length(first[row])
-        if x != y
-            && apart[i] == 0
-            && (
-                size <= TEXT_INLINE
-                    || list.slice(chars, x, x + size) != list.slice(chars, y, y + size)
-            ) {
-            apart[i] = 1
-        }
-    }
 }
 
 /// Counts the repeats in their rows. One that only shares a hash with its row goes to the
@@ -1133,6 +1105,8 @@ fn place_keys(
     let all = int.U64_MAX
     note_change(
         near.heads,
+        0,
+        1,
         near.repeats,
         found,
         near.to,
@@ -1145,6 +1119,8 @@ fn place_keys(
         let key = s.keys[f]
         note_change(
             near.keys[f].first,
+            0,
+            1,
             near.repeats,
             found,
             near.to,
@@ -1156,6 +1132,8 @@ fn place_keys(
         if f >= HEAD_FLAGS {
             note_change(
                 near.keys[f].marks,
+                0,
+                1,
                 near.repeats,
                 found,
                 near.to,
@@ -1166,15 +1144,20 @@ fn place_keys(
             )
         }
         if key.text {
+            let chars = text_chars(input, fields.cells[f].column)
             note_texts(
                 near.keys[f].first,
+                0,
                 near.keys[f].second,
+                0,
+                1,
+                chars,
                 near.repeats,
                 found,
                 near.to,
                 out.words,
                 key.at + 1,
-                text_chars(input, fields.cells[f].column),
+                chars,
                 mut near.apart,
             )
         }

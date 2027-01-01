@@ -745,9 +745,9 @@ pub fn merge_first_counts(
         }
         let at = list.len(out.words)
         if which == Greater {
-            append_row(s, mut out, part.rows, b)
+            append_row(s, mut out, part.rows.words, part.rows.chars, b)
         } else {
-            append_row(s, mut out, total.rows, a)
+            append_row(s, mut out, total.rows.words, total.rows.chars, a)
             a += s.width
         }
         if which == Equal {

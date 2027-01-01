@@ -285,6 +285,48 @@ fn external_groups_replace_a_long_least_string_by_its_neighbours(
     assert(got.top[1].rows == 3 && same_cell(got.top[1].mins[0], Chars(longest)))
 }
 
+@test
+fn external_groups_with_one_hash_stay_apart(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+    // The word of this number turns every hash it is mixed into to zero.
+    let same: i64 = 0x1e3779b97f4a7c15
+    let names = [
+        "a string too long for its row 1",
+        "a string too long for its row 2",
+        "a",
+        "b",
+        "",
+        "",
+    ]
+    let mut texts: List[String] = []
+    let mut known: List[u8] = []
+    for i in 0u64 .. 60 {
+        list.push(mut texts, clone(names[i % 6]))
+        list.push(
+            mut known,
+            if i % 6 == 5 {
+                0
+            } else {
+                1
+            },
+        )
+    }
+    let f = result
+        .unwrap(frame_new([
+        text_case(texts, known, 0),
+        result.unwrap(col_i64("n", list.filled(60, same), None)),
+    ]))
+    let t = frequency_input(tasks, scratch, 1048576, 2, false)
+    for _ in 0u64 .. 2 {
+        result.unwrap(feed_frequencies(frequency_feed(t), f, ["s", "n"], None, [], []))
+    }
+    let got = result.unwrap(finish_frequencies(take t, 9, ByKey))
+    assert(got.groups == 6 && list.len(got.top) == 6)
+    for g in got.top {
+        assert(g.rows == 20)
+    }
+    assert(same_cell(got.top[1].key[0], Chars("a")) && same_cell(got.top[5].key[0], Missing))
+}
+
 fn feed_numbers(t: FrequencyTable, take numbers: List[i64]) -> Result[(), FrequencyError] {
     let f = result.unwrap(frame_new([result.unwrap(col_i64("n", take numbers, None))]))
     feed_frequencies(frequency_feed(t), f, [], Some("n"), ["n"], [])

@@ -59,7 +59,7 @@ fn prune(s: Shape, mut r: Ranking) {
     for i in 0u64 .. list.len(r.entries) {
         let e = r.entries[i]
         let at = list.len(kept.words)
-        append_row(s, mut kept, r.rows, e.at)
+        append_row(s, mut kept, r.rows.words, r.rows.chars, e.at)
         r.entries[i] = Entry(score: e.score, at: at)
     }
     r.rows = take kept
@@ -170,7 +170,7 @@ fn rank_near(
         }
         if !behind {
             list.push(mut r.entries, Entry(score: score, at: list.len(r.rows.words)))
-            append_row(s, mut r.rows, rows, at)
+            append_row(s, mut r.rows, rows.words, rows.chars, at)
             let held = list.len(r.entries)
             if held > r.k && held - r.k > order.max(r.k, 1024) {
                 prune(s, mut r)
@@ -373,7 +373,7 @@ fn feed_lane(
             }
             continue
         }
-        let next = reduce_rows(s, mut l.table, input, at, to)?
+        let next = reduce_rows(s, mut l.table, input.words, input.chars, at, to)?
         l.seen += next - at
         at = next
         if at < to {
@@ -511,7 +511,7 @@ type Emitter {
     owners: Client[Delivery],
     shape: Shape,
     table: GroupTable,
-    block: RowSet,
+    block: List[u64],
 }
 
 fn send_rows(out: Emitter, set: RowSet) -> Result[(), LaneFault] {
@@ -532,15 +532,15 @@ fn send_groups(mut out: Emitter) -> Result[(), LaneFault] {
     Ok(())
 }
 
-fn group_pairs(mut out: Emitter) -> Result[(), LaneFault] {
-    let n = list.len(out.block.words) / out.shape.width
+fn group_pairs(mut out: Emitter, chars: Bytes) -> Result[(), LaneFault] {
+    let n = list.len(out.block) / out.shape.width
     let mut at = 0u64
     while at < n {
-        at = reduce_rows(out.shape, mut out.table, out.block, at, n) ?=> |e| Reduce(take e)
+        at = reduce_rows(out.shape, mut out.table, out.block, chars, at, n) ?=> |e| Reduce(take e)
         if at < n {
             if out.table.groups == 0 {
                 let mut alone = new_rows()
-                append_row(out.shape, mut alone, out.block, at * out.shape.width)
+                append_row(out.shape, mut alone, out.block, chars, at * out.shape.width)
                 send_rows(out, alone)?
                 at += 1
             } else {
@@ -548,7 +548,7 @@ fn group_pairs(mut out: Emitter) -> Result[(), LaneFault] {
             }
         }
     }
-    clear_rows(mut out.block)
+    list.clear(mut out.block)
     Ok(())
 }
 
@@ -617,13 +617,13 @@ fn emit_pairs(
     while lo < groups {
         let n = order.min(groups - lo, PROBE)
         let at = first + lo * pairs.width
-        list.fill(mut out.block.words, n * width, 0u64)
-        copy_words(rows.words, at + skip, pairs.width, mut out.block.words, 0, width, head, n)
+        list.fill(mut out.block, n * width, 0u64)
+        copy_words(rows.words, at + skip, pairs.width, mut out.block, 0, width, head, n)
         copy_words(
             rows.words,
             at + pairs.head,
             pairs.width,
-            mut out.block.words,
+            mut out.block,
             head,
             width,
             out.shape.distinct - head,
@@ -635,25 +635,20 @@ fn emit_pairs(
             pairs.width,
             missing,
             bit,
-            mut out.block.words,
+            mut out.block,
             head,
             out.shape.distinct,
             width,
             COUNT_MASK | marks << COUNT_BITS,
             n,
         )
-        if !list.is_empty(out.shape.texts) {
+        if out.shape.hashed {
             for i in 0u64 .. n {
-                if out.shape.hashed {
-                    let row = at + i * pairs.width
-                    out.block.words[
-                        i * width
-                    ] = key_hash(out.shape, fields, rows.words, row, rows.chars)
-                }
-                own_text(out.shape, mut out.block, i * width, rows.chars)
+                let row = at + i * pairs.width
+                out.block[i * width] = key_hash(out.shape, fields, rows.words, row, rows.chars)
             }
         }
-        group_pairs(mut out)?
+        group_pairs(mut out, rows.chars)?
         lo += n
     }
     Ok(())
@@ -724,7 +719,7 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
             owners: take owners,
             shape: take keyed,
             table: take groups,
-            block: new_rows(),
+            block: [],
         )
         drain_lane(
             shape,

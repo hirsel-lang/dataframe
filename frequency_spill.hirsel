@@ -355,7 +355,7 @@ fn split_alone(
     row: u64,
 ) -> Result[(), spill.Fault] {
     let mut alone = new_rows()
-    append_row(s, mut alone, input, row)
+    append_row(s, mut alone, input.words, input.chars, row)
     let mut raw: Bytes = []
     for word in alone.words {
         list.put_word_le(mut raw, word)
