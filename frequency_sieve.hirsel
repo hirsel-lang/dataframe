@@ -1,0 +1,125 @@
+/// Where a ranking finds scores, and the floor a group must reach.
+type Bar: plain {
+    score: u64,
+    mask: u64,
+    least: u64,
+    key: u64,
+    shift: u64,
+    most: u64,
+}
+
+/// Finds the rows of a part that can still be in a group that passes a bar, before any of
+/// them is grouped. `counts` adds up the scores of all rows with the same low hash bits,
+/// which is never less than the score of a group. A count stops at MOST_COUNT. `marks` has
+/// twice the place of the count of each row, plus 1 if its first key is not behind the
+/// floor. Then it has the numbers of the rows that pass. `keys` are whole rows of the keys
+/// of packed ones, and `picked` are rows that pass.
+type Sieve {
+    counts: List[u8],
+    marks: List[u32],
+    keys: List[u64],
+    picked: List[u64],
+    bytes: u64,
+}
+
+const MOST_COUNT: u64 = 255
+
+// The cache next to a core holds so many counts.
+const MOST_COUNTS: u64 = 1048576
+
+fn new_sieve() -> Sieve noalloc {
+    Sieve(counts: [], marks: [], keys: [], picked: [], bytes: 0)
+}
+
+/// Enough counts that the rows of other groups add little to one of `least` rows.
+fn sieve_counts(rows: u64, least: u64) -> u64 noalloc {
+    let wanted = rows * 8 / order.clamp(least, 1, MOST_COUNT)
+    let mut n = 256u64
+    while n < wanted && n < MOST_COUNTS {
+        n *= 2
+    }
+    n
+}
+
+/// Makes room for parts of up to `rows` rows, if `free` bytes are enough.
+fn open_sieve(s: Shape, mut v: Sieve, rows: u64, free: u64) -> Result[bool, spill.Fault] {
+    let counts = sieve_counts(rows, 1)
+    let size = counts + rows * 4
+    if size > free {
+        return Ok(false)
+    }
+    list.try_reserve(mut v.counts, counts) ?=> |c| Allocation(c)
+    list.try_reserve(mut v.marks, rows) ?=> |c| Allocation(c)
+    list.fill(mut v.marks, rows, 0u32)
+    list.fill(mut v.keys, PROBE * s.width, 0u64)
+    put_all(mut v.keys, s.head, s.width, 1, PROBE)
+    v.bytes = size
+    Ok(true)
+}
+
+/// Adds the scores of `n` rows from word `first` to their counts.
+fn weigh_rows(
+    b: Bar,
+    words: List[u64],
+    first: u64,
+    width: u64,
+    hashes: List[u64],
+    n: u64,
+    mut counts: List[u8],
+    mut marks: List[u32],
+    at: u64,
+) noalloc {
+    let last = list.len(counts) - 1
+    for i in 0u64 .. n {
+        let row = first + i * width
+        let place = hashes[i] & last
+        let score = order.min(words[row + b.score] & b.mask, MOST_COUNT)
+        let count: u64 = int.widen(counts[place])
+        counts[place] = int.truncate(order.min(count + score, MOST_COUNT))
+        let early = if words[row + b.key] >> b.shift <= b.most {
+            1u64
+        } else {
+            0
+        }
+        marks[at + i] = int.truncate(place << 1 | early)
+    }
+}
+
+/// Puts the numbers of those of the first `n` rows that may pass before all marks.
+/// Returns how many do.
+fn sift_rows(counts: List[u8], mut marks: List[u32], n: u64, least: u64) -> u64 noalloc {
+    // A count that stopped passes any bar.
+    let bar = order.min(least * 2, MOST_COUNT * 2 - 1)
+    let mut found = 0u64
+    for i in 0u64 .. n {
+        let mark: u64 = int.widen(marks[i])
+        let count: u64 = int.widen(counts[mark >> 1])
+        marks[found] = int.truncate(i)
+        found += if count << 1 | mark & 1 > bar {
+            1
+        } else {
+            0
+        }
+    }
+    found
+}
+
+/// Copies rows `numbers[at .. at + n]`, where row `base` is at word `first`.
+fn pick_rows(
+    words: List[u64],
+    first: u64,
+    width: u64,
+    numbers: List[u32],
+    at: u64,
+    n: u64,
+    base: u64,
+    mut out: List[u64],
+) noalloc {
+    for i in 0u64 .. n {
+        let number: u64 = int.widen(numbers[at + i])
+        let row = first + (number - base) * width
+        for j in 0u64 .. width {
+            out[i * width + j] = words[row + j]
+        }
+    }
+}

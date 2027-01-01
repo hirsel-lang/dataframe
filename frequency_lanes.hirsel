@@ -21,7 +21,7 @@ type LaneAnswer: cross {
     entries: List[Entry],
 }
 
-type LaneFault: cross = Reduce(spill.Fault) | Sum(String) | Layout | Abandoned
+type LaneFault: cross = Reduce(spill.Fault) | Layout | Abandoned
 
 type Delivery: cross = Records(RowBlock) | Finish(u64, FrequencyOrder)
 
@@ -69,45 +69,19 @@ fn prune(s: Shape, mut r: Ranking) {
     }
 }
 
-/// The first sum that left 64 bits in any of `n` groups from word `first`.
-fn overflowed_sum(s: Shape, words: List[u64], first: u64, n: u64) -> Option[u64] noalloc {
-    let count = list.len(s.sums)
-    let mut part = 0u64
-    while part * SUM_MARKS < count {
-        let mut marks = 0u64
-        for i in 0u64 .. n {
-            marks |= words[first + i * s.width + s.marks + part]
-        }
-        let over = marks & 0xaaaaaaaaaaaaaaaa
-        if over != 0 {
-            let bit: u64 = int.widen(int.trailing_zeros(over))
-            return Some(part * SUM_MARKS + bit / 2)
-        }
-        part += 1
-    }
-    for j in 0u64 .. count {
-        if s.sums[j].wide {
-            let mut bad = 0u64
-            for i in 0u64 .. n {
-                let at = first + i * s.width + s.sums[j].at
-                bad |= bits_of(signed_of(words[at]) >> 63) ^ words[at + 1]
-            }
-            if bad != 0 {
-                return Some(j)
-            }
+/// The first sum of the group at word `at` that left 64 bits.
+fn overflowed_sum(s: Shape, words: List[u64], at: u64) -> Option[u64] noalloc {
+    for j in 0u64 .. list.len(s.sums) {
+        let sum = s.sums[j]
+        let over = words[at + s.marks + j / SUM_MARKS] >> (j % SUM_MARKS * 2) & 2
+        if over != 0
+            || (
+                sum.wide && bits_of(signed_of(words[at + sum.at]) >> 63) != words[at + sum.at + 1]
+            ) {
+            return Some(j)
         }
     }
     None
-}
-
-/// Where a ranking finds scores, and the floor a group must reach.
-type Bar: plain {
-    score: u64,
-    mask: u64,
-    least: u64,
-    key: u64,
-    shift: u64,
-    most: u64,
 }
 
 fn floor_bar(s: Shape, r: Ranking) -> Bar noalloc {
@@ -132,21 +106,6 @@ fn floor_bar(s: Shape, r: Ranking) -> Bar noalloc {
     bar
 }
 
-// Fewer rows than this are not worth a list of the groups that have them.
-const LISTED_ROWS: u64 = 8
-
-/// The rows that a group still needs to be among the first, if only they matter.
-fn listing_floor(s: Shape, r: Ranking) -> u64 noalloc {
-    if let MostRows = r.by {
-        if let Some(f) = r.floor {
-            if f.score >= LISTED_ROWS && list.is_empty(s.sums) {
-                return f.score
-            }
-        }
-    }
-    int.U64_MAX
-}
-
 /// The first of groups `from .. n` that may pass the bar. A group with the least
 /// score and a later first key field is behind the floor.
 fn next_ranked(b: Bar, words: List[u64], first: u64, width: u64, from: u64, n: u64) -> u64 noalloc {
@@ -160,20 +119,10 @@ fn next_ranked(b: Bar, words: List[u64], first: u64, width: u64, from: u64, n: u
     n
 }
 
-/// Ranks `n` groups from word `first`, few enough to stay in the cache between two passes.
-fn rank_near(
-    s: Shape,
-    layout: RunLayout,
-    mut r: Ranking,
-    rows: RowSet,
-    first: u64,
-    n: u64,
-) -> Result[(), LaneFault] {
-    if let Some(j) = overflowed_sum(s, rows.words, first, n) {
-        return Error(Sum(clone(layout.sums[j].name)))
-    }
+/// Ranks `n` groups from word `first`.
+fn rank_groups(s: Shape, mut r: Ranking, rows: RowSet, first: u64, n: u64) {
     if r.k == 0 {
-        return Ok(())
+        return
     }
     let mut bar = floor_bar(s, r)
     let mut next = next_ranked(bar, rows.words, first, s.width, 0, n)
@@ -195,24 +144,19 @@ fn rank_near(
         }
         next = next_ranked(bar, rows.words, first, s.width, next + 1, n)
     }
-    Ok(())
 }
 
-fn rank_groups(
-    s: Shape,
-    layout: RunLayout,
-    mut r: Ranking,
-    rows: RowSet,
-    first: u64,
-    n: u64,
-) -> Result[(), LaneFault] {
-    let mut lo = 0u64
-    while lo < n {
-        let count = order.min(n - lo, PROBE)
-        rank_near(s, layout, mut r, rows, first + lo * s.width, count)?
-        lo += count
+/// The bar that all later groups must pass, once there is one.
+fn settled_bar(s: Shape, mut r: Ranking) -> Option[Bar] {
+    let held = list.len(r.entries)
+    if held > r.k || (held == r.k && option.is_none(r.floor)) {
+        prune(s, mut r)
     }
-    Ok(())
+    if option.is_none(r.floor) {
+        None
+    } else {
+        Some(floor_bar(s, r))
+    }
 }
 
 type LaneBudget: plain + cross {
@@ -229,14 +173,15 @@ const TABLE_BYTES: u64 = 8388608
 /// One lane's groups. Its table may use `room` bytes, and `memory` more are free.
 /// A full table that combines its rows gets more room. Otherwise its groups go to
 /// a split, and each part of that returns to the table alone. `seen` rows made the
-/// groups after the first `known`.
+/// groups after the first `known`. Groups that do not pass the `bar` no longer matter.
 type LaneTable {
     table: GroupTable,
     room: u64,
     shape: BlockShape,
     split: Option[Split],
     pending: Bytes,
-    whole: RowSet,
+    whole: List[u64],
+    bar: Option[Bar],
     scratch: Dir,
     scratch_bytes: u64,
     live_bytes: u64,
@@ -272,7 +217,8 @@ fn open_lane(
         shape: block_shape(s, share)?,
         split: None,
         pending: [],
-        whole: new_rows(),
+        whole: [],
+        bar: None,
         scratch: scratch,
         scratch_bytes: c.scratch_bytes,
         live_bytes: 0,
@@ -329,7 +275,8 @@ fn split_groups(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
             mut l.table.hashes,
             mut l.pending,
             mut p,
-            l.table.rows,
+            l.table.rows.words,
+            l.table.rows.chars,
             0,
             l.table.groups,
         )?
@@ -373,7 +320,8 @@ fn relieve_lane(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
 fn feed_lane(
     s: Shape,
     mut l: LaneTable,
-    input: RowSet,
+    words: List[u64],
+    chars: Bytes,
     from: u64,
     to: u64,
 ) -> Result[(), spill.Fault] {
@@ -382,13 +330,23 @@ fn feed_lane(
         if l.direct > 0 {
             if let Some(mut p) = l.split {
                 let n = order.min(l.direct, to - at)
-                split_rows(s, l.shape, mut l.table.hashes, mut l.pending, mut p, input, at, at + n)?
+                split_rows(
+                    s,
+                    l.shape,
+                    mut l.table.hashes,
+                    mut l.pending,
+                    mut p,
+                    words,
+                    chars,
+                    at,
+                    at + n,
+                )?
                 l.direct -= n
                 at += n
             }
             continue
         }
-        let next = reduce_rows(s, mut l.table, input.words, input.chars, at, to)?
+        let next = reduce_rows(s, mut l.table, words, chars, at, to)?
         l.seen += next - at
         at = next
         if at < to {
@@ -406,20 +364,21 @@ fn feed_rows(
     s: Shape,
     mut l: LaneTable,
     packing: Packing,
-    input: RowSet,
+    words: List[u64],
+    chars: Bytes,
     from: u64,
     to: u64,
 ) -> Result[(), spill.Fault] {
     let packed = match packing {
-        Whole => return feed_lane(s, mut l, input, from, to),
+        Whole => return feed_lane(s, mut l, words, chars, from, to),
         Packed(plan) => packed_shape(s, plan),
     }
-    let mut whole = replace(mut l.whole, new_rows())
+    let mut whole = replace(mut l.whole, [])
     let mut at = from
     while at < to {
         let n = order.min(to - at, UNPACKED)
-        unpack_rows(s, packed, input.words, at, n, mut whole.words)
-        feed_lane(s, mut l, whole, 0, n)?
+        unpack_rows(s, packed, words, at, n, mut whole)
+        feed_lane(s, mut l, whole, chars, 0, n)?
         at += n
     }
     l.whole = take whole
@@ -444,7 +403,7 @@ fn feed_block(
             }
         }
     }
-    feed_rows(s, mut l, rows.packing, rows.set, from, to)
+    feed_rows(s, mut l, rows.packing, rows.set.words, rows.set.chars, from, to)
 }
 
 /// Finishes the blocks under way and takes the split out of the lane.
@@ -491,7 +450,7 @@ fn kept_whole(s: Shape, mut l: LaneTable, mut p: Split) -> Result[bool, spill.Fa
     let Some(more) = extend_kept(mut p.kept[0], words, chars, l.memory - index)? else {
         return Ok(false)
     }
-    l.memory -= more
+    l.memory -= more + index
     Ok(true)
 }
 
@@ -524,127 +483,291 @@ fn close_spans(s: Shape, mut words: List[u64], mut spans: List[Span], lost: List
     }
 }
 
-fn listed_spans(t: GroupTable) -> List[Span] {
-    let mut spans: List[Span] = []
-    for at in t.listed {
-        list.push(mut spans, Span(first: at, n: 1))
-    }
-    spans
-}
-
-/// `drain_lane` for rows that the lane kept whole. They turn into groups where they are.
-fn drain_kept[A](
+/// Turns the rows of part `part` into groups where the lane kept them and visits those. What
+/// its blocks add goes after all kept rows until then.
+fn claim_part[A](
     s: Shape,
     mut l: LaneTable,
-    take p: Split,
+    mut p: Split,
+    part: u64,
     mut state: A,
-    visit: scoped fn(mut A, mut GroupTable, mut List[Span]) -> Result[(), LaneFault],
+    visit: scoped fn(mut A, mut GroupTable, mut List[Span]) -> Result[Option[Bar], LaneFault],
 ) -> Result[(), LaneFault] {
-    let mut p = take p
-    let Kept(rows: take kept, bounds: take bounds, ..) = option.unwrap(list.pop(mut p.kept))
-    let tail = list.len(kept.words)
-    let texts = list.len(kept.chars)
-    l.table.rows = take kept
-    let stride = list.len(p.blocks) + 1
-    let mut raw: Bytes = []
-    let mut set = new_rows()
+    let total = p.totals[part]
+    let own = replace(mut l.table.rows, replace(mut p.kept[0].rows, new_rows()))
+    let tail = list.len(l.table.rows.words)
+    let texts = list.len(l.table.rows.chars)
+    let room = list.capacity(l.table.rows.chars)
+    l.table.room = TableRoom(groups: total, slots: int.U64_MAX, chars: room)
     let mut spans: List[Span] = []
-    for part in 0u64 .. list.len(p.blocks) {
-        let total = p.totals[part]
-        if total == 0 {
-            continue
-        }
-        let room = list.capacity(l.table.rows.chars)
-        l.table.room = TableRoom(groups: total, slots: int.U64_MAX, chars: room)
-        list.clear(mut spans)
+    let mut at = part
+    while at < list.len(p.kept[0].bounds) {
+        let from = p.kept[0].bounds[at]
+        list.push(mut spans, Span(first: from * s.width, n: p.kept[0].bounds[at + 1] - from))
+        at += list.len(p.blocks) + 1
+    }
+    move_groups(mut l.table, part_range(p, part), total) ?=> |e| Reduce(take e)
+    let lost = claim_spans(s, mut l.table, spans)
+    for i in 0u64 .. list.len(p.blocks[part]) {
+        let b = p.blocks[part][i]
+        load_part_block(mut p, b, mut l.io) ?=> |e| Reduce(take e)
+        let n = list.len(p.loaded.words) / s.width
+        let _ = reduce_rows(s, mut l.table, p.loaded.words, p.loaded.chars, 0, n)
+            ?=> |e| Reduce(take e)
+    }
+    l.io.groups += l.table.groups
+    close_spans(s, mut l.table.rows.words, mut spans, lost)
+    let rest = (list.len(l.table.rows.words) - tail) / s.width
+    list.push(mut spans, Span(first: tail, n: rest))
+    l.bar = visit(mut state, mut l.table, mut spans)?
+    list.truncate(mut l.table.rows.words, tail)
+    list.truncate(mut l.table.rows.chars, texts)
+    p.kept[0].rows = replace(mut l.table.rows, take own)
+    l.table.room = lane_room(s, l.room)
+    Ok(())
+}
+
+/// The rows of a part in a block, or rows `from .. to` of a list of kept ones.
+type Run: plain = Stored(Block) | Held(u64, u64, u64)
+
+fn part_runs(p: Split, part: u64) -> List[Run] {
+    let mut runs: List[Run] = []
+    for b in p.blocks[part] {
+        list.push(mut runs, Stored(b))
+    }
+    let stride = list.len(p.blocks) + 1
+    for i in 0u64 .. list.len(p.kept) {
         let mut at = part
-        while at < list.len(bounds) {
-            let n = bounds[at + 1] - bounds[at]
-            list.push(mut spans, Span(first: bounds[at] * s.width, n: n))
+        while at < list.len(p.kept[i].bounds) {
+            list.push(mut runs, Held(i, p.kept[i].bounds[at], p.kept[i].bounds[at + 1]))
             at += stride
         }
-        move_groups(mut l.table, part_range(p, part), total) ?=> |e| Reduce(take e)
-        let lost = claim_spans(s, mut l.table, spans)
-        for b in replace(mut p.blocks[part], []) {
-            if option.is_none(b.slab) {
-                l.io.blocks += 1
-                l.io.bytes_read += b.words + b.chars
-            }
-            read_rows(mut p, b, mut raw, mut set) ?=> |e| Reduce(take e)
-            let n = list.len(set.words) / s.width
-            let _ = reduce_rows(s, mut l.table, set.words, set.chars, 0, n) ?=> |e| Reduce(take e)
-        }
-        l.io.groups += l.table.groups
-        if l.table.least < int.U64_MAX {
-            spans = listed_spans(l.table)
+    }
+    runs
+}
+
+/// Weighs rows `from .. to`, which are rows `at` and up of their part.
+fn weigh_run(
+    s: Shape,
+    b: Bar,
+    mut hashes: List[u64],
+    mut v: Sieve,
+    packing: Packing,
+    words: List[u64],
+    from: u64,
+    to: u64,
+    at: u64,
+) {
+    let packed = match packing {
+        Whole => None,
+        Packed(plan) => Some(packed_shape(s, plan)),
+    }
+    let mut lo = from
+    while lo < to {
+        let n = order.min(to - lo, PROBE)
+        let mark = at + lo - from
+        if let Some(shape) = view packed {
+            unpack_fields(s, shape, list.len(s.keys), words, lo, n, mut v.keys)
+            hash_rows(s, v.keys, 0, n, mut hashes)
+            weigh_rows(b, v.keys, 0, s.width, hashes, n, mut v.counts, mut v.marks, mark)
         } else {
-            close_spans(s, mut l.table.rows.words, mut spans, lost)
-            let rest = (list.len(l.table.rows.words) - tail) / s.width
-            list.push(mut spans, Span(first: tail, n: rest))
+            let first = lo * s.width
+            hash_rows(s, words, first, n, mut hashes)
+            weigh_rows(b, words, first, s.width, hashes, n, mut v.counts, mut v.marks, mark)
         }
-        visit(mut state, mut l.table, mut spans)?
-        list.truncate(mut l.table.rows.words, tail)
-        list.truncate(mut l.table.rows.chars, texts)
+        lo += n
+    }
+}
+
+/// How many rows of a part may pass the bar, if that is worth knowing. Their numbers are
+/// then in `v.marks`.
+fn sift_part(
+    s: Shape,
+    mut l: LaneTable,
+    mut p: Split,
+    mut v: Sieve,
+    part: u64,
+    runs: List[Run],
+) -> Result[Option[u64], spill.Fault] {
+    let Some(bar) = l.bar else {
+        return Ok(None)
+    }
+    for b in p.blocks[part] {
+        if option.is_none(b.slab) {
+            return Ok(None)
+        }
+    }
+    if v.bytes == 0 {
+        let mut most = 0u64
+        for total in p.totals {
+            most = order.max(most, total)
+        }
+        if !open_sieve(s, mut v, most, l.memory)? {
+            return Ok(None)
+        }
+        l.memory -= v.bytes
+    }
+    let total = p.totals[part]
+    list.clear(mut v.counts)
+    list.fill(mut v.counts, sieve_counts(total, bar.least), 0u8)
+    let mut at = 0u64
+    for run in runs {
+        match run {
+            Stored(b) => {
+                load_part_block(mut p, b, mut l.io)?
+                let n = list.len(p.loaded.words) / s.width
+                weigh_run(s, bar, mut l.table.hashes, mut v, Whole, p.loaded.words, 0, n, at)
+                at += n
+            },
+            Held(i, from, to) => {
+                let packing = p.kept[i].packing
+                let words = view p.kept[i].rows.words
+                weigh_run(s, bar, mut l.table.hashes, mut v, packing, words, from, to, at)
+                at += to - from
+            },
+        }
+    }
+    let found = sift_rows(v.counts, mut v.marks, total, bar.least)
+    // Most rows are best grouped where they are.
+    Ok(
+        if found > total / 2 {
+            None
+        } else {
+            Some(found)
+        },
+    )
+}
+
+/// Feeds those of rows `from .. to` that pass. They are rows `at` and up of their part, and
+/// `next` of the rows that pass came before. Returns how many come before the next run.
+fn feed_sifted(
+    s: Shape,
+    mut l: LaneTable,
+    mut v: Sieve,
+    packing: Packing,
+    words: List[u64],
+    chars: Bytes,
+    from: u64,
+    to: u64,
+    at: u64,
+    found: u64,
+    next: u64,
+) -> Result[u64, spill.Fault] {
+    let width = match packing {
+        Whole => s.width,
+        Packed(plan) => packed_shape(s, plan).width,
+    }
+    let end = at + to - from
+    let mut done = next
+    while done < found && int.widen(v.marks[done]) < end {
+        let mut n = 1u64
+        while n < PROBE && done + n < found && int.widen(v.marks[done + n]) < end {
+            n += 1
+        }
+        list.clear(mut v.picked)
+        list.fill(mut v.picked, n * width, 0u64)
+        pick_rows(words, from * width, width, v.marks, done, n, at, mut v.picked)
+        feed_rows(s, mut l, packing, v.picked, chars, 0, n)?
+        done += n
+    }
+    Ok(done)
+}
+
+/// Feeds the rows of a part, or only the first `sifted` ones in `v.marks`.
+fn feed_part(
+    s: Shape,
+    mut l: LaneTable,
+    mut p: Split,
+    mut v: Sieve,
+    runs: List[Run],
+    sifted: Option[u64],
+) -> Result[(), spill.Fault] {
+    let mut at = 0u64
+    let mut next = 0u64
+    for run in runs {
+        match run {
+            Stored(b) => {
+                load_part_block(mut p, b, mut l.io)?
+                let n = list.len(p.loaded.words) / s.width
+                let words = view p.loaded.words
+                let chars = view p.loaded.chars
+                if let Some(found) = sifted {
+                    next = feed_sifted(s, mut l, mut v, Whole, words, chars, 0, n, at, found, next)?
+                } else {
+                    feed_lane(s, mut l, words, chars, 0, n)?
+                }
+                at += n
+            },
+            Held(i, from, to) => {
+                let packing = p.kept[i].packing
+                let words = view p.kept[i].rows.words
+                let chars = view p.kept[i].rows.chars
+                if let Some(found) = sifted {
+                    next = feed_sifted(
+                        s,
+                        mut l,
+                        mut v,
+                        packing,
+                        words,
+                        chars,
+                        from,
+                        to,
+                        at,
+                        found,
+                        next,
+                    )?
+                } else {
+                    feed_rows(s, mut l, packing, words, chars, from, to)?
+                }
+                at += to - from
+            },
+        }
     }
     Ok(())
 }
 
 /// Visits every group once, in no order. A visit gets the spans of all groups in the hash
-/// range of the table and may change them. Once it has set the `least` of the table, it only
-/// gets the groups with so many rows.
+/// range of the table and may change them. Once it has returned a bar, later visits may miss
+/// groups that do not pass it.
 fn drain_lane[A](
     s: Shape,
     mut l: LaneTable,
     depth: u64,
     mut state: A,
-    visit: scoped fn(mut A, mut GroupTable, mut List[Span]) -> Result[(), LaneFault],
+    visit: scoped fn(mut A, mut GroupTable, mut List[Span]) -> Result[Option[Bar], LaneFault],
 ) -> Result[(), LaneFault] {
     if option.is_none(l.split) {
         l.io.groups += l.table.groups
         let mut all: List[Span] = [Span(first: 0, n: l.table.groups)]
-        if l.table.least < int.U64_MAX {
-            all = listed_spans(l.table)
-        }
-        return visit(mut state, mut l.table, mut all)
+        l.bar = visit(mut state, mut l.table, mut all)?
+        return Ok(())
     }
     let mut p = close_split(s, mut l) ?=> |e| Reduce(take e)
     l.io.splits = order.max(l.io.splits, depth + 1)
     l.memory += p.memory
-    if kept_whole(s, mut l, mut p) ?=> |e| Reduce(take e) {
-        return drain_kept(s, mut l, take p, mut state, visit)
-    }
-    let stride = list.len(p.blocks) + 1
-    let mut raw: Bytes = []
-    let mut set = new_rows()
+    let whole = kept_whole(s, mut l, mut p) ?=> |e| Reduce(take e)
+    let mut v = new_sieve()
     for part in 0u64 .. list.len(p.blocks) {
         if p.totals[part] == 0 {
             continue
         }
+        let runs = part_runs(p, part)
+        let sifted = sift_part(s, mut l, mut p, mut v, part, runs) ?=> |e| Reduce(take e)
+        if whole && option.is_none(sifted) {
+            claim_part(s, mut l, mut p, part, mut state, visit)?
+            continue
+        }
+        let rows = option.unwrap_or(sifted, p.totals[part])
         clear_rows(mut l.table.rows)
-        fit_lane(s, mut l, p.totals[part]) ?=> |e| Reduce(take e)
-        move_groups(mut l.table, part_range(p, part), p.totals[part]) ?=> |e| Reduce(take e)
+        fit_lane(s, mut l, rows) ?=> |e| Reduce(take e)
+        move_groups(mut l.table, part_range(p, part), rows) ?=> |e| Reduce(take e)
         l.seen = 0
         l.known = 0
         l.direct = 0
-        for b in replace(mut p.blocks[part], []) {
-            if option.is_none(b.slab) {
-                l.io.blocks += 1
-                l.io.bytes_read += b.words + b.chars
-            }
-            read_rows(mut p, b, mut raw, mut set) ?=> |e| Reduce(take e)
-            feed_lane(s, mut l, set, 0, list.len(set.words) / s.width) ?=> |e| Reduce(take e)
-        }
-        for i in 0u64 .. list.len(p.kept) {
-            for d in 0u64 .. list.len(p.kept[i].bounds) / stride {
-                let from = p.kept[i].bounds[d * stride + part]
-                let to = p.kept[i].bounds[d * stride + part + 1]
-                feed_rows(s, mut l, p.kept[i].packing, p.kept[i].rows, from, to)
-                    ?=> |e| Reduce(take e)
-            }
-        }
+        feed_part(s, mut l, mut p, mut v, runs, sifted) ?=> |e| Reduce(take e)
         drain_lane(s, mut l, depth + 1, mut state, visit)?
     }
-    l.memory += p.held
+    l.memory += p.held + v.bytes
     if let Some(f) = view p.file {
         l.live_bytes -= spill.block_bytes(f)
     }
@@ -870,14 +993,14 @@ fn settle_pairs(
             let row = span.first + i * keyed.width
             if is_hot(hot, t.rows.words[row] & LEAD_MASK) {
                 let first = span.first + from * keyed.width
-                rank_groups(keyed, to.out.layout, mut to.best, t.rows, first, i - from)?
+                rank_groups(keyed, mut to.best, t.rows, first, i - from)
                 emit_groups(keyed, mut to.out, t.rows, row, 1)?
                 to.best.groups -= 1
                 from = i + 1
             }
         }
         let first = span.first + from * keyed.width
-        rank_groups(keyed, to.out.layout, mut to.best, t.rows, first, span.n - from)?
+        rank_groups(keyed, mut to.best, t.rows, first, span.n - from)
     }
     Ok(())
 }
@@ -999,17 +1122,18 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
                 mut to: PairSink,
                 mut t: GroupTable,
                 mut spans: List[Span],
-            ) -> Result[(), LaneFault] {
+            ) -> Result[Option[Bar], LaneFault] {
                 if let Some(keys) = view hot {
                     // A finer range has only some of the pairs of a key.
                     if t.range.shift >= PARTITION_SHIFT {
-                        return settle_pairs(pairs, keys, mut to, mut t, mut spans)
+                        settle_pairs(pairs, keys, mut to, mut t, mut spans)?
+                        return Ok(None)
                     }
                 }
                 for span in spans {
                     emit_pairs(shape, mut to.out, t.rows, span.first, span.n)?
                 }
-                Ok(())
+                Ok(None)
             },
         )?
         send_groups(mut sink.out)?
@@ -1026,13 +1150,12 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
             mut r: Ranking,
             mut t: GroupTable,
             mut spans: List[Span],
-        ) -> Result[(), LaneFault] {
+        ) -> Result[Option[Bar], LaneFault] {
             for span in spans {
-                rank_groups(shape, layout, mut r, t.rows, span.first, span.n)?
+                rank_groups(shape, mut r, t.rows, span.first, span.n)
             }
             r.groups += t.groups
-            t.least = listing_floor(shape, r)
-            Ok(())
+            Ok(settled_bar(shape, mut r))
         },
     )?
     Ok(lane_answer(shape, shape, l.io, take layout, take ranking))
@@ -1161,7 +1284,6 @@ fn join_lanes(
                 continue
             },
             Ok(Error(Reduce(take e))) => Spill(take e),
-            Ok(Error(Sum(take name))) => Frame(SumOverflow(take name)),
             Ok(Error(Layout)) => DifferentLayout,
             Ok(Error(Abandoned)) => continue,
             Error(Failed(take causes))

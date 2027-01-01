@@ -27,7 +27,7 @@ fn frequency_once(
 }
 
 fn frequency_output(f: dataframe.Frequencies) -> String {
-    let mut text = "groups \(f.groups)\n"
+    let mut text = ""
     for entry in f.top {
         for c in entry.key {
             show(c, mut text)

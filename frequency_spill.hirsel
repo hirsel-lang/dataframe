@@ -1,5 +1,5 @@
-/// What the lanes of a table read and wrote. `rows` entered the first lanes and
-/// made `groups` tuples of them. `splits` is the most times one row was split off.
+/// What the lanes of a table read and wrote. `rows` entered the first lanes, which
+/// grouped those that could be in the answer to `groups` tuples. `splits` is the most times one row was split off.
 pub type FrequencyIo: plain + cross {
     rows: u64,
     groups: u64,
@@ -106,6 +106,8 @@ type Split {
     chars: List[u64],
     totals: List[u64],
     blocks: List[List[Block]],
+    raw: Bytes,
+    loaded: RowSet,
 }
 
 fn open_split(
@@ -151,6 +153,8 @@ fn open_split(
         chars: list.filled(count, 0u64),
         totals: list.filled(count, 0u64),
         blocks: take blocks,
+        raw: [],
+        loaded: new_rows(),
     ))
 }
 
@@ -395,11 +399,12 @@ fn split_alone(
     s: Shape,
     mut p: Split,
     part: u64,
-    input: RowSet,
+    words: List[u64],
+    chars: Bytes,
     row: u64,
 ) -> Result[(), spill.Fault] {
     let mut alone = new_rows()
-    append_row(s, mut alone, input.words, input.chars, row)
+    append_row(s, mut alone, words, chars, row)
     let mut raw: Bytes = []
     for word in alone.words {
         list.put_word_le(mut raw, word)
@@ -414,16 +419,17 @@ fn split_texts(
     hashes: List[u64],
     mut pending: Bytes,
     mut p: Split,
-    input: RowSet,
+    words: List[u64],
+    chars: Bytes,
     first: u64,
     n: u64,
 ) -> Result[(), spill.Fault] {
     for i in 0u64 .. n {
         let row = first + i * s.width
         let part = int.wrapping_sub(hashes[i], p.base) >> p.shift
-        let long = long_bytes(s, input.words, row, 1)
+        let long = long_bytes(s, words, row, 1)
         if long > b.texts {
-            split_alone(s, mut p, part, input, row)?
+            split_alone(s, mut p, part, words, chars, row)?
             continue
         }
         if p.rows[part] == b.most || long > b.texts - p.chars[part] {
@@ -431,22 +437,22 @@ fn split_texts(
         }
         let to = part * b.size + p.rows[part] * s.width * 8
         for j in 0u64 .. s.width {
-            list.set_word_le(mut pending, to + j * 8, input.words[row + j])
+            list.set_word_le(mut pending, to + j * 8, words[row + j])
         }
         p.rows[part] = p.rows[part] + 1
         if long == 0 {
             continue
         }
         for cell in s.texts {
-            let size = text_length(input.words[row + cell.at])
+            let size = text_length(words[row + cell.at])
             if size > TEXT_INLINE {
-                let start = input.words[row + cell.at + 1]
+                let start = words[row + cell.at + 1]
                 let place = p.chars[part]
                 list.set_word_le(mut pending, to + (cell.at + 1) * 8, place)
                 list.copy_from_slice(
                     mut pending,
                     part * b.size + b.text_at + place,
-                    list.slice(input.chars, start, start + size),
+                    list.slice(chars, start, start + size),
                 )
                 p.chars[part] = place + size
             }
@@ -461,7 +467,8 @@ fn split_rows(
     mut hashes: List[u64],
     mut pending: Bytes,
     mut p: Split,
-    input: RowSet,
+    words: List[u64],
+    chars: Bytes,
     from: u64,
     to: u64,
 ) -> Result[(), spill.Fault] {
@@ -469,16 +476,16 @@ fn split_rows(
     while lo < to {
         let n = order.min(PROBE, to - lo)
         let first = lo * s.width
-        hash_rows(s, input.words, first, n, mut hashes)
-        if !list.is_empty(input.chars) {
-            split_texts(s, b, hashes, mut pending, mut p, input, first, n)?
+        hash_rows(s, words, first, n, mut hashes)
+        if !list.is_empty(chars) {
+            split_texts(s, b, hashes, mut pending, mut p, words, chars, first, n)?
             lo += n
             continue
         }
         let mut done = 0u64
         while done < n {
             done = scatter_parts(
-                input.words,
+                words,
                 first,
                 done,
                 n,
@@ -514,13 +521,16 @@ fn load_block(raw: List[u8], b: Block, mut out: RowSet) {
     list.append(mut out.chars, list.slice(raw, b.words, b.words + b.chars))
 }
 
-fn read_rows(mut p: Split, b: Block, mut raw: Bytes, mut out: RowSet) -> Result[(), spill.Fault] {
+/// Loads the rows of a block to `p.loaded`.
+fn load_part_block(mut p: Split, b: Block, mut io: FrequencyIo) -> Result[(), spill.Fault] {
     let n = b.words + b.chars
     if let Some(slab) = b.slab {
-        load_block(list.slice(p.slabs[slab], b.at, b.at + n), b, mut out)
+        load_block(list.slice(p.slabs[slab], b.at, b.at + n), b, mut p.loaded)
     } else if let Some(mut f) = p.file {
-        spill.read_block(mut f, b.at, n, mut raw)?
-        load_block(raw, b, mut out)
+        io.blocks += 1
+        io.bytes_read += n
+        spill.read_block(mut f, b.at, n, mut p.raw)?
+        load_block(p.raw, b, mut p.loaded)
     }
     Ok(())
 }

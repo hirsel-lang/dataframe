@@ -50,9 +50,9 @@ selected rows. Dictionary IDs are local to the page and never reach a lane.
 Every other layout is folded before it travels, as [below](#memory-and-io). All paths
 send the same typed values, so lanes can combine groups across encodings and row groups.
 
-- `summary.groups` counts all observed keys, including a null key.
-  With no key columns, any nonempty input forms one group. An empty stream has zero groups.
-  A zero limit still counts groups and checks every sum for overflow.
+- `count_frequencies(take t)` ends the table and returns the number of groups instead,
+  including one for a null key. With no key columns, any nonempty input forms one group.
+  An empty stream has zero groups.
 - `summary.top` holds up to the requested number of rows. `MostRows` and
   `MostDistinct` rank descending. `ByKey` and ties use the ascending typed
   key tuple, with nulls last. Tuple boundaries, zero bytes and empty values
@@ -62,7 +62,8 @@ send the same typed values, so lanes can combine groups across encodings and row
   frames. Ranking by distinct values without it returns `NoDistinctColumn`.
 - Sums accept I32, U32 and I64, skip nulls and return a signed I64 cell or
   `Missing` if the group had no valid input. A wider internal total allows cancellation
-  before the final range check. Errors include the name of the overflowing column.
+  before the final range check. Only the groups in the answer are checked. Errors include
+  the name of the overflowing column.
 - The last argument names string columns whose least value, by bytes, each group keeps.
   `mins` holds them, or `Missing` for a group of nulls.
 - Every frame or page must have the same ordered names and types for keys, distinct metric,
@@ -93,8 +94,8 @@ stay exact: a winning key is at or below every earlier bound.
 The scan retains at most k row positions per group. Only the selected keys
 and their counts cross the worker boundary. Merging rejects different limits,
 key names or types, and reports count overflow. This operation does not
-compute cardinality. Use `finish_frequencies(..., ByKey)` for the total
-number of groups, distinct counts, sums or minima.
+compute cardinality. Use `count_frequencies` for the total number of groups, and
+`finish_frequencies(..., ByKey)` for distinct counts, sums or minima.
 
 ## Lanes
 
@@ -133,6 +134,12 @@ for the table. Rows keep their form in a block, so reading one back costs a copy
 combined less than half its rows sends the next rows, eight times its groups, straight
 to the blocks.
 
+Once a lane has its first groups, a row whose group can't reach them is left out. Before a
+range returns to the table, its rows add their scores to up to 1 MiB of small counts, found by
+hash. Groups can share a count, so it is never less than the score of any of them. Only
+rows whose count passes the worst group held so far are grouped, unless more than half pass
+or part of the range is in the block file.
+
 Blocks stay in memory while there is room beside the table. The rest go to one unlinked
 [block file](https://github.com/hirsel-lang/collections/tree/main/spill#partition-without-sorting)
 per split, so a lane uses scratch only when its memory is full. An eighth of a lane's
@@ -149,8 +156,8 @@ keys combine with a row that the outgoing block still holds, found by the last p
 hash among 8,192. Only new rows are written, and only the strings of rows that leave are
 copied. This removes the repeats of clustered keys and never drops a row. A user appearing in
 two frames counts once per group. `summary.io.rows` counts records entering the
-first lanes after this reduction. `summary.io.groups` counts distinct tuples including
-the distinct metric when present. `blocks` and the byte counters cover the files of both stages and
+first lanes after this reduction. `summary.io.groups` counts the distinct tuples that they
+grouped, including the distinct metric when present, without those left out early. `blocks` and the byte counters cover the files of both stages and
 exclude filesystem metadata and device write amplification. `splits` is the most times
 one row was split off, in memory or not.
 

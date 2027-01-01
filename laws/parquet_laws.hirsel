@@ -1342,7 +1342,7 @@ fn page_counts_match_frame_rows_through_spill(_fixtures: Dir, scratch: Dir, task
     let actual = result.unwrap(finish_frequencies(take page, 8192, ByKey))
     let expected = result.unwrap(finish_frequencies(take frame, 8192, ByKey))
     assert(actual.io.blocks > 0 && expected.io.blocks == 0)
-    assert(actual.groups == 8192 && expected.groups == 8192)
+    assert(list.len(actual.top) == 8192 && list.len(expected.top) == 8192)
     for i in 0u64 .. 8192 {
         assert(same_cell(actual.top[i].key[0], expected.top[i].key[0]))
         assert(actual.top[i].rows == expected.top[i].rows)
@@ -1495,9 +1495,8 @@ fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks
                 && expected.io.blocks
                     == 0, "key \(keys[0]) page \(actual.io.blocks) frame \(expected.io.blocks)",
         )
-        assert(actual.groups == expected.groups && actual.groups > 0)
-        assert(list.len(actual.top) == actual.groups && list.len(expected.top) == actual.groups)
-        for i in 0u64 .. actual.groups {
+        assert(list.len(actual.top) == list.len(expected.top) && !list.is_empty(actual.top))
+        for i in 0u64 .. list.len(actual.top) {
             assert(actual.top[i].rows == expected.top[i].rows)
             assert(actual.top[i].distinct == expected.top[i].distinct)
             for j in 0u64 .. list.len(keys) {
@@ -1614,7 +1613,7 @@ fn first_counts_merge_every_cutoff_tie_like_full_by_key(
             result.unwrap(merge_first_counts(mut total, take partial))
         }
         let expected = result.unwrap(finish_frequencies(take table, limit, ByKey))
-        assert(expected.groups > 0)
+        assert(limit == 0 || !list.is_empty(expected.top))
         assert_same_counts(first_count_rows(total), expected.top)
         assert_same_counts(first_count_rows(bounded), expected.top)
         if !list.is_empty(keys) {
@@ -1708,7 +1707,7 @@ fn computed_page_counts_match_selected_frames(_fixtures: Dir, scratch: Dir, task
     let actual = result.unwrap(finish_frequencies(take page, 8192, MostRows))
     let expected = result.unwrap(finish_frequencies(take frame, 8192, MostRows))
     assert(actual.io.blocks > 0 && expected.io.blocks == 0)
-    assert(actual.groups == expected.groups && expected.groups > 0)
+    assert(!list.is_empty(expected.top))
     assert_same_counts(actual.top, expected.top)
 }
 
@@ -1784,7 +1783,7 @@ fn parts_and_sizes_of_page_strings_match_copied_columns(
         }
         let actual = result.unwrap(finish_frequencies(take page, 8192, ByKey))
         let expected = result.unwrap(finish_frequencies(take frame, 8192, ByKey))
-        assert(actual.groups == expected.groups && expected.groups > 0)
+        assert(!list.is_empty(expected.top))
         assert_same_counts(actual.top, expected.top)
         for i in 0u64 .. list.len(expected.top) {
             assert(same_cell(actual.top[i].sums[0], expected.top[i].sums[0]))
@@ -1929,6 +1928,6 @@ fn numeric_pages_match_selected_rows_through_spill(_fixtures: Dir, scratch: Dir,
                 assert(same_cell(item.sums[0], option.unwrap(expected_agg(4, values))))
             }
         }
-        assert(index == list.len(got.top) && got.groups == index)
+        assert(index == list.len(got.top))
     }
 }

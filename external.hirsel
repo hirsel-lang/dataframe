@@ -11,7 +11,6 @@ pub type Frequency {
 }
 
 pub type Frequencies {
-    groups: u64,
     top: List[Frequency],
     io: FrequencyIo,
 }
@@ -1919,24 +1918,20 @@ fn find_layout(answers: List[LaneAnswer]) -> Option[RunLayout] {
     None
 }
 
-/// Ends the table. Every feed must have returned, and rows fed after this are lost.
-/// k=0 computes exact cardinality without retaining rows.
-pub fn finish_frequencies(
+/// Stops everything that a table runs and returns what its lanes found.
+fn finish_table(
     take input: FrequencyTable,
     k: u64,
     by: FrequencyOrder,
-) -> Result[Frequencies, FrequencyError] {
+) -> Result[(List[LaneAnswer], FrequencyIo), FrequencyError] {
     let FrequencyTable(
-        distinct,
         intake: take intake,
         owners: take owners,
         router: take router,
+        ..,
     ) = take input
     if let Some(take r) = take router {
         stop_router(take r)
-    }
-    if by == MostDistinct && !distinct {
-        return Error(NoDistinctColumn)
     }
     let mut answers = finish_lanes(take intake, k, by)?
     let mut io = no_io()
@@ -1951,13 +1946,37 @@ pub fn finish_frequencies(
             list.push(mut answers, take a)
         }
     }
+    Ok((take answers, io))
+}
+
+/// Ends the table and returns its exact number of groups. Every feed must have returned, and
+/// rows fed after this are lost.
+pub fn count_frequencies(take input: FrequencyTable) -> Result[(u64, FrequencyIo), FrequencyError] {
+    let (answers, io) = finish_table(take input, 0, ByKey)?
     let mut groups = 0u64
+    for a in answers {
+        groups += a.groups
+    }
+    Ok((groups, io))
+}
+
+/// Ends the table and returns its first `k` groups. Every feed must have returned, and rows
+/// fed after this are lost. Lanes do not group rows that cannot be in the answer, so only a
+/// sum of a group in it can be too great.
+pub fn finish_frequencies(
+    take input: FrequencyTable,
+    k: u64,
+    by: FrequencyOrder,
+) -> Result[Frequencies, FrequencyError] {
+    if by == MostDistinct && !input.distinct {
+        return Error(NoDistinctColumn)
+    }
+    let (answers, io) = finish_table(take input, k, by)?
     let mut top: List[Frequency] = []
     if let Some(layout) = find_layout(answers) {
         let s = row_shape(layout, false)
         let mut ranked: List[(u64, Entry)] = []
         for i in 0u64 .. list.len(answers) {
-            groups += answers[i].groups
             for e in answers[i].entries {
                 list.push(mut ranked, (i, e))
             }
@@ -1970,8 +1989,12 @@ pub fn finish_frequencies(
         )
         for i in 0u64 .. order.min(k, list.len(ranked)) {
             let (lane, e) = ranked[i]
-            list.push(mut top, read_winner(s, layout, answers[lane].rows, e.at))
+            let rows = view answers[lane].rows
+            if let Some(j) = overflowed_sum(s, rows.words, e.at) {
+                return Error(Frame(SumOverflow(clone(layout.sums[j].name))))
+            }
+            list.push(mut top, read_winner(s, layout, rows, e.at))
         }
     }
-    Ok(Frequencies(groups: groups, top: take top, io: io))
+    Ok(Frequencies(top: take top, io: io))
 }
