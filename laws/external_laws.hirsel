@@ -126,6 +126,48 @@ fn external_groups_count_across_runs_and_preserve_every_key_byte(
     }
 }
 
+@test
+fn external_typed_frequency_matches_generic_encoding(_fixtures: Dir, scratch: Dir) {
+    let mut keys: List[i64] = []
+    let mut narrow: List[i32] = []
+    let mut first: List[i32] = []
+    let mut second: List[i32] = []
+    for i in 0u64 .. 4096 {
+        list.push(mut keys, int.narrow::[u64, i64](i % 19) - 9)
+        list.push(mut narrow, int.narrow::[u64, i32](i % 7) - 3)
+        list.push(mut first, int.narrow::[u64, i32](i % 11) - 5)
+        list.push(mut second, int.narrow::[u64, i32](i % 13) - 6)
+    }
+    let f = result.unwrap(frame_new([
+        result.unwrap(col_i64("a", take keys, None)),
+        column("b", full_body(I32, 4096, I32s(take narrow))),
+        column("x", full_body(I32, 4096, I32s(take first))),
+        column("y", full_body(I32, 4096, I32s(take second))),
+    ]))
+    let typed = result.unwrap(frequency_batch_typed(f, ["a", "b"], ["x", "y"]))
+    let generic = result.unwrap(frequency_batch(f, ["a", "b"], None, ["x", "y"]))
+    let mut typed_table = frequency_input(scratch, 1048576)
+    let mut generic_table = frequency_input(scratch, 1048576)
+    result.unwrap(push_frequencies(mut typed_table, take typed))
+    result.unwrap(push_frequencies(mut generic_table, take generic))
+    let typed_result = result.unwrap(finish_frequencies(take typed_table, 19, MostRows))
+    let generic_result = result.unwrap(finish_frequencies(take generic_table, 19, MostRows))
+    assert(typed_result.groups == generic_result.groups)
+    assert(list.len(typed_result.top) == list.len(generic_result.top))
+    for i in 0u64 .. list.len(typed_result.top) {
+        let left = typed_result.top[i]
+        let right = generic_result.top[i]
+        assert(left.rows == right.rows && left.distinct == right.distinct)
+        assert(list.len(left.key) == list.len(right.key) && list.len(left.sums) == list.len(right.sums))
+        for j in 0u64 .. list.len(left.key) {
+            assert(same_cell(left.key[j], right.key[j]))
+        }
+        for j in 0u64 .. list.len(left.sums) {
+            assert(same_cell(left.sums[j], right.sums[j]))
+        }
+    }
+}
+
 fn number_batch(take numbers: List[i64]) -> FrequencyBatch {
     let f = result.unwrap(frame_new([result.unwrap(col_i64("n", take numbers, None))]))
     result.unwrap(frequency_batch(f, [], Some("n"), ["n"]))

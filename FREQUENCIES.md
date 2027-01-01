@@ -16,6 +16,11 @@ for part in frames {
 let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinct))
 ```
 
+For a two-key, two-sum batch whose columns have the fixed numeric layout
+`I64, I32, I32, I32`, `frequency_batch_typed(part, keys, sums)` uses a
+fixed-width record path and otherwise falls back to `frequency_batch` with the
+same result and error behavior.
+
 - `summary.groups` counts all observed keys, including a null key.
   With no key columns, any nonempty input forms one group. An empty stream has zero groups.
   A zero limit still counts groups and checks every sum for overflow.

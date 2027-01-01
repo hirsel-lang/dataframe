@@ -5,6 +5,38 @@ fn load(d: Dir, path: String, cols: List[String]) -> dataframe.Frame {
     result.unwrap(dataframe.read_parquet(mut file, Some(clone(cols)), None))
 }
 
+// The canonical ClickBench input is a directory of parquet shards. Keep the
+// historical single-file form while allowing frequency runs to consume every
+// shard in one process, so the external sorter sees the same global table.
+fn load_parts(d: Dir, path: String, cols: List[String]) -> List[dataframe.Frame] {
+    let mut parts: List[dataframe.Frame] = []
+    let Ok(stat) = std.dir.stat(d, clone(path)) else {
+        list.push(mut parts, load(d, path, cols))
+        return take parts
+    }
+    if let File = stat.kind {
+        list.push(mut parts, load(d, path, cols))
+        return take parts
+    }
+    if let Symlink = stat.kind {
+        list.push(mut parts, load(d, path, cols))
+        return take parts
+    }
+    let mut entries: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(d, mut entries, Some(clone(path))))
+    for entry in entries {
+        match entry.kind {
+            File => {
+                if string.ends_with(entry.name, ".parquet") {
+                    list.push(mut parts, load(d, "\(path)/\(entry.name)", clone(cols)))
+                }
+            },
+            Directory | Symlink | Other => (),
+        }
+    }
+    take parts
+}
+
 fn col(name: String) -> Box[dataframe.Expr] {
     box.new(Col(string.from(name)))
 }
@@ -137,7 +169,14 @@ pub fn main(
         return growth_bench(hits, repeats, rows, clock, out)
     }
     let stream = q == "external-order" || q == "external-join"
-    if stream || q == "frequencies" || string.starts_with(q, "frequent-") {
+    if stream
+        || q == "frequencies"
+        || q == "q9"
+        || q == "q23"
+        || q == "q33"
+        || q == "q34"
+        || q == "q35"
+        || string.starts_with(q, "frequent-") {
         let workspace: u64 = int.parse(option.unwrap(args.get(argv, 3)))
             ?=> |_| "provide a workspace size in bytes"
         if stream {

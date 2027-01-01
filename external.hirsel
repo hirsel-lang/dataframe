@@ -36,11 +36,18 @@ type RunLayout: shareable + cross {
 pub opaque type FrequencyBatch: shareable + cross {
     layout: RunLayout,
     rows: Shared[RunRows],
+    direct_typed: Option[Shared[DirectTyped]],
 }
 
 type RunRows: shareable + cross {
     data: Bytes,
     ends: List[(u64, u64)],
+}
+
+type DirectTyped: shareable + cross {
+    data: Bytes,
+    stride: u64,
+    key_width: u64,
 }
 
 pub opaque type FrequencyTable {
@@ -112,6 +119,79 @@ fn pack_run_field(mut out: Bytes, b: Body, row: u64, last: bool) {
     }
 }
 
+/// Build the existing sorter record directly for the common Q33 shape. This
+/// path is deliberately narrow. It only accepts plain, all-valid numeric
+/// columns, so null masks and encoded/run bodies continue through the generic
+/// encoder with their existing byte representation. The fixed key/value
+/// widths let push_frequencies derive slices from one packed byte stream and
+/// avoid materialising an `(end, stop)` pair for every row.
+fn direct_numeric_ready(b: Body, dtype: DType) -> bool {
+    if b.dtype != dtype || b.nulls.nulls != 0 {
+        return false
+    }
+    match b.data {
+        I32s(..) | I64s(..) | Coded(..) => true,
+        Runs(_, values) => {
+            let inner = view values
+            inner.nulls.nulls == 0
+                && match inner.data {
+                    I32s(..) | I64s(..) => true,
+                    Flags(..)
+                        | U32s(..)
+                        | U64s(..)
+                        | F32s(..)
+                        | F64s(..)
+                        | Vars(..)
+                        | Coded(..)
+                        | Runs(..) => false,
+                }
+        },
+        Flags(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => false,
+    }
+}
+
+fn direct_typed_rows(
+    rows: Rows,
+    key0: Body,
+    key1: Body,
+    sum0: Body,
+    sum1: Body,
+) -> Option[DirectTyped] {
+    if !direct_numeric_ready(key0, I64)
+        || !direct_numeric_ready(key1, I32)
+        || !direct_numeric_ready(sum0, I32)
+        || !direct_numeric_ready(sum1, I32) {
+        return None
+    }
+    let n = row_total(rows)
+    // key: two valid numeric fields (1+8 and 1+4), value: two I32 totals
+    // encoded as width marker + four-byte payload. This is the same byte
+    // sequence emitted by the generic path for every accepted row.
+    let key_width = 14u64
+    let stride = key_width + 10u64
+    let mut out: Bytes = list.with_capacity(n * stride)
+    for i in 0u64 .. n {
+        let row = row_at(rows, i)
+        list.push(mut out, 0)
+        list.put_word_be(mut out, order_number(key0, row))
+        list.push(mut out, 0)
+        list.put_word_be(
+            mut out,
+            int.truncate::[u64, u32](order_number(key1, row)) ^ 0x80000000u32,
+        )
+        list.push(mut out, 4)
+        list.put_word_le(mut out, int.truncate::[u64, u32](order_number(sum0, row) ^ SIGN))
+        list.push(mut out, 4)
+        list.put_word_le(mut out, int.truncate::[u64, u32](order_number(sum1, row) ^ SIGN))
+    }
+    Some(DirectTyped(data: take out, stride, key_width))
+}
+
 type LocalGroups {
     reps: List[u32],
     weights: List[i64],
@@ -176,6 +256,55 @@ fn local_groups(
     }
     let Groups(firsts: take reps, ..) = take found
     Some(LocalGroups(reps: take reps, weights: take weights, sums: take sums))
+}
+
+fn frequency_batch_direct_typed(
+    f: Frame,
+    keys: List[String],
+    sums: List[String],
+) -> Result[Option[FrequencyBatch], Fault] {
+    if list.len(keys) != 2 || list.len(sums) != 2 {
+        return Ok(None)
+    }
+    let mut columns: List[u64] = []
+    let mut measures: List[u64] = []
+    let fields = run_fields(f, keys, false, mut columns)?
+    let totals = run_fields(f, sums, true, mut measures)?
+    let rows = live_rows(f)
+    let key0 = view f.cols[columns[0]].body
+    let key1 = view f.cols[columns[1]].body
+    let sum0 = view f.cols[measures[0]].body
+    let sum1 = view f.cols[measures[1]].body
+    let direct = direct_typed_rows(
+        rows,
+        key0,
+        key1,
+        sum0,
+        sum1,
+    )
+    let Some(take direct) = direct else {
+        return Ok(None)
+    }
+    let layout = RunLayout(keys: take fields, distinct: None, sums: take totals)
+    Ok(Some(FrequencyBatch(
+        layout: take layout,
+        rows: shared.new(RunRows(data: [], ends: [])),
+        direct_typed: Some(shared.new(take direct)),
+    )))
+}
+
+/// Typed frequency entry point. The fixed numeric shape uses the strided
+/// record builder. Other shapes and encodings retain the generic byte path.
+pub fn frequency_batch_typed(
+    f: Frame,
+    keys: List[String],
+    sums: List[String],
+) -> Result[FrequencyBatch, Fault] {
+    let direct = frequency_batch_direct_typed(f, clone(keys), clone(sums))?
+    if let Some(take direct) = direct {
+        return Ok(take direct)
+    }
+    frequency_batch(f, keys, None, sums)
 }
 
 /// Encode only visible rows. Each result owns its buffers and can be
@@ -270,6 +399,7 @@ pub fn frequency_batch(
             Ok(FrequencyBatch(
                 layout: take layout,
                 rows: shared.new(RunRows(data: take out, ends: take ends)),
+                direct_typed: None,
             ))
         },
     ))
@@ -312,6 +442,21 @@ pub fn push_frequencies(
         }
     } else {
         table.layout = Some(clone(batch.layout))
+    }
+    if let Some(direct) = batch.direct_typed {
+        let stride = direct.stride
+        let key_width = direct.key_width
+        let mut at = 0u64
+        while at < list.len(direct.data) {
+            spill.push(
+                mut table.sorter,
+                list.slice(direct.data, at, at + key_width),
+                list.slice(direct.data, at + key_width, at + stride),
+            )
+                ?=> |e| Sort(take e)
+            at += stride
+        }
+        return Ok(())
     }
     let mut at = 0u64
     for (end, stop) in batch.rows.ends {
