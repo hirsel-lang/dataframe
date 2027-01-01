@@ -964,62 +964,6 @@ fn scatter_rows(
     }
 }
 
-/// `count_partitions` for the bytes of long strings.
-fn count_texts(
-    s: Shape,
-    words: List[u64],
-    first: u64,
-    n: u64,
-    hashes: List[u64],
-    mut texts: List[u64],
-) noalloc {
-    for text in s.texts {
-        for i in 0u64 .. n {
-            let size = text_length(words[first + i * s.width + text.at])
-            if size > TEXT_INLINE {
-                let p = (hashes[i] >> PARTITION_SHIFT) + 1
-                texts[p] = texts[p] + size
-            }
-        }
-    }
-}
-
-/// `scatter_rows` for rows with long strings.
-fn scatter_texts(
-    s: Shape,
-    set: RowSet,
-    first: u64,
-    n: u64,
-    hashes: List[u64],
-    mut next: List[u64],
-    mut next_text: List[u64],
-    mut out: RowSet,
-) noalloc {
-    for i in 0u64 .. n {
-        let p = hashes[i] >> PARTITION_SHIFT
-        let to = next[p]
-        next[p] = to + s.width
-        let row = first + i * s.width
-        for j in 0u64 .. s.width {
-            out.words[to + j] = set.words[row + j]
-        }
-        for text in s.texts {
-            let size = text_length(set.words[row + text.at])
-            if size > TEXT_INLINE {
-                let start = set.words[row + text.at + 1]
-                let place = next_text[p]
-                next_text[p] = place + size
-                out.words[to + text.at + 1] = place
-                list.copy_from_slice(
-                    mut out.chars,
-                    place,
-                    list.slice(set.chars, start, start + size),
-                )
-            }
-        }
-    }
-}
-
 /// Rows by partition. Partition p holds rows bounds[p] .. bounds[p + 1], whose long
 /// strings are bytes texts[p] .. texts[p + 1].
 type RunRows: shareable + cross {
@@ -1028,44 +972,57 @@ type RunRows: shareable + cross {
     texts: List[u64],
 }
 
-fn partition_rows(s: Shape, take set: RowSet) -> RunRows {
-    let n = list.len(set.words) / s.width
-    let long = !list.is_empty(set.chars)
+/// Puts rows in the order of their partitions. Their long strings stay where they are
+/// until `own_partitions` or a loop like it copies them.
+fn partition_words(s: Shape, words: List[u64]) -> RunRows {
+    let n = list.len(words) / s.width
     let mut bounds: List[u64] = list.filled(PARTITIONS + 1, 0u64)
-    let mut texts: List[u64] = list.filled(PARTITIONS + 1, 0u64)
     let mut hashes: List[u64] = list.filled(PROBE, 0u64)
     let mut lo = 0u64
     while lo < n {
         let count = order.min(PROBE, n - lo)
-        hash_rows(s, set.words, lo * s.width, count, mut hashes)
+        hash_rows(s, words, lo * s.width, count, mut hashes)
         count_partitions(hashes, count, mut bounds)
-        if long {
-            count_texts(s, set.words, lo * s.width, count, hashes, mut texts)
-        }
         lo += count
     }
     let mut next: List[u64] = list.with_capacity(PARTITIONS)
     for p in 0u64 .. PARTITIONS {
         list.push(mut next, bounds[p] * s.width)
         bounds[p + 1] += bounds[p]
-        texts[p + 1] += texts[p]
     }
-    let mut next_text = clone(texts)
-    let mut out = RowSet(
-        words: list.filled(list.len(set.words), 0u64),
-        chars: list.filled(texts[PARTITIONS], 0u8),
-    )
+    let mut out = new_rows()
+    list.fill(mut out.words, list.len(words), 0u64)
     lo = 0
     while lo < n {
         let count = order.min(PROBE, n - lo)
-        let first = lo * s.width
-        hash_rows(s, set.words, first, count, mut hashes)
-        if long {
-            scatter_texts(s, set, first, count, hashes, mut next, mut next_text, mut out)
-        } else {
-            scatter_rows(set.words, first, count, s.width, hashes, mut next, mut out.words)
-        }
+        hash_rows(s, words, lo * s.width, count, mut hashes)
+        scatter_rows(words, lo * s.width, count, s.width, hashes, mut next, mut out.words)
         lo += count
     }
-    RunRows(set: take out, bounds: take bounds, texts: take texts)
+    list.reserve(mut out.chars, long_bytes(s, out.words, 0, n))
+    RunRows(set: take out, bounds: take bounds, texts: list.filled(PARTITIONS + 1, 0u64))
+}
+
+/// Copies the long strings of `n` rows from word `at` out of `chars`.
+fn take_spans(chars: Bytes, width: u64, field: u64, mut out: RowSet, at: u64, n: u64) {
+    for i in 0u64 .. n {
+        let row = at + i * width + field
+        let size = text_length(out.words[row])
+        if size > TEXT_INLINE {
+            let start = out.words[row + 1]
+            out.words[row + 1] = list.len(out.chars)
+            list.append(mut out.chars, list.slice(chars, start, start + size))
+        }
+    }
+}
+
+/// Copies every long string out of `chars`.
+fn own_partitions(s: Shape, mut rows: RunRows, chars: Bytes) {
+    for p in 0u64 .. PARTITIONS {
+        let at = rows.bounds[p]
+        for text in s.texts {
+            take_spans(chars, s.width, text.at, mut rows.set, at * s.width, rows.bounds[p + 1] - at)
+        }
+        rows.texts[p + 1] = list.len(rows.set.chars)
+    }
 }
