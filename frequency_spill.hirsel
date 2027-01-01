@@ -79,11 +79,13 @@ type Block: plain {
 }
 
 /// Whole deliveries one after another, each with its rows by part. Delivery d has rows
-/// bounds[d * (parts + 1) + p] .. bounds[d * (parts + 1) + p + 1] of part p.
+/// bounds[d * (parts + 1) + p] .. bounds[d * (parts + 1) + p + 1] of part p and its
+/// strings in list texts[d] of the split.
 type Kept {
     packing: Packing,
-    set: RowSet,
+    words: List[u64],
     bounds: List[u64],
+    texts: List[u64],
 }
 
 /// Rows a lane had no room for, in no order, apart by range of their hash. Deliveries
@@ -98,6 +100,7 @@ type Split {
     slab: u64,
     slabs: List[Bytes],
     kept: List[Kept],
+    texts: List[Bytes],
     held: u64,
     base: u64,
     shift: u64,
@@ -142,6 +145,7 @@ fn open_split(
         slab: order.clamp(memory / 4, b.size, MAX_SLAB),
         slabs: [],
         kept: [],
+        texts: [[]],
         held: 0,
         base: r.base,
         shift: shift,
@@ -173,36 +177,62 @@ fn slab_for(mut p: Split, n: u64) -> Result[Option[u64], spill.Fault] {
     Ok(Some(count))
 }
 
-/// The kept rows with room for more words and bytes, if memory for them is left.
+/// The kept rows and the strings with room for more words and bytes, if memory for them
+/// is left.
 fn kept_for(
+    s: Shape,
     mut p: Split,
     packing: Packing,
     words: u64,
     chars: u64,
-) -> Result[Option[u64], spill.Fault] {
-    let count = list.len(p.kept)
-    for back in 1u64 .. count + 1 {
-        let kept = view p.kept[count - back]
-        if kept.packing == packing {
-            if list.capacity(kept.set.words) - list.len(kept.set.words) >= words
-                && list.capacity(kept.set.chars) - list.len(kept.set.chars) >= chars {
-                return Ok(Some(count - back))
-            }
-            break
+) -> Result[Option[(u64, u64)], spill.Fault] {
+    let mut at = list.len(p.kept)
+    for i in 0u64 .. list.len(p.kept) {
+        let rows = view p.kept[i].words
+        if p.kept[i].packing == packing && list.capacity(rows) - list.len(rows) >= words {
+            at = i
         }
     }
-    let size = words * 8 + chars
-    let times = order.max(order.min(p.memory / 16, MAX_KEPT) / size, 1)
-    if size * times > p.memory {
+    let last = list.len(p.texts) - 1
+    let spare = list.capacity(p.texts[last]) - list.len(p.texts[last])
+    // Rows that can be their own groups must all be in one place.
+    let most = if list.is_empty(p.kept) && stays(s) {
+        p.memory / 4 * 3
+    } else {
+        order.min(p.memory / 16, MAX_KEPT)
+    }
+    let times = order.max(most / (words * 8 + chars), 1)
+    let mut more_words = 0u64
+    if at == list.len(p.kept) {
+        more_words = words * times
+    }
+    let mut more_chars = 0u64
+    if spare < chars {
+        more_chars = chars * times
+    }
+    let size = more_words * 8 + more_chars
+    if size > p.memory {
         return Ok(None)
     }
-    let mut set = new_rows()
-    list.try_reserve(mut set.words, words * times) ?=> |c| Allocation(c)
-    list.try_reserve(mut set.chars, chars * times) ?=> |c| Allocation(c)
-    p.memory -= size * times
-    p.held += size * times
-    list.push(mut p.kept, Kept(packing: packing, set: take set, bounds: []))
-    Ok(Some(count))
+    if more_words > 0 {
+        let mut room: List[u64] = []
+        list.try_reserve(mut room, more_words) ?=> |c| Allocation(c)
+        list.push(mut p.kept, Kept(packing: packing, words: take room, bounds: [], texts: []))
+    }
+    let mut text = last
+    if more_chars > 0 {
+        let mut room: Bytes = []
+        list.try_reserve(mut room, more_chars) ?=> |c| Allocation(c)
+        if list.capacity(p.texts[last]) == 0 {
+            p.texts[last] = take room
+        } else {
+            list.push(mut p.texts, take room)
+            text += 1
+        }
+    }
+    p.memory -= size
+    p.held += size
+    Ok(Some((at, text)))
 }
 
 fn move_texts(s: Shape, mut words: List[u64], first: u64, from: u64, to: u64) noalloc {
@@ -235,17 +265,20 @@ fn keep_rows(s: Shape, mut p: Split, rows: RunRows, stop: u64) -> Result[bool, s
         Whole => s.width,
         Packed(plan) => packed_shape(s, plan).width,
     }
-    let Some(at) = kept_for(mut p, rows.packing, (to - from) * width, end - start)? else {
+    let Some(
+        (at, text),
+    ) = kept_for(s, mut p, rows.packing, (to - from) * width, end - start)? else {
         return Ok(false)
     }
-    let words = list.len(p.kept[at].set.words)
-    let chars = list.len(p.kept[at].set.chars)
-    list.append(mut p.kept[at].set.words, list.slice(rows.set.words, from * width, to * width))
+    let words = list.len(p.kept[at].words)
+    let chars = list.len(p.texts[text])
+    list.append(mut p.kept[at].words, list.slice(rows.set.words, from * width, to * width))
     if start < end {
-        list.append(mut p.kept[at].set.chars, list.slice(rows.set.chars, start, end))
-        move_texts(s, mut p.kept[at].set.words, words, start, chars)
+        list.append(mut p.texts[text], list.slice(rows.set.chars, start, end))
+        move_texts(s, mut p.kept[at].words, words, start, chars)
     }
     let base = words / width
+    list.push(mut p.kept[at].texts, text)
     list.push(mut p.kept[at].bounds, base)
     for part in 0u64 .. list.len(p.totals) {
         let lo = first + (part << (p.shift - PARTITION_SHIFT))

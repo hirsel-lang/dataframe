@@ -659,18 +659,32 @@ fn external_groups_high_cardinality_tuples_match_resident(
     let mut c: List[i64] = []
     let mut u: List[String] = []
     for i in 0u64 .. 8192 {
-        let value = int.narrow::[u64, i64](i * 7 % 5003)
+        // Most rows repeat one not far before them and some repeat any.
+        let tuple = if i % 8 == 7 {
+            i * 7 % 5003
+        } else {
+            i / 1024 * 625 + i % 1024 % 625
+        }
+        let value = int.narrow::[u64, i64](tuple)
         list.push(mut a, value % 71)
         // Some strings fit in their row, some do not and a few outgrow a block.
         let pad: u64 = if value % 97 == 0 {
             700
         } else {
-            i * 7 % 5003 % 3 * 12
+            tuple % 3 * 12
         }
         let mut text = "\(value)"
         string.push_repeat(mut text, "é", pad)
         list.push(mut b, take text)
-        list.push(mut c, value * 5 - 11)
+        // This number turns every hash it is mixed into to zero.
+        list.push(
+            mut c,
+            if value % 500 == 3 {
+                0x1e3779b97f4a7c15
+            } else {
+                value * 5 - 11
+            },
+        )
         let mut link = "http://host/\(i * 7919 % 8192)"
         string.push_repeat(mut link, "x", i % 4 * 9)
         list.push(mut u, take link)
@@ -692,17 +706,26 @@ fn external_groups_high_cardinality_tuples_match_resident(
         (String, bool, NullOrder),
     ] = [("hits", true, NullsLast), ("a", false, NullsLast), ("s", false, NullsLast)]
     let expected = result.unwrap(frame_sort(grouped, order))
-    // Blocks of the third budget all stay in memory. Short feeds follow one another.
+    // Blocks of the larger budgets all stay in memory. Short feeds follow one another.
+    // Without a least string, rows kept in memory become groups where they are.
     for (
         budget,
         lanes,
         step,
+        least,
     ) in [
-        (32768u64, 1u64, 8192u64),
-        (32768u64, 3u64, 8192u64),
-        (1048576u64, 4u64, 8192u64),
-        (2097152u64, 2u64, 64u64),
+        (32768u64, 1u64, 8192u64, true),
+        (32768u64, 3u64, 8192u64, false),
+        (1048576u64, 4u64, 8192u64, true),
+        (1048576u64, 4u64, 8192u64, false),
+        (2097152u64, 2u64, 64u64, true),
+        (2097152u64, 2u64, 64u64, false),
+        (3145728u64, 1u64, 1024u64, false),
     ] {
+        let mut mins: List[String] = []
+        if least {
+            list.push(mut mins, "u")
+        }
         let table = frequency_input(tasks, scratch, budget, lanes, false)
         let feed = frequency_feed(table)
         let mut lo = 0u64
@@ -712,13 +735,13 @@ fn external_groups_high_cardinality_tuples_match_resident(
                 list.push(mut rows, row)
             }
             let part = result.unwrap(frame_take(f, rows))
-            result.unwrap(feed_frequencies(feed, part, ["a", "s", "c"], None, ["c"], ["u"]))
+            result.unwrap(feed_frequencies(feed, part, ["a", "s", "c"], None, ["c"], mins))
             lo += step
         }
         drop(take feed)
         let got = result.unwrap(finish_frequencies(take table, 3300, MostRows))
-        assert(got.groups == 5003 && list.len(got.top) == 3300)
-        assert(step == 64 || (got.io.blocks > 0) == (budget == 32768))
+        assert(got.groups == frame_rows(expected) && list.len(got.top) == 3300)
+        assert(step < 8192 || (got.io.blocks > 0) == (budget == 32768))
         assert(got.io.splits > 0)
         for i in 0u64 .. 3300 {
             let row = got.top[i]
@@ -728,7 +751,7 @@ fn external_groups_high_cardinality_tuples_match_resident(
             assert(same_cell(row.key[0], cell(expected, "a", i)))
             assert(same_cell(row.key[1], cell(expected, "s", i)))
             assert(same_cell(row.sums[0], cell(expected, "sum", i)))
-            assert(same_cell(row.mins[0], cell(expected, "least", i)))
+            assert(!least || same_cell(row.mins[0], cell(expected, "least", i)))
             assert(same_cell(Signed(int.narrow(row.rows)), cell(expected, "hits", i)))
         }
     }

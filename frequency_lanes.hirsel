@@ -448,6 +448,89 @@ fn close_split(s: Shape, mut l: LaneTable) -> Result[Split, spill.Fault] {
     Ok(take p)
 }
 
+/// Whether the lane kept its rows in one place, with room after them for the other rows of
+/// any part, and has the memory to index every part.
+fn kept_whole(s: Shape, l: LaneTable, p: Split) -> bool {
+    if !stays(s) || list.len(p.kept) != 1 || list.len(p.texts) != 1 {
+        return false
+    }
+    let words = (list.capacity(p.kept[0].words) - list.len(p.kept[0].words)) * 8
+    let chars = list.capacity(p.texts[0]) - list.len(p.texts[0])
+    for part in 0u64 .. list.len(p.blocks) {
+        let mut block_words = 0u64
+        let mut block_chars = 0u64
+        for b in p.blocks[part] {
+            block_words += b.words
+            block_chars += b.chars
+        }
+        if block_words > words || block_chars > chars {
+            return false
+        }
+        // An index has at most four slots a row, and growing it holds the last one too.
+        if (p.totals[part] + 16) * 64 > l.memory {
+            return false
+        }
+    }
+    true
+}
+
+/// `drain_lane` for rows that the lane kept whole. They turn into groups where they are.
+fn drain_kept[A](
+    s: Shape,
+    mut l: LaneTable,
+    take p: Split,
+    mut state: A,
+    visit: scoped fn(mut A, RowSet, u64, u64) -> Result[(), LaneFault],
+) -> Result[(), LaneFault] {
+    let mut p = take p
+    let Kept(words: take kept, bounds: take bounds, ..) = option.unwrap(list.pop(mut p.kept))
+    l.table.rows = RowSet(words: take kept, chars: option.unwrap(list.pop(mut p.texts)))
+    let tail = list.len(l.table.rows.words)
+    let texts = list.len(l.table.rows.chars)
+    let stride = list.len(p.blocks) + 1
+    let mut raw: Bytes = []
+    let mut set = new_rows()
+    let mut lost: List[u64] = []
+    for part in 0u64 .. list.len(p.blocks) {
+        let total = p.totals[part]
+        if total == 0 {
+            continue
+        }
+        let room = list.capacity(l.table.rows.chars)
+        l.table.room = TableRoom(groups: total, slots: int.U64_MAX, chars: room)
+        move_groups(mut l.table, part_range(p, part), total) ?=> |e| Reduce(take e)
+        list.clear(mut lost)
+        let mut at = part
+        while at < list.len(bounds) {
+            list.push(mut lost, claim_rows(s, mut l.table, bounds[at], bounds[at + 1]))
+            at += stride
+        }
+        for b in replace(mut p.blocks[part], []) {
+            if option.is_none(b.slab) {
+                l.io.blocks += 1
+                l.io.bytes_read += b.words + b.chars
+            }
+            read_rows(mut p, b, mut raw, mut set) ?=> |e| Reduce(take e)
+            let n = list.len(set.words) / s.width
+            let _ = reduce_rows(s, mut l.table, set.words, set.chars, 0, n) ?=> |e| Reduce(take e)
+        }
+        l.io.groups += l.table.groups
+        for d in 0u64 .. list.len(lost) {
+            let from = bounds[d * stride + part]
+            let n = bounds[d * stride + part + 1] - from
+            let first = from * s.width
+            if lost[d] > 0 {
+                close_gaps(mut l.table.rows.words, first, n, n - lost[d], s.width, s.head)
+            }
+            visit(mut state, l.table.rows, first, n - lost[d])?
+        }
+        visit(mut state, l.table.rows, tail, (list.len(l.table.rows.words) - tail) / s.width)?
+        list.truncate(mut l.table.rows.words, tail)
+        list.truncate(mut l.table.rows.chars, texts)
+    }
+    Ok(())
+}
+
 /// Visits every group once, in no order, in ranges of `n` from a word.
 fn drain_lane[A](
     s: Shape,
@@ -463,6 +546,9 @@ fn drain_lane[A](
     let mut p = close_split(s, mut l) ?=> |e| Reduce(take e)
     l.io.splits = order.max(l.io.splits, depth + 1)
     l.memory += p.memory
+    if kept_whole(s, l, p) {
+        return drain_kept(s, mut l, take p, mut state, visit)
+    }
     let stride = list.len(p.blocks) + 1
     let mut raw: Bytes = []
     let mut set = new_rows()
@@ -484,12 +570,19 @@ fn drain_lane[A](
             read_rows(mut p, b, mut raw, mut set) ?=> |e| Reduce(take e)
             feed_lane(s, mut l, set, 0, list.len(set.words) / s.width) ?=> |e| Reduce(take e)
         }
-        for kept in p.kept {
-            let mut at = part
-            while at < list.len(kept.bounds) {
-                feed_rows(s, mut l, kept.packing, kept.set, kept.bounds[at], kept.bounds[at + 1])
-                    ?=> |e| Reduce(take e)
-                at += stride
+        for i in 0u64 .. list.len(p.kept) {
+            for d in 0u64 .. list.len(p.kept[i].texts) {
+                let text = p.kept[i].texts[d]
+                let from = p.kept[i].bounds[d * stride + part]
+                let to = p.kept[i].bounds[d * stride + part + 1]
+                let rows = RowSet(
+                    words: replace(mut p.kept[i].words, []),
+                    chars: replace(mut p.texts[text], []),
+                )
+                feed_rows(s, mut l, p.kept[i].packing, rows, from, to) ?=> |e| Reduce(take e)
+                let RowSet(words: take words, chars: take chars) = take rows
+                p.kept[i].words = take words
+                p.texts[text] = take chars
             }
         }
         drain_lane(s, mut l, depth + 1, mut state, visit)?

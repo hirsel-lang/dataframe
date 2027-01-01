@@ -431,6 +431,7 @@ type GroupTable {
     fresh: List[u64],
     repeats: List[u64],
     apart: List[u64],
+    moved: List[u64],
 }
 
 fn slot_scale(slots: u64, r: HashRange) -> u64 noalloc {
@@ -499,6 +500,7 @@ fn open_groups(s: Shape, room: TableRoom, range: HashRange) -> Result[GroupTable
         fresh: list.filled(PROBE, 0u64),
         repeats: list.filled(PROBE, 0u64),
         apart: list.filled(PROBE, 0u64),
+        moved: list.filled(PROBE * s.width, 0u64),
     )
     extend_rows(s, mut t)?
     Ok(take t)
@@ -512,13 +514,12 @@ fn clear_groups(mut t: GroupTable) {
     t.groups = 0
 }
 
-/// Empties the table for at most `rows` rows with hashes in `range`.
+/// Empties the index for at most `rows` rows with hashes in `range`.
 fn move_groups(mut t: GroupTable, range: HashRange, rows: u64) -> Result[(), spill.Fault] {
     let mut n = 16u64
     while n < t.room.slots && n < rows * 2 {
         n *= 2
     }
-    clear_rows(mut t.rows)
     list.clear(mut t.index)
     list.try_reserve(mut t.index, n) ?=> |c| Allocation(c)
     list.fill(mut t.index, n, 0u64)
@@ -757,7 +758,9 @@ fn note_texts(
 }
 
 /// Finds the group of each of `n` rows that start with their hash, by that alone. Lists the
-/// rows that start one in `fresh` and the others in `repeats`. Returns how many are new.
+/// rows that start one in `fresh` and the others in `repeats`. Groups start one after
+/// another from `end`, or if they `stay`, where row i is the i-th from there. Returns how
+/// many are new.
 fn find_hashes(
     mut index: List[u64],
     mut words: List[u64],
@@ -767,6 +770,7 @@ fn find_hashes(
     width: u64,
     hashes: List[u64],
     end: u64,
+    stay: bool,
     mut places: List[u64],
     mut fresh: List[u64],
     mut repeats: List[u64],
@@ -775,7 +779,12 @@ fn find_hashes(
     let mut count = 0u64
     for i in 0u64 .. n {
         let hash = hashes[i]
-        let next = end + count * width
+        let order = if stay {
+            i
+        } else {
+            count
+        }
+        let next = end + order * width
         let (start, _) = int.mul_wide(int.wrapping_sub(hash, base), scale)
         let mut at = start
         let mut place = next
@@ -803,33 +812,77 @@ fn find_hashes(
     count
 }
 
-/// The group of a row that shares its hash with others, or `end` after starting it there.
-fn find_apart(
-    s: Shape,
-    mut t: GroupTable,
-    words: List[u64],
-    row: u64,
-    chars: Bytes,
-    end: u64,
-) -> u64 {
+/// The slot for a row that shares its hash with others: that of its group, or an empty one.
+fn seek_apart(s: Shape, t: GroupTable, words: List[u64], row: u64, chars: Bytes) -> u64 {
     let mask = list.len(t.index) - 1
-    let hash = words[row]
-    let (start, _) = int.mul_wide(int.wrapping_sub(hash, t.range.base), t.scale)
+    let (start, _) = int.mul_wide(int.wrapping_sub(words[row], t.range.base), t.scale)
     let mut at = start
     while t.index[at] != 0 {
-        let group = (t.index[at] & SLOT_PLACE) - 1
-        if same_key(s, t.rows, group, words, row, chars) {
-            return group
+        if same_key(s, t.rows, (t.index[at] & SLOT_PLACE) - 1, words, row, chars) {
+            break
         }
         at = (at + 1) & mask
     }
-    t.index[at] = hash << 40 | (end + 1)
-    for j in 0u64 .. s.head {
-        t.rows.words[end + j] = words[row + j]
+    at
+}
+
+/// Notes in `apart` which of `n` repeats differ from the group at their place.
+fn note_keys(
+    s: Shape,
+    words: List[u64],
+    first: u64,
+    chars: Bytes,
+    repeats: List[u64],
+    n: u64,
+    places: List[u64],
+    rows: RowSet,
+    mut apart: List[u64],
+) {
+    list.fill_slice(mut apart, 0, n, 0u64)
+    for j in 1u64 .. s.head + 1 {
+        let mut mask = int.U64_MAX
+        if j == s.head {
+            mask = ~COUNT_MASK
+        }
+        for key in s.keys {
+            if key.text && j == key.at + 1 {
+                mask = 0
+            }
+        }
+        if mask != 0 {
+            note_change(
+                words,
+                first + j,
+                s.width,
+                repeats,
+                n,
+                places,
+                rows.words,
+                j,
+                mask,
+                mut apart,
+            )
+        }
     }
-    t.rows.words[end + s.head] = words[row + s.head] & ~COUNT_MASK
-    own_text(s, mut t.rows, end, chars)
-    end
+    for key in s.keys {
+        if key.text {
+            note_texts(
+                words,
+                first + key.at,
+                words,
+                first + key.at + 1,
+                s.width,
+                chars,
+                repeats,
+                n,
+                places,
+                rows.words,
+                key.at + 1,
+                rows.chars,
+                mut apart,
+            )
+        }
+    }
 }
 
 /// `find_groups` for rows that start with their hash, a column at a time. Copies the long
@@ -852,6 +905,7 @@ fn find_text_groups(
         s.width,
         t.hashes,
         end,
+        false,
         mut t.places,
         mut t.fresh,
         mut t.repeats,
@@ -884,59 +938,24 @@ fn find_text_groups(
     if found == 0 {
         return next
     }
-    list.fill_slice(mut t.apart, 0, found, 0u64)
-    for j in 1u64 .. s.head + 1 {
-        let mut mask = int.U64_MAX
-        if j == s.head {
-            mask = ~COUNT_MASK
-        }
-        for key in s.keys {
-            if key.text && j == key.at + 1 {
-                mask = 0
-            }
-        }
-        if mask != 0 {
-            note_change(
-                words,
-                first + j,
-                s.width,
-                t.repeats,
-                found,
-                t.places,
-                t.rows.words,
-                j,
-                mask,
-                mut t.apart,
-            )
-        }
-    }
-    for key in s.keys {
-        if key.text {
-            note_texts(
-                words,
-                first + key.at,
-                words,
-                first + key.at + 1,
-                s.width,
-                chars,
-                t.repeats,
-                found,
-                t.places,
-                t.rows.words,
-                key.at + 1,
-                t.rows.chars,
-                mut t.apart,
-            )
-        }
-    }
+    note_keys(s, words, first, chars, t.repeats, found, t.places, t.rows, mut t.apart)
     for i in 0u64 .. found {
         if t.apart[i] != 0 {
-            let row = t.repeats[i]
-            let place = find_apart(s, mut t, words, first + row * s.width, chars, next)
-            t.places[row] = place
-            if place == next {
+            let row = first + t.repeats[i] * s.width
+            let slot = seek_apart(s, t, words, row, chars)
+            let mut place = next
+            if t.index[slot] == 0 {
+                t.index[slot] = words[row] << 40 | (next + 1)
+                for j in 0u64 .. s.head {
+                    t.rows.words[next + j] = words[row + j]
+                }
+                t.rows.words[next + s.head] = words[row + s.head] & ~COUNT_MASK
+                own_text(s, mut t.rows, next, chars)
                 next += s.width
+            } else {
+                place = (t.index[slot] & SLOT_PLACE) - 1
             }
+            t.places[t.repeats[i]] = place
         }
     }
     next
@@ -1147,12 +1166,113 @@ fn reduce_rows(
             )
         }
         list.truncate(mut t.rows.words, next)
-        t.groups = next / s.width
+        t.groups += (next - end) / s.width
         add_rows(s, mut t.rows.words, t.places, words, first, n)
         add_mins(s, mut t, words, chars, first, n)
         lo += n
     }
     Ok(to)
+}
+
+/// Whether rows of this shape can be their own groups once a lane has kept them.
+fn stays(s: Shape) -> bool noalloc {
+    s.hashed && list.is_empty(s.mins)
+}
+
+/// Takes the repeats at `t.repeats` out of the rows after word `first` and adds them to
+/// their groups. Their own rows get a count of 0. Returns how many there were.
+fn fold_repeats(s: Shape, mut t: GroupTable, first: u64, found: u64) -> u64 noalloc {
+    let mut n = 0u64
+    for i in 0u64 .. found {
+        let row = t.repeats[i]
+        let at = first + row * s.width
+        let place = t.places[row]
+        if place != at {
+            for j in 0u64 .. s.width {
+                t.moved[n * s.width + j] = t.rows.words[at + j]
+            }
+            t.rows.words[at + s.head] = 0
+            t.fresh[n] = place
+            n += 1
+        }
+    }
+    add_rows(s, mut t.rows.words, t.fresh, t.moved, 0, n)
+    n
+}
+
+/// Groups rows `from .. to` of the table where they are: a new group is its first row.
+/// Returns how many rows it added to others.
+fn claim_rows(s: Shape, mut t: GroupTable, from: u64, to: u64) -> u64 {
+    let mut lost = 0u64
+    let mut lo = from
+    while lo < to {
+        let n = order.min(to - lo, PROBE)
+        let first = lo * s.width
+        copy_column(t.rows.words, first, s.width, n, mut t.hashes)
+        prefetch_slots(t.index, t.range.base, t.scale, t.hashes, n)
+        prefetch_groups(t.index, t.rows.words, t.range.base, t.scale, t.hashes, n)
+        let fresh = find_hashes(
+            mut t.index,
+            mut t.rows.words,
+            t.range.base,
+            t.scale,
+            n,
+            s.width,
+            t.hashes,
+            first,
+            true,
+            mut t.places,
+            mut t.fresh,
+            mut t.repeats,
+        )
+        let found = n - fresh
+        let mut gone = 0u64
+        if found > 0 {
+            note_keys(
+                s,
+                t.rows.words,
+                first,
+                t.rows.chars,
+                t.repeats,
+                found,
+                t.places,
+                t.rows,
+                mut t.apart,
+            )
+            for i in 0u64 .. found {
+                if t.apart[i] != 0 {
+                    let row = first + t.repeats[i] * s.width
+                    let slot = seek_apart(s, t, t.rows.words, row, t.rows.chars)
+                    if t.index[slot] == 0 {
+                        t.index[slot] = t.rows.words[row] << 40 | (row + 1)
+                    }
+                    t.places[t.repeats[i]] = (t.index[slot] & SLOT_PLACE) - 1
+                }
+            }
+            gone = fold_repeats(s, mut t, first, found)
+        }
+        t.groups += n - gone
+        lost += gone
+        lo += n
+    }
+    lost
+}
+
+/// Puts the `live` of `n` rows from word `first` that have a count before the others.
+fn close_gaps(mut words: List[u64], first: u64, n: u64, live: u64, width: u64, head: u64) noalloc {
+    let mut last = n
+    for i in 0u64 .. live {
+        let row = first + i * width
+        if words[row + head] == 0 {
+            last -= 1
+            while words[first + last * width + head] == 0 {
+                last -= 1
+            }
+            for j in 0u64 .. width {
+                words[row + j] = words[first + last * width + j]
+            }
+        }
+    }
 }
 
 /// One number of a packed row. It is the value of word `at` of a whole row, where a key
