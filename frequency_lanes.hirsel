@@ -90,7 +90,15 @@ fn floor_bar(s: Shape, r: Ranking) -> Bar noalloc {
         MostDistinct => (s.distinct, int.U64_MAX),
         ByKey => (s.head, 0u64),
     }
-    let mut bar = Bar(score: score, mask: mask, least: 0, key: 0, shift: 0, most: int.U64_MAX)
+    let mut bar = Bar(
+        head: s.head,
+        score: score,
+        mask: mask,
+        least: 0,
+        key: 0,
+        shift: 0,
+        most: int.U64_MAX,
+    )
     if let Some(f) = r.floor {
         bar.least = f.score
         if !list.is_empty(s.keys) && !key_missing(s, 0, r.rows.words, f.at) {
@@ -107,12 +115,16 @@ fn floor_bar(s: Shape, r: Ranking) -> Bar noalloc {
 }
 
 /// The first of groups `from .. n` that may pass the bar. A group with the least
-/// score and a later first key field is behind the floor.
+/// score and a later first key field is behind the floor. A row without a count went to
+/// another group.
 fn next_ranked(b: Bar, words: List[u64], first: u64, width: u64, from: u64, n: u64) -> u64 noalloc {
     for i in from .. n {
         let at = first + i * width
         let score = words[at + b.score] & b.mask
-        if score > b.least || (score == b.least && words[at + b.key] >> b.shift <= b.most) {
+        if score < b.least || (score == b.least && words[at + b.key] >> b.shift > b.most) {
+            continue
+        }
+        if words[at + b.head] & COUNT_MASK != 0 {
             return i
         }
     }
@@ -460,26 +472,11 @@ type Span: plain {
     n: u64,
 }
 
-/// Turns the rows of all spans into groups where they are. Returns how many rows of each
-/// span went to an earlier group.
-fn claim_spans(s: Shape, mut t: GroupTable, spans: List[Span]) -> List[u64] {
-    let mut lost: List[u64] = []
+/// Turns the rows of all spans into groups where they are.
+fn claim_spans(s: Shape, mut t: GroupTable, spans: List[Span]) {
     for span in spans {
         let from = span.first / s.width
-        list.push(mut lost, claim_rows(s, mut t, from, from + span.n))
-    }
-    lost
-}
-
-/// Takes the rows that `claim_spans` lost out of their spans. The table no longer knows
-/// where its groups are.
-fn close_spans(s: Shape, mut words: List[u64], mut spans: List[Span], lost: List[u64]) {
-    for i in 0u64 .. list.len(lost) {
-        if lost[i] > 0 {
-            let Span(first, n) = spans[i]
-            close_gaps(mut words, first, n, n - lost[i], s.width, s.head)
-            spans[i].n = n - lost[i]
-        }
+        claim_rows(s, mut t, from, from + span.n)
     }
 }
 
@@ -491,7 +488,7 @@ fn claim_part[A](
     mut p: Split,
     part: u64,
     mut state: A,
-    visit: scoped fn(mut A, mut GroupTable, mut List[Span]) -> Result[Option[Bar], LaneFault],
+    visit: scoped fn(mut A, mut GroupTable, List[Span]) -> Result[Option[Bar], LaneFault],
 ) -> Result[(), LaneFault] {
     let total = p.totals[part]
     let own = replace(mut l.table.rows, replace(mut p.kept[0].rows, new_rows()))
@@ -507,7 +504,7 @@ fn claim_part[A](
         at += list.len(p.blocks) + 1
     }
     move_groups(mut l.table, part_range(p, part), total) ?=> |e| Reduce(take e)
-    let lost = claim_spans(s, mut l.table, spans)
+    claim_spans(s, mut l.table, spans)
     for i in 0u64 .. list.len(p.blocks[part]) {
         let b = p.blocks[part][i]
         load_part_block(mut p, b, mut l.io) ?=> |e| Reduce(take e)
@@ -516,10 +513,9 @@ fn claim_part[A](
             ?=> |e| Reduce(take e)
     }
     l.io.groups += l.table.groups
-    close_spans(s, mut l.table.rows.words, mut spans, lost)
     let rest = (list.len(l.table.rows.words) - tail) / s.width
     list.push(mut spans, Span(first: tail, n: rest))
-    l.bar = visit(mut state, mut l.table, mut spans)?
+    l.bar = visit(mut state, mut l.table, spans)?
     list.truncate(mut l.table.rows.words, tail)
     list.truncate(mut l.table.rows.chars, texts)
     p.kept[0].rows = replace(mut l.table.rows, take own)
@@ -727,19 +723,19 @@ fn feed_part(
 }
 
 /// Visits every group once, in no order. A visit gets the spans of all groups in the hash
-/// range of the table and may change them. Once it has returned a bar, later visits may miss
-/// groups that do not pass it.
+/// range of the table and may change their rows. Rows without a count are no groups. Once it
+/// has returned a bar, later visits may miss groups that do not pass it.
 fn drain_lane[A](
     s: Shape,
     mut l: LaneTable,
     depth: u64,
     mut state: A,
-    visit: scoped fn(mut A, mut GroupTable, mut List[Span]) -> Result[Option[Bar], LaneFault],
+    visit: scoped fn(mut A, mut GroupTable, List[Span]) -> Result[Option[Bar], LaneFault],
 ) -> Result[(), LaneFault] {
     if option.is_none(l.split) {
         l.io.groups += l.table.groups
-        let mut all: List[Span] = [Span(first: 0, n: l.table.groups)]
-        l.bar = visit(mut state, mut l.table, mut all)?
+        let all = Span(first: 0, n: l.table.groups)
+        l.bar = visit(mut state, mut l.table, [all])?
         return Ok(())
     }
     let mut p = close_split(s, mut l) ?=> |e| Reduce(take e)
@@ -921,6 +917,8 @@ fn emit_pairs(
                 out.block[i * width] = key_hash(out.shape, fields, rows.words, row, rows.chars)
             }
         }
+        let live = close_gaps(mut out.block, 0, 0, n, width, head)
+        list.truncate(mut out.block, live * width)
         group_pairs(mut out, rows.chars)?
         lo += n
     }
@@ -971,27 +969,30 @@ type PairSink {
 /// so it ranks those. Hot ones go to their owners.
 fn settle_pairs(
     keyed: Shape,
+    value: KeyField,
     hot: List[u64],
     mut to: PairSink,
     mut t: GroupTable,
-    mut spans: List[Span],
+    pairs: List[Span],
 ) -> Result[(), LaneFault] {
+    let mut spans: List[Span] = []
     let mut total = 0u64
-    for span in spans {
-        single_groups(keyed, mut t.rows, span.first, span.n)
-        total += span.n
+    for span in pairs {
+        let n = single_groups(keyed, value, mut t.rows, span.first, span.n)
+        list.push(mut spans, Span(first: span.first, n: n))
+        total += n
     }
     let mut range = t.range
     range.crowd = false
     move_groups(mut t, range, total) ?=> |e| Reduce(take e)
-    let lost = claim_spans(keyed, mut t, spans)
-    close_spans(keyed, mut t.rows.words, mut spans, lost)
+    claim_spans(keyed, mut t, spans)
     to.best.groups += t.groups
     for span in spans {
         let mut from = 0u64
         for i in 0u64 .. span.n {
             let row = span.first + i * keyed.width
-            if is_hot(hot, t.rows.words[row] & LEAD_MASK) {
+            if is_hot(hot, t.rows.words[row] & LEAD_MASK)
+                && t.rows.words[row + keyed.head] & COUNT_MASK != 0 {
                 let first = span.first + from * keyed.width
                 rank_groups(keyed, mut to.best, t.rows, first, i - from)
                 emit_groups(keyed, mut to.out, t.rows, row, 1)?
@@ -1113,6 +1114,7 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
         )
         let mut sink = PairSink(out: take out, best: take best)
         let pairs = key_view(shape)
+        let value = shape.keys[list.len(pairs.keys)]
         drain_lane(
             shape,
             mut l,
@@ -1121,12 +1123,12 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
             scoped fn(
                 mut to: PairSink,
                 mut t: GroupTable,
-                mut spans: List[Span],
+                spans: List[Span],
             ) -> Result[Option[Bar], LaneFault] {
                 if let Some(keys) = view hot {
                     // A finer range has only some of the pairs of a key.
                     if t.range.shift >= PARTITION_SHIFT {
-                        settle_pairs(pairs, keys, mut to, mut t, mut spans)?
+                        settle_pairs(pairs, value, keys, mut to, mut t, spans)?
                         return Ok(None)
                     }
                 }
@@ -1149,7 +1151,7 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
         scoped fn(
             mut r: Ranking,
             mut t: GroupTable,
-            mut spans: List[Span],
+            spans: List[Span],
         ) -> Result[Option[Bar], LaneFault] {
             for span in spans {
                 rank_groups(shape, mut r, t.rows, span.first, span.n)

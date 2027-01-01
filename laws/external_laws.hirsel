@@ -964,7 +964,11 @@ fn external_groups_count_values_of_many_keys_like_resident(
         // The last rows repeat the first.
         let i = row % 16320
         // Keys repeat near by and far away, both with old values and with new ones.
-        let key = if i % 8 == 7 {
+        // One has hundreds of values.
+        let many = i % 16 == 3
+        let key = if many {
+            7
+        } else if i % 8 == 7 {
             i * 7 % 5003
         } else {
             i / 2048 * 625 + i % 2048 % 625
@@ -973,7 +977,11 @@ fn external_groups_count_values_of_many_keys_like_resident(
         string.push_repeat(mut text, "é", key % 3 * 12)
         list.push(mut s, take text)
         list.push(mut a, int.narrow::[u64, i64](key % 71))
-        let value = i / 1250 % 3
+        let value = if many {
+            i
+        } else {
+            i / 1250 % 3
+        }
         list.push(mut v, int.narrow::[u64, i64](value) - 1)
         let mut link = "\(value)"
         string.push_repeat(mut link, "x", i % 2 * 18)
@@ -1007,17 +1015,29 @@ fn external_groups_count_values_of_many_keys_like_resident(
         (1048576u64, 3u64, 16384u64, 2u64, "w", MostRows),
         (5242880u64, 1u64, 2048u64, 16u64, "v", ByKey),
         (5242880u64, 1u64, 2048u64, 16u64, "w", MostDistinct),
+        // Without a string before the values, this lane merges pairs where it kept them.
+        (229376u64, 1u64, 2048u64, 1u64, "w", ByKey),
         // This lane splits even the pairs of one partition.
         (24576u64, 1u64, 2048u64, 2u64, "w", MostDistinct),
     ] {
-        let mut keys: List[String] = ["s"]
+        let name = if fields == 1 {
+            "a"
+        } else {
+            "s"
+        }
+        let names: List[String] = if fields == 1 {
+            [clone(name)]
+        } else {
+            [clone(name), "a"]
+        }
+        let mut keys: List[String] = [clone(name)]
         for _ in 1u64 .. fields {
             list.push(mut keys, "a")
         }
         let grouped = result
             .unwrap(frame_group_by(
             f,
-            ["s", "a"],
+            names,
             [("hits", Count("a")), ("different", CountDistinct(clone(metric))), ("sum", Sum("v"))],
         ))
         let mut sorting: List[(String, bool, NullOrder)] = []
@@ -1026,7 +1046,7 @@ fn external_groups_count_values_of_many_keys_like_resident(
             MostDistinct => list.push(mut sorting, ("different", true, NullsLast)),
             ByKey => {},
         }
-        list.push(mut sorting, ("s", false, NullsLast))
+        list.push(mut sorting, (clone(name), false, NullsLast))
         let expected = result.unwrap(frame_sort(grouped, sorting))
         for counting in [true, false] {
             let table = frequency_input(tasks, scratch, budget, lanes, true)
@@ -1054,13 +1074,13 @@ fn external_groups_count_values_of_many_keys_like_resident(
                 continue
             }
             let got = result.unwrap(finish_frequencies(take table, 3300, by))
-            assert(list.len(got.top) == 3300)
-            for i in 0u64 .. 3300 {
+            assert(list.len(got.top) == order.min(frame_rows(expected), 3300))
+            for i in 0u64 .. list.len(got.top) {
                 let row = got.top[i]
                 let cell = fn(f: Frame, name: String, i: u64) -> parquet.Cell {
                     col_cell(result.unwrap(frame_column(f, name)), i)
                 }
-                assert(same_cell(row.key[0], cell(expected, "s", i)))
+                assert(same_cell(row.key[0], cell(expected, clone(name), i)))
                 assert(same_cell(row.key[fields - 1], cell(expected, "a", i)))
                 assert(same_cell(row.sums[0], cell(expected, "sum", i)))
                 assert(same_cell(Signed(int.narrow(row.rows)), cell(expected, "hits", i)))

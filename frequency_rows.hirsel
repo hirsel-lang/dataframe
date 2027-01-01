@@ -227,20 +227,20 @@ fn text_hash(first: u64, second: u64, chars: List[u8]) -> u64 noalloc {
     }
 }
 
+fn field_hash(key: KeyField, words: List[u64], at: u64, chars: List[u8]) -> u64 noalloc {
+    let word = words[at + key.at]
+    if key.text {
+        text_hash(word, words[at + key.at + 1], chars)
+    } else {
+        word
+    }
+}
+
 /// The hash of the first `fields` key fields.
 fn key_hash(s: Shape, fields: u64, words: List[u64], at: u64, chars: List[u8]) -> u64 noalloc {
     let mut h = 0u64
     for f in 0u64 .. fields {
-        let key = s.keys[f]
-        let word = words[at + key.at]
-        h = mix_pair(
-            if key.text {
-                text_hash(word, words[at + key.at + 1], chars)
-            } else {
-                word
-            },
-            h,
-        )
+        h = mix_pair(field_hash(s.keys[f], words, at, chars), h)
     }
     h
 }
@@ -1263,9 +1263,8 @@ fn fold_repeats(s: Shape, mut t: GroupTable, first: u64, found: u64) -> u64 {
 }
 
 /// Groups rows `from .. to` of the table where they are: a new group is its first row.
-/// Returns how many rows it added to others.
-fn claim_rows(s: Shape, mut t: GroupTable, from: u64, to: u64) -> u64 {
-    let mut lost = 0u64
+/// The rows that it adds to others keep their place with a count of 0.
+fn claim_rows(s: Shape, mut t: GroupTable, from: u64, to: u64) {
     let mut lo = from
     while lo < to {
         let n = order.min(to - lo, PROBE)
@@ -1313,28 +1312,50 @@ fn claim_rows(s: Shape, mut t: GroupTable, from: u64, to: u64) -> u64 {
         }
         let gone = fold_repeats(s, mut t, first, found)
         t.groups += n - gone
-        lost += gone
         lo += n
     }
-    lost
 }
 
 /// Turns `n` pairs from word `first` into groups of their keys with one value each, or none
-/// if the value is missing. They keep the partition they came by.
-fn single_groups(keyed: Shape, mut rows: RowSet, first: u64, n: u64) noalloc {
+/// if the value is missing. They keep the partition they came by, and close up over rows
+/// without a count. Returns how many there are.
+fn single_groups(
+    keyed: Shape,
+    value: KeyField,
+    mut rows: RowSet,
+    first: u64,
+    n: u64,
+) -> u64 noalloc {
     let fields = list.len(keyed.keys)
-    let (missing, bit) = missing_value(keyed)
-    let mut keep = int.U64_MAX
-    if fields < HEAD_FLAGS {
-        keep = ~(1u64 << bit)
+    let (missing, bit, keep) = if fields < HEAD_FLAGS {
+        (keyed.head, COUNT_BITS + fields, ~(1u64 << (COUNT_BITS + fields)))
+    } else {
+        (value.mark, 0u64, int.U64_MAX)
     }
-    for i in 0u64 .. n {
-        let row = first + i * keyed.width
-        let lead = key_hash(keyed, fields, rows.words, row, rows.chars)
-        rows.words[row] = rows.words[row] & ~LEAD_MASK | lead & LEAD_MASK
-        rows.words[row + keyed.distinct] = (rows.words[row + missing] >> bit ^ 1) & 1
-        rows.words[row + keyed.head] = rows.words[row + keyed.head] & keep
+    let mut live = 0u64
+    let mut lo = 0u64
+    while lo < n {
+        let count = order.min(n - lo, PROBE)
+        let to = first + live * keyed.width
+        let found = close_gaps(
+            mut rows.words,
+            to,
+            first + lo * keyed.width,
+            count,
+            keyed.width,
+            keyed.head,
+        )
+        for i in 0u64 .. found {
+            let row = to + i * keyed.width
+            let hash = mix_pair(field_hash(value, rows.words, row, rows.chars), 0)
+            rows.words[row] = rows.words[row] ^ hash & LEAD_MASK
+            rows.words[row + keyed.distinct] = (rows.words[row + missing] >> bit ^ 1) & 1
+            rows.words[row + keyed.head] = rows.words[row + keyed.head] & keep
+        }
+        live += found
+        lo += count
     }
+    live
 }
 
 // The part of a hash after the partition.
@@ -1347,31 +1368,31 @@ fn is_hot(hot: List[u64], lead: u64) -> bool noalloc {
     hot[lead % HOT_SLOTS] == lead
 }
 
-/// The word and the bit that tell whether the distinct value of a pair is missing.
-fn missing_value(keyed: Shape) -> (u64, u64) noalloc {
-    let fields = list.len(keyed.keys)
-    if fields < HEAD_FLAGS {
-        (keyed.head, COUNT_BITS + fields)
-    } else {
-        (keyed.head - 1, 0u64)
-    }
-}
-
-/// Puts the `live` of `n` rows from word `first` that have a count before the others.
-fn close_gaps(mut words: List[u64], first: u64, n: u64, live: u64, width: u64, head: u64) noalloc {
-    let mut last = n
-    for i in 0u64 .. live {
-        let row = first + i * width
-        if words[row + head] == 0 {
-            last -= 1
-            while words[first + last * width + head] == 0 {
-                last -= 1
-            }
+/// Moves those of `n` rows from word `from` that have a count to word `to`, which is not
+/// behind them. Returns how many do.
+fn close_gaps(
+    mut words: List[u64],
+    to: u64,
+    from: u64,
+    n: u64,
+    width: u64,
+    head: u64,
+) -> u64 noalloc {
+    let mut live = 0u64
+    for i in 0u64 .. n {
+        let row = from + i * width
+        if words[row + head] & COUNT_MASK == 0 {
+            continue
+        }
+        let at = to + live * width
+        if at != row {
             for j in 0u64 .. width {
-                words[row + j] = words[first + last * width + j]
+                words[at + j] = words[row + j]
             }
         }
+        live += 1
     }
+    live
 }
 
 /// One number of a packed row. It is the value of word `at` of a whole row, where a key

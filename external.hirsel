@@ -921,6 +921,7 @@ fn load_keys(
     for f in 0u64 .. list.len(s.keys) {
         if f + 1 == list.len(s.keys) && !list.is_empty(near.leads) {
             list.copy_from_slice(mut near.leads, 0, list.slice(near.hashes, 0, n))
+            list.fill_slice(mut near.hashes, 0, n, 0u64)
         }
         if s.keys[f].text {
             if n < rows {
@@ -946,7 +947,15 @@ fn load_keys(
             mix_column(near.keys[f].first, 0, 1, n, mut near.hashes)
         }
     }
+    join_hashes(near.leads, mut near.hashes)
     n
+}
+
+/// A lane gets the hash of a key back from that of a pair and its value.
+fn join_hashes(leads: List[u64], mut hashes: List[u64]) noalloc {
+    for i in 0u64 .. list.len(leads) {
+        hashes[i] = hashes[i] ^ leads[i]
+    }
 }
 
 /// Writes where each row goes if those with new hashes move together from word `at`, lists
@@ -1587,7 +1596,7 @@ fn hot_keys(leads: List[u64], hashes: List[u64], n: u64) -> List[u64] {
 fn lead_hashes(hot: List[u64], leads: List[u64], n: u64, mut hashes: List[u64]) noalloc {
     for i in 0u64 .. n {
         if !is_hot(hot, leads[i] & LEAD_MASK) {
-            hashes[i] = leads[i] & ~LEAD_MASK | hashes[i] >> PARTITION_BITS
+            hashes[i] = leads[i] & ~LEAD_MASK | hashes[i] & LEAD_MASK
         }
     }
 }

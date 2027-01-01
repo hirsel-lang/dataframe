@@ -1,5 +1,6 @@
 /// Where a ranking finds scores, and the floor a group must reach.
 type Bar: plain {
+    head: u64,
     score: u64,
     mask: u64,
     least: u64,
