@@ -390,3 +390,78 @@ fn sparse_repeats_fit_a_small_group_table() {
         assert(same_cell(col_cell(counts, i), Signed(128)))
     }
 }
+
+/// Catches a one-word group sum that overflows or is dropped when it moves to two words. Sums of
+/// the halves of each value are exact, and blocks of narrow and wide values take turns.
+@test
+fn group_sums_are_exact_at_every_width() -> Result[(), String] {
+    let n = 9000u64
+    // In the last case one group takes nearly all rows, and values of one sign fill its word.
+    for (groups, heavy) in [(3u64, false), (700u64, false), (257u64, true)] {
+        for width in [1i64, 31, 49, 50, 51, 52, 62, 63] {
+            let mut ids: List[i64] = list.new()
+            let mut xs: List[i64] = list.new()
+            let mut highs = list.filled(groups, 0i64)
+            let mut lows = list.filled(groups, 0i64)
+            let most = int.I64_MAX >> (63 - width)
+            for i in 0u64 .. n {
+                let g = if heavy && i % 16 != 0 {
+                    0
+                } else {
+                    i * 11 % groups
+                }
+                let wide = heavy || i / 2048 % 2 == 0
+                let size = if wide {
+                    most - int.narrow(i % 5)
+                } else {
+                    int.narrow(i % 5)
+                }
+                // Long runs of one sign, which cancel over the whole column.
+                let x = if heavy || i / 4096 % 2 == 0 {
+                    size
+                } else {
+                    -size - 1
+                }
+                list.push(mut ids, int.narrow(g))
+                list.push(mut xs, x)
+                highs[g] += x >> 32
+                lows[g] += x & 0xffffffff
+            }
+            let f = result
+                .unwrap(frame_new([
+                result.unwrap(col_i64("g", take ids, None)),
+                result.unwrap(col_i64("x", take xs, None)),
+            ]))
+            let got = frame_group_by(f, ["g"], [("s", Sum("x"))])
+            let mut fits = true
+            for g in 0u64 .. groups {
+                let high = highs[g] + (lows[g] >> 32)
+                fits = fits && high >= -2147483648 && high <= 2147483647
+            }
+            match got {
+                Ok(sums) => {
+                    if !fits {
+                        return Error("missed an overflow at width \(width)")
+                    }
+                    let keys = result.unwrap(frame_column(sums, "g"))
+                    let totals = result.unwrap(frame_column(sums, "s"))
+                    for i in 0u64 .. groups {
+                        let Signed(key) = col_cell(keys, i) else {
+                            return Error("no key")
+                        }
+                        let g: u64 = int.narrow(key)
+                        let high = highs[g] + (lows[g] >> 32)
+                        let want = (high << 32) | (lows[g] & 0xffffffff)
+                        if cell_order(col_cell(totals, i), Signed(want)) != Equal {
+                            return Error("width \(width), group \(g) of \(groups)")
+                        }
+                    }
+                },
+                Error(_) => if fits {
+                    return Error("refused a sum that fits at width \(width)")
+                },
+            }
+        }
+    }
+    Ok(())
+}

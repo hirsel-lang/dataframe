@@ -50,6 +50,68 @@ fn word_f64(x: f64) -> u64 noalloc {
     float.to_bits64(x)
 }
 
+/// Every one of these signed words is in `-2^k .. 2^k` for the returned `k`. Unsigned words below
+/// `2^62` have a `k` below 63.
+fn signed_width(w: List[u64]) -> u64 noalloc {
+    let n = list.len(w)
+    let mut i = 0u64
+    let mut wide: Simd[u64, 4] = simd.splat(0u64)
+    while n - i >= 4 {
+        let x: Simd[u64, 4] = list.lanes(w, i)
+        wide = wide | (x ^ (x << 1))
+        i += 4
+    }
+    let mut lanes: Inline[u64, 4] = [0u64; 4]
+    inline.set_lanes(mut lanes, 0, wide)
+    let mut all = lanes[0] | lanes[1] | lanes[2] | lanes[3]
+    while i < n {
+        all |= w[i] ^ int.wrapping_shl(w[i], 1)
+        i += 1
+    }
+    if all == 0 {
+        0
+    } else {
+        63 - int.widen(int.leading_zeros(all))
+    }
+}
+
+fn put_i64s(xs: View[List[i64]], mut w: List[u64]) {
+    let n = list.len(xs)
+    let base = list.len(w)
+    list.fill(mut w, n, 0u64)
+    let mut i = 0u64
+    while n - i >= 4 {
+        let x: Simd[i64, 4] = list.lanes(xs, i)
+        let y: Simd[u64, 4] = simd.cast(x)
+        list.set_lanes(mut w, base + i, y)
+        i += 4
+    }
+    while i < n {
+        w[base + i] = bits_of(xs[i])
+        i += 1
+    }
+}
+
+fn put_i32s(xs: View[List[i32]], mut w: List[u64]) {
+    let n = list.len(xs)
+    let base = list.len(w)
+    list.fill(mut w, n, 0u64)
+    let mut i = 0u64
+    while n - i >= 4 {
+        let x: Simd[i32, 4] = list.lanes(xs, i)
+        let sign: Simd[i32, 4] = x >> 31
+        let low: Simd[u64, 2] = simd.cast(simd.shuffle(x, sign, [0, 4, 1, 5]))
+        let high: Simd[u64, 2] = simd.cast(simd.shuffle(x, sign, [2, 6, 3, 7]))
+        list.set_lanes(mut w, base + i, low)
+        list.set_lanes(mut w, base + i + 2, high)
+        i += 4
+    }
+    while i < n {
+        w[base + i] = word_i32(xs[i])
+        i += 1
+    }
+}
+
 fn put_span[T: plain](xs: View[List[T]], mut w: List[u64], word: fn(T) -> u64 noalloc) {
     for x in xs {
         list.push(mut w, word(x))
@@ -62,15 +124,23 @@ fn put_rows[T: plain](
     mut w: List[u64],
     word: fn(T) -> u64 noalloc,
 ) {
-    for r in rows {
-        list.push(
-            mut w,
-            if r == NONE {
-                0
-            } else {
-                word(xs[int.widen(r)])
-            },
-        )
+    let base = list.len(w)
+    list.fill(mut w, list.len(rows), 0u64)
+    set_rows(xs, rows, mut w, base, word)
+}
+
+fn set_rows[T: plain](
+    xs: List[T],
+    rows: View[List[u32]],
+    mut w: List[u64],
+    base: u64,
+    word: fn(T) -> u64 noalloc,
+) noalloc {
+    for i in 0u64 .. list.len(rows) {
+        let r = rows[i]
+        if r != NONE {
+            w[base + i] = word(xs[int.widen(r)])
+        }
     }
 }
 
@@ -78,10 +148,10 @@ fn put_rows[T: plain](
 fn load_span(b: Body, lo: u64, hi: u64, mut w: List[u64], mut known: List[u64]) {
     match b.data {
         Flags(xs) => put_span(list.slice(xs, lo, hi), mut w, word_u8),
-        I32s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_i32),
-        I64s(xs) => put_span(list.slice(xs, lo, hi), mut w, bits_of),
+        I32s(xs) => put_i32s(list.slice(xs, lo, hi), mut w),
+        I64s(xs) => put_i64s(list.slice(xs, lo, hi), mut w),
         U32s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_u32),
-        U64s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_u64),
+        U64s(xs) => list.append(mut w, list.slice(xs, lo, hi)),
         F32s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_f32),
         F64s(xs) => put_span(list.slice(xs, lo, hi), mut w, word_f64),
         Vars(..) | Coded(..) | Runs(..) => fail("load_span: not a fixed-width column"),
@@ -1033,7 +1103,10 @@ fn index_words(src: Source, rows: Rows, group_nulls: bool, take direct: Option[T
         list.fill(mut ids, hi - lo, NONE)
         let all = all_known(known, hi - lo)
         let (count, null) = match table {
-            Direct(low, mut by_value) => number_direct(
+            Direct(
+                low,
+                mut by_value,
+            ) => number_direct(
                 w,
                 known,
                 all,

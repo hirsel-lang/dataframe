@@ -29,6 +29,26 @@ agree across batches. Masks, encodings and dictionaries may differ. `frame_conca
 appends visible rows in order for equal column names, order and types. A scan worker returns its
 frame as a `frame_batch(f)`, which crosses tasks without copying values.
 
+## Many groups
+
+`finish_partials` merges any number of partials on several cores and finishes the result. It
+divides the groups by key into shares of about 131,072, and each worker merges one share of
+every partial in a single pass. A function then gets each finished share.
+
+```hirsel
+fn large(take f: dataframe.Frame) -> Result[dataframe.Frame, dataframe.Fault] {
+    dataframe.frame_filter(f, Lt(box.new(LitI64(300)), box.new(Col("quantity"))))
+}
+
+let orders = dataframe.finish_partials(tasks, partials, large, 4, 1073741824)?
+```
+
+Filter in that function, or keep the first rows of each share for a later top k, and the
+groups it drops are never in memory together. Return the frame as it is to keep every group.
+The partials decide the order of the groups, not the worker count. It is first-seen order only
+within a share, so sort if order matters. A `GroupFold` keeps first-seen order and holds a merged
+state instead of every partial, but merges on one core.
+
 ## Values and bounds
 
 - `Count` counts rows. `CountValid` and `CountDistinct` ignore nulls. Distinct equality follows key

@@ -583,9 +583,19 @@ fn decoded(b: Shared[Body]) -> Shared[Body] {
     }
 }
 
+/// Columns this short stay in a core's cache, so reading ahead gains nothing.
+const NEAR_ROWS: u64 = 131072
+
 fn fill_pick_dense[T: plain](xs: List[T], rows: List[u32], mut out: List[T]) noalloc {
     let n = list.len(rows)
     let mut i = 0u64
+    if list.len(xs) <= NEAR_ROWS {
+        while i < n {
+            out[i] = xs[int.widen(rows[i])]
+            i += 1
+        }
+        return
+    }
     while i < n {
         if i + 16 < n {
             list.prefetch(xs, int.widen(rows[i + 16]))

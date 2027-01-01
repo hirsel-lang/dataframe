@@ -641,6 +641,100 @@ fn all_known(known: List[u64], rows: u64) -> bool noalloc {
     true
 }
 
+/// A group's sum while it is certain to stay below `SMALL_SUM`.
+type Tally: plain {
+    sum: i64,
+    seen: u64,
+}
+
+const SMALL_SUM: u64 = 0x4000000000000000
+
+/// With this many groups or fewer, neighbouring rows add to separate tallies of a group, so that
+/// no addition waits for the one before it.
+const FEW_GROUPS: u64 = 256
+
+const SPREAD: u64 = 4
+
+fn add_tallies(mut ts: List[Tally], ids: View[List[u32]], w: List[u64], spread: bool) noalloc {
+    let n = list.len(w)
+    if spread {
+        for i in 0u64 .. n {
+            let at = int.widen(ids[i]) * SPREAD + i % SPREAD
+            let t = ts[at]
+            ts[at] = Tally(sum: int.wrapping_add(t.sum, signed_of(w[i])), seen: t.seen + 1)
+        }
+    } else {
+        for i in 0u64 .. n {
+            let at: u64 = int.widen(ids[i])
+            let t = ts[at]
+            ts[at] = Tally(sum: int.wrapping_add(t.sum, signed_of(w[i])), seen: t.seen + 1)
+        }
+    }
+}
+
+fn clear_tallies(mut ts: List[Tally], spread: bool, mut out: List[Total]) noalloc {
+    for i in 0u64 .. list.len(ts) {
+        let t = ts[i]
+        let g = if spread {
+            i / SPREAD
+        } else {
+            i
+        }
+        add_halves(mut out[g], t.sum >> 63, bits_of(t.sum))
+        out[g].seen += t.seen
+        ts[i] = Tally(sum: 0, seen: 0)
+    }
+}
+
+/// Integer totals of many groups. Blocks of small values add up in one word for each group.
+fn grouped_totals(b: Body, rows: Rows, groups: Groups, f: Family, mut out: List[Total]) {
+    let n = row_total(rows)
+    let spread = groups.count <= FEW_GROUPS
+    let mut tallies: List[Tally] = list.new()
+    let mut reach = 0u64
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        load(b, rows, lo, hi, mut w, mut known)
+        let ids = list.slice(groups.ids, lo, hi)
+        let width = if all_known(known, hi - lo) {
+            signed_width(w)
+        } else {
+            63
+        }
+        if width <= 50 {
+            if list.is_empty(tallies) {
+                tallies = list.filled(
+                    groups.count
+                        * if spread {
+                            SPREAD
+                        } else {
+                            1
+                        },
+                    Tally(sum: 0, seen: 0),
+                )
+            }
+            let more = (hi - lo) << width
+            if reach + more >= SMALL_SUM {
+                clear_tallies(mut tallies, spread, mut out)
+                reach = 0
+            }
+            reach += more
+            add_tallies(mut tallies, ids, w, spread)
+        } else {
+            for i in 0u64 .. hi - lo {
+                if is_known(known, i) {
+                    add_word(mut out[int.widen(ids[i])], f, w[i])
+                }
+            }
+        }
+        lo = hi
+    }
+    clear_tallies(mut tallies, spread, mut out)
+}
+
 fn totals(b: Body, rows: Rows, groups: Groups) -> List[Total] {
     let mut out: List[Total] = list.filled(groups.count, Total(low: 0, high: 0, real: 0.0, seen: 0))
     let f = family(b.dtype)
@@ -689,6 +783,9 @@ fn totals(b: Body, rows: Rows, groups: Groups) -> List[Total] {
                     | Runs(..) => {},
             }
         }
+    } else if f != Real {
+        grouped_totals(b, rows, groups, f, mut out)
+        return take out
     }
     let mut w: List[u64] = list.with_capacity(BLOCK)
     let mut known: List[u64] = list.with_capacity(BLOCK / 64)

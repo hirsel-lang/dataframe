@@ -178,7 +178,59 @@ fn check_split(c: SplitCase) -> Result[(), String] {
     let next = result.unwrap(push_groups(first, y))
     let fold = result.unwrap(push_groups(next, z))
     by_cells(result.unwrap(finish_groups(result.unwrap(folded_groups(fold)))), names, expected)?
+    let all: List[GroupPartial] = [clone(x), clone(y), clone(z)]
+    check_shares(all, 1, names, expected)?
+    if !list.is_empty(keys) {
+        check_shares(all, 3, names, expected)?
+    }
     by_cells(result.unwrap(frame_group_by(joined, keys, aggs)), names, expected)
+}
+
+/// The groups of `all` merged by key share, whose order between shares is free.
+fn check_shares(
+    all: List[GroupPartial],
+    shares: u64,
+    names: List[String],
+    expected: List[Row],
+) -> Result[(), String] {
+    let mut held: List[GroupPartial] = list.new()
+    let mut splits: List[Shared[PartSplit]] = list.new()
+    for p in all {
+        list.push(mut held, clone(p))
+        list.push(mut splits, shared.new(split_partial(p, shares)))
+    }
+    let partials = parts(links(take held))
+    let divided = parts(links(take splits))
+    let mut frames: List[FrameBatch] = list.new()
+    for s in 0u64 .. shares {
+        let some = result.unwrap(merge_share(partials, divided, s))
+        list.push(mut frames, frame_batch(some))
+    }
+    let got = result.unwrap(frame_concat(frames))
+    if shares == 1 {
+        return by_cells(got, names, expected)
+    }
+    if frame_rows(got) != list.len(expected) {
+        return Error("\(frame_rows(got)) groups in shares, not \(list.len(expected))")
+    }
+    let mut cols: List[Column] = list.new()
+    for name in names {
+        list.push(mut cols, result.unwrap(frame_column(got, name)))
+    }
+    for want in expected {
+        let mut found = false
+        for i in 0u64 .. frame_rows(got) {
+            let mut same = true
+            for c in 0u64 .. list.len(cols) {
+                same = same && cell_order(col_cell(cols[c], i), want[c]) == Equal
+            }
+            found = found || same
+        }
+        if !found {
+            return Error("a group is missing or wrong in \(shares) shares")
+        }
+    }
+    Ok(())
 }
 
 @test
@@ -563,4 +615,63 @@ fn unchanged_string_partials_share_payload_under_a_bound() -> Result[(), String]
         list.push(mut rows, [Chars(clone(k)), Chars(clone(k)), Signed(2)])
     }
     holds(result.unwrap(finish_groups(merged)), ["s", "min", "n"], rows)
+}
+
+/// Keys `lo .. lo + n`, each once with value `3 * key + part`.
+fn key_run(lo: i64, n: i64, part: i64) -> GroupPartial {
+    let mut ks: List[i64] = list.new()
+    let mut vs: List[i64] = list.new()
+    for k in lo .. lo + n {
+        list.push(mut ks, k)
+        list.push(mut vs, 3 * k + part)
+    }
+    let f = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("k", take ks, None)),
+        result.unwrap(col_i64("v", take vs, None)),
+    ]))
+    result.unwrap(partial_group_by(f, ["k"], [("v", Sum("v")), ("n", Count("v"))]))
+}
+
+fn seen_twice(take f: Frame) -> Result[Frame, Fault] nowait {
+    frame_filter(f, Eq(box.new(Col("n")), box.new(LitI64(2))))
+}
+
+fn no_such_column(take f: Frame) -> Result[Frame, Fault] nowait {
+    frame_filter(f, IsNull(box.new(Col("bad"))))
+}
+
+/// Catches a key whose two halves reach different workers, a share lost or kept twice, and a
+/// failure in a worker that is reported as something else or leaves a partial answer.
+@test
+fn finish_partials_reunites_keys_from_every_batch(tasks: Tasks) -> Result[(), String] {
+    let apart = 100000i64
+    let all: List[
+        GroupPartial,
+    ] = [key_run(0, 2 * apart, 0), key_run(apart, 2 * apart, 1), key_run(5 * apart, 7, 2)]
+    for workers in [1u64, 3u64] {
+        let got = result.unwrap(finish_partials(tasks, all, seen_twice, workers, 33554432))
+        let sorted = result.unwrap(frame_sort(got, [("k", false, NullsLast)]))
+        if frame_rows(sorted) != int.narrow(apart) {
+            return Error("\(frame_rows(sorted)) keys in two batches")
+        }
+        let k = result.unwrap(frame_column(sorted, "k"))
+        let v = result.unwrap(frame_column(sorted, "v"))
+        for i in 0u64 .. frame_rows(sorted) {
+            let key = apart + int.narrow(i)
+            if cell_order(col_cell(k, i), Signed(key)) != Equal
+                || cell_order(col_cell(v, i), Signed(6 * key + 1)) != Equal {
+                return Error("wrong group at \(i) with \(workers) workers")
+            }
+        }
+        let Error(
+            Rejected(BadColumn("bad")),
+        ) = finish_partials(tasks, all, no_such_column, workers, 33554432) else {
+            return Error("lost the failure of a worker")
+        }
+    }
+    let Error(Refused(_)) = finish_partials(tasks, all, seen_twice, 3, 65536) else {
+        return Error("a worker passed its limit")
+    }
+    Ok(())
 }

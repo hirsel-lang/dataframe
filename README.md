@@ -19,6 +19,7 @@ The [consumer example](examples/consumer/main.hirsel) is the whole program.
 | Need | Use | Memory that grows with the data |
 | --- | --- | --- |
 | Group a frame or combine batches in order | [GroupPartial and GroupFold](PARTIAL.md) | Keys, states and distinct values retained at each merge level |
+| Merge batches with many groups on several cores | [finish_partials](PARTIAL.md#many-groups) | Every partial, and one share of the groups for each worker |
 | Spread a resident group-by or join over cores | [parallel_group_by](PARTIAL.md) or [frame_join_parallel](JOIN.md) | Input, helper state and output frame |
 | Count, sum, count distinct values or find the least string per key in parallel under a memory budget | [feed_frequencies](FREQUENCIES.md) | Input frames, lane workspaces and retained winners |
 | Join many batches with one smaller frame | [join_index and join_with](JOIN.md) | The indexed frame and its table, and each output frame |

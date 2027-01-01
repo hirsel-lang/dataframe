@@ -805,3 +805,436 @@ pub fn parallel_group_by(
         },
     }
 }
+
+/// Groups per share. A share's hash table then stays near a core's cache.
+const SHARE_GROUPS: u64 = 131072
+
+const MAX_SHARES: u64 = 1024
+
+/// The positions of one partial's groups, or of the distinct values of one aggregate, listed
+/// share by share. Share `s` has `rows[ends[s] .. ends[s + 1]]`.
+type ShareList: shareable + cross {
+    rows: List[u32],
+    ends: List[u64],
+}
+
+/// `place[g]` is group `g`'s position within its share.
+type PartSplit: shareable + cross {
+    groups: ShareList,
+    place: List[u32],
+    values: Option[Shared[PartLink[ShareList]]],
+}
+
+/// What a worker does with its finished groups, such as dropping some.
+pub type FrameStep = fn(take Frame) -> Result[Frame, Fault] nowait
+
+type MergeJob: shareable + cross {
+    partials: Option[Shared[PartLink[GroupPartial]]],
+    splits: Option[Shared[PartLink[Shared[PartSplit]]]],
+    shares: u64,
+    finish: FrameStep,
+}
+
+/// A fault can hold an error that stays in its unit, so the caller repeats a failed range to get it.
+type MergeStop: cross = Full(Capacity) | Failed(u64, u64)
+
+type MergeStep[
+    A: shareable + cross,
+] = fn(Shared[MergeJob], u64, u64) -> Result[Option[Shared[PartLink[A]]], Fault] nowait
+
+type MergePiece[
+    A: shareable + cross,
+] = collections.reduce.Partial[Option[Shared[PartLink[A]]], MergeStop]
+
+const NO_KEY: u64 = 0x94d049bb133111eb
+
+/// Equal keys have equal hashes in every partial.
+fn key_hashes(p: GroupPartial) -> List[u64] {
+    let mut hashes = list.filled(p.count, 0u64)
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    for link in parts(p.keys) {
+        let b = view link.head.body
+        if family(b.dtype) == Chars {
+            for i in 0u64 .. p.count {
+                let text = match stored_at(b, i) {
+                    Some(chars) => hash_bytes(chars, 0, list.len(chars)),
+                    None => NO_KEY,
+                }
+                hashes[i] = mix_pair(hashes[i], text)
+            }
+            continue
+        }
+        let source = Values(shared.share(b), Keyed)
+        let mut lo = 0u64
+        while lo < p.count {
+            let hi = order.min(lo + BLOCK, p.count)
+            load_source(source, All(p.count), lo, hi, mut w, mut known)
+            for i in 0u64 .. hi - lo {
+                let word = if is_known(known, i) {
+                    w[i]
+                } else {
+                    NO_KEY
+                }
+                hashes[lo + i] = mix_pair(hashes[lo + i], word)
+            }
+            lo = hi
+        }
+    }
+    take hashes
+}
+
+fn split_by(shares: List[u32], count: u64) -> ShareList {
+    let mut ends: List[u64] = list.filled(count + 1, 0u64)
+    for s in shares {
+        ends[int.widen(s) + 1] += 1
+    }
+    for s in 0u64 .. count {
+        ends[s + 1] += ends[s]
+    }
+    let mut next = clone(ends)
+    let mut rows = list.filled(list.len(shares), 0u32)
+    for i in 0u64 .. list.len(shares) {
+        let s: u64 = int.widen(shares[i])
+        rows[next[s]] = int.narrow(i)
+        next[s] += 1
+    }
+    ShareList(rows: take rows, ends: take ends)
+}
+
+fn split_partial(p: GroupPartial, shares: u64) -> PartSplit {
+    let mut owners = list.filled(p.count, 0u32)
+    if shares > 1 {
+        let hashes = key_hashes(p)
+        for i in 0u64 .. p.count {
+            let (share, _) = int.mul_wide(hashes[i], shares)
+            owners[i] = int.narrow(share)
+        }
+    }
+    let groups = split_by(owners, shares)
+    let mut place = list.filled(p.count, 0u32)
+    for s in 0u64 .. shares {
+        for i in groups.ends[s] .. groups.ends[s + 1] {
+            place[int.widen(groups.rows[i])] = int.narrow(i - groups.ends[s])
+        }
+    }
+    let mut values: List[ShareList] = list.new()
+    for link in parts(p.metrics) {
+        if let UniqueValues(items, of) = view link.head.state {
+            let by = if list.is_empty(of) {
+                list.filled(items.len, 0u32)
+            } else {
+                pick_dense(owners, of, 0u32)
+            }
+            list.push(mut values, split_by(by, shares))
+        }
+    }
+    PartSplit(groups: take groups, place: take place, values: links(take values))
+}
+
+fn split_range(job: Shared[MergeJob], lo: u64, hi: u64) -> Result[PartSplits, Fault] {
+    let partials = parts(job.partials)
+    let mut out: List[Shared[PartSplit]] = list.with_capacity(hi - lo)
+    for i in lo .. hi {
+        list.push(mut out, shared.new(split_partial(partials[i].head, job.shares)))
+    }
+    Ok(links(take out))
+}
+
+type PartSplits = Option[Shared[PartLink[Shared[PartSplit]]]]
+
+fn share_rows(of: ShareList, s: u64) -> View[List[u32]] in of {
+    list.slice(of.rows, of.ends[s], of.ends[s + 1])
+}
+
+fn pick_totals(ts: List[Total], rows: View[List[u32]], mut out: List[Total], at: u64) noalloc {
+    let n = list.len(rows)
+    for i in 0u64 .. n {
+        if i + 8 < n {
+            list.prefetch(ts, int.widen(rows[i + 8]))
+        }
+        out[at + i] = ts[int.widen(rows[i])]
+    }
+}
+
+/// One aggregate of a share: every partial's states, merged by `g`.
+fn merge_states(
+    partials: List[Shared[PartLink[GroupPartial]]],
+    splits: List[Shared[PartLink[Shared[PartSplit]]]],
+    s: u64,
+    at: u64,
+    held: u64,
+    g: Groups,
+) -> Result[Reduction, Fault] {
+    let first = parts(partials[0].head.metrics)
+    let m = view first[at].head
+    match m.state {
+        Running(_) => {
+            let mut all: List[Total] = list.filled(held, total_from_i64(0, 0))
+            let mut base = 0u64
+            for i in 0u64 .. list.len(partials) {
+                let from = parts(partials[i].head.metrics)
+                if let Running(ts) = view from[at].head.state {
+                    let rows = share_rows(splits[i].head.groups, s)
+                    pick_totals(ts, rows, mut all, base)
+                    base += list.len(rows)
+                }
+            }
+            Ok(merge_totals([], all, g))
+        },
+        UniqueValues(items, _) => {
+            let mut which = 0u64
+            for k in 0u64 .. at {
+                if let UniqueValues(..) = view first[k].head.state {
+                    which += 1
+                }
+            }
+            let mut n = 0u64
+            for split in splits {
+                n += list.len(share_rows(parts(split.head.values)[which].head, s))
+            }
+            if n > MAX_ROWS {
+                return Error(LengthMismatch(n, MAX_ROWS))
+            }
+            let mut all = full_body(items.dtype, 0, empty_data(items.dtype, n))
+            let mut ids: List[u32] = list.with_capacity(n)
+            let mut base = 0u64
+            for i in 0u64 .. list.len(partials) {
+                let from = parts(partials[i].head.metrics)
+                let split = view splits[i].head
+                if let UniqueValues(more, owners) = view from[at].head.state {
+                    let values = parts(split.values)
+                    let rows = share_rows(values[which].head, s)
+                    append_plain(mut all, gather_dense(more, rows))
+                    if !g.whole {
+                        for r in rows {
+                            let owner: u64 = int.widen(owners[int.widen(r)])
+                            list.push(mut ids, g.ids[base + int.widen(split.place[owner])])
+                        }
+                    }
+                }
+                base += list.len(share_rows(split.groups, s))
+            }
+            let by = Groups(whole: g.whole, count: g.count, ids: take ids, firsts: [])
+            Ok(unique_values(shared.new(take all), All(n), by))
+        },
+        PerGroup(b) => {
+            let mut all = full_body(b.dtype, 0, empty_data(b.dtype, held))
+            for i in 0u64 .. list.len(partials) {
+                let from = parts(partials[i].head.metrics)
+                if let PerGroup(more) = view from[at].head.state {
+                    append_plain(mut all, gather_dense(more, share_rows(splits[i].head.groups, s)))
+                }
+            }
+            match m.agg {
+                Min(_)
+                    | Max(
+                        _,
+                    ) => Ok(measure(
+                    shared.new(take all),
+                    All(held),
+                    mask_all_valid(held),
+                    g,
+                    m.agg,
+                )),
+                Count(_) | CountValid(_) | CountDistinct(_) | Sum(_) | Mean(_) => {
+                    let I64s(ns) = view all.data else {
+                        return Error(BadColumn(clone(m.name)))
+                    }
+                    Ok(merge_counts([], ns, g))
+                },
+            }
+        },
+    }
+}
+
+/// The finished groups of one share.
+fn merge_share(
+    partials: List[Shared[PartLink[GroupPartial]]],
+    splits: List[Shared[PartLink[Shared[PartSplit]]]],
+    s: u64,
+) -> Result[Frame, Fault] {
+    let mut held = 0u64
+    for split in splits {
+        held += list.len(share_rows(split.head.groups, s))
+    }
+    if held > MAX_ROWS {
+        return Error(LengthMismatch(held, MAX_ROWS))
+    }
+    let first = view partials[0].head
+    let mut keys: List[Column] = list.new()
+    let mut at = 0u64
+    for link in parts(first.keys) {
+        let t = link.head.body.dtype
+        let mut all = full_body(t, 0, empty_data(t, held))
+        for i in 0u64 .. list.len(partials) {
+            let from = parts(partials[i].head.keys)
+            let rows = share_rows(splits[i].head.groups, s)
+            append_plain(mut all, gather_dense(from[at].head.body, rows))
+        }
+        list.push(mut keys, column(clone(link.head.name), take all))
+        at += 1
+    }
+    let (g, take start) = group_columns(keys, All(held))
+    let mut cols = take start
+    at = 0
+    for link in parts(first.metrics) {
+        let m = view link.head
+        let state = merge_states(partials, splits, s, at, held, g)?
+        let body = complete_measure(state, m.agg, m.dtype, g.count)?
+        list.push(mut cols, Column(name: clone(m.name), body: take body))
+        at += 1
+    }
+    frame_new(take cols)
+}
+
+type ShareFrames = Option[Shared[PartLink[FrameBatch]]]
+
+fn merge_range(job: Shared[MergeJob], lo: u64, hi: u64) -> Result[ShareFrames, Fault] {
+    let partials = parts(job.partials)
+    let splits = parts(job.splits)
+    let mut out: List[FrameBatch] = list.with_capacity(hi - lo)
+    for s in lo .. hi {
+        let kept = (job.finish)(merge_share(partials, splits, s)?)?
+        list.push(
+            mut out,
+            if kept.live.nulls == 0 {
+                frame_batch(kept)
+            } else {
+                frame_batch(frame_concat([frame_batch(kept)])?)
+            },
+        )
+    }
+    Ok(links(take out))
+}
+
+fn merge_piece[A: shareable + cross](
+    take job: Shared[MergeJob],
+    step: MergeStep[A],
+    lo: u64,
+    hi: u64,
+) -> MergePiece[A] {
+    task.check_cancel()
+    let done = settle(isolate(
+        fn() -> Result[Option[Shared[PartLink[A]]], Fault] {
+            step(job, lo, hi)
+        },
+    ))
+    match take done {
+        Ok(take state) => Ready(take state),
+        Error(take e) => if let Capacity(cap) = e {
+            Stopped(Full(cap))
+        } else {
+            Stopped(Failed(lo, hi))
+        },
+    }
+}
+
+/// Runs `step` over `0 .. n` in contiguous ranges, on this task and up to `workers - 1` others.
+fn merge_phase[A: shareable + cross](
+    tasks: Tasks,
+    workers: u64,
+    worker_bytes: u64,
+    n: u64,
+    job: Shared[MergeJob],
+    step: MergeStep[A],
+) -> Result[List[Shared[PartLink[A]]], GroupFault] {
+    let mut out: List[Shared[PartLink[A]]] = list.new()
+    let done = collections.reduce.partition(
+        n,
+        collections.reduce.Plan(block_rows: 1, max_partials: order.min(n, workers * 8), workers),
+        None,
+        scoped fn(lo: u64, hi: u64) -> MergePiece[A] {
+            merge_piece(shared.share(job), step, lo, hi)
+        },
+        scoped fn(lo: u64, hi: u64) -> Result[Task[MergePiece[A]], Capacity] {
+            match task.try_spawn_unit(
+                tasks,
+                bytes worker_bytes,
+                shared.share(job),
+                step,
+                lo,
+                hi,
+                merge_piece,
+            ) {
+                Ok(take handle) => Ok(take handle),
+                Error((cap, _)) => Error(cap),
+            }
+        },
+        fn(take handle: Task[MergePiece[A]]) -> Result[MergePiece[A], JoinError] {
+            task.join(take handle)
+        },
+        scoped fn(mut unused: Option[Shared[PartLink[A]]], take next: Option[Shared[PartLink[A]]]) {
+            for take link in parts(next) {
+                list.push(mut out, take link)
+            }
+        },
+    )
+    match take done {
+        Ok(_) => Ok(take out),
+        Error(InvalidPlan) => Error(InvalidPlan),
+        Error(Refused(cap)) => Error(Refused(cap)),
+        Error(Rejected(Full(cap))) => Error(Refused(cap)),
+        Error(Rejected(Failed(lo, hi))) => match step(job, lo, hi) {
+            Error(take e) => Error(group_error(take e)),
+            Ok(_) => fail("merge_phase: a failed range succeeded"),
+        },
+        Error(Worker(take e)) => Error(Worker(take e)),
+    }
+}
+
+/// Merges and finishes partials on up to `workers` cores, this one included. The groups are
+/// divided by key, so that each core merges its share of every partial at once, and `finish` gets
+/// the groups of one share at a time. Filter there, or keep a share's first few, and the other
+/// groups are never held together. Group order depends on the partials alone, but is first-seen
+/// order only within a share. There must be at least one partial, and all must have the same keys
+/// and aggregates. `worker_bytes` bounds each helper.
+pub fn finish_partials(
+    tasks: Tasks,
+    partials: List[GroupPartial],
+    finish: FrameStep,
+    workers: u64,
+    worker_bytes: u64,
+) -> Result[Frame, GroupFault] {
+    if workers == 0 {
+        return Error(InvalidPlan)
+    }
+    let job = settle(isolate(
+        fn() -> Result[MergeJob, Fault] {
+            if list.is_empty(partials) {
+                return Error(LengthMismatch(0, 1))
+            }
+            let mut rows = 0u64
+            let mut groups = 0u64
+            let mut all: List[GroupPartial] = list.with_capacity(list.len(partials))
+            for p in partials {
+                same_partial(partials[0], p)?
+                rows = combined_rows(rows, p.rows)?
+                groups += p.count
+                list.push(mut all, clone(p))
+            }
+            let shares = if option.is_none(partials[0].keys) {
+                1
+            } else {
+                order.min(groups / SHARE_GROUPS + 1, MAX_SHARES)
+            }
+            Ok(MergeJob(partials: links(take all), splits: None, shares, finish))
+        },
+    ))
+        ?=> |e| group_error(take e)
+    let shares = job.shares
+    let job = shared.new(take job)
+    let split = merge_phase(tasks, workers, worker_bytes, list.len(partials), job, split_range)?
+    let mut lists: List[Shared[PartSplit]] = list.with_capacity(list.len(split))
+    for link in split {
+        list.push(mut lists, shared.share(link.head))
+    }
+    let job = shared
+        .new(MergeJob(partials: clone(job.partials), splits: links(take lists), shares, finish))
+    let done = merge_phase(tasks, workers, worker_bytes, shares, job, merge_range)?
+    let mut frames: List[FrameBatch] = list.with_capacity(list.len(done))
+    for link in done {
+        list.push(mut frames, clone(link.head))
+    }
+    Ok(frame_concat(frames) ?=> |e| group_error(take e))
+}

@@ -379,3 +379,59 @@ fn over_named(fault: Fault) -> bool {
         false
     }
 }
+
+/// Catches arithmetic that skips its overflow check for operands just too wide.
+@test
+fn arithmetic_refuses_exactly_what_overflows() -> Result[(), String] {
+    for a in 0i64 .. 64 {
+        for b in 0i64 .. 64 {
+            let (p, q) = (int.I64_MAX >> (63 - a), int.I64_MAX >> (63 - b))
+            let xs: List[i64] = [p, p, -p - 1, -p - 1, 1]
+            let ys: List[i64] = [q, -q - 1, q, -q - 1, 1]
+            let f = result
+                .unwrap(frame_new([
+                result.unwrap(col_i64("x", clone(xs), None)),
+                result.unwrap(col_i64("y", clone(ys), None)),
+            ]))
+            for op in 0u64 .. 3 {
+                let (x, y) = (box.new(Col("x")), box.new(Col("y")))
+                let e = match op {
+                    0 => Add(take x, take y),
+                    1 => Sub(take x, take y),
+                    _ => Mul(take x, take y),
+                }
+                let got = frame_with(f, "v", e)
+                let mut over = false
+                for i in 0u64 .. 5 {
+                    let want = match op {
+                        0 => int.checked_add(xs[i], ys[i]),
+                        1 => int.checked_sub(xs[i], ys[i]),
+                        _ => int.checked_mul(xs[i], ys[i]),
+                    }
+                    let Some(r) = want else {
+                        over = true
+                        continue
+                    }
+                    if let Ok(answer) = view got {
+                        if cell_order(
+                            col_cell(result.unwrap(frame_column(answer, "v")), i),
+                            Signed(r),
+                        )
+                            != Equal {
+                            return Error("operation \(op) at widths \(a) and \(b)")
+                        }
+                    }
+                }
+                let refused = if let Error(SumOverflow("x")) = got {
+                    true
+                } else {
+                    false
+                }
+                if refused != over {
+                    return Error("operation \(op) at widths \(a) and \(b): overflow \(over)")
+                }
+            }
+        }
+    }
+    Ok(())
+}

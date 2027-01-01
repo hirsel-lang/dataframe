@@ -460,36 +460,99 @@ fn numbers(x: Number, lo: u64, hi: u64, mut over: List[u64]) -> (List[u64], List
             let (take mut w, take mut known) = numbers(a, lo, hi, mut over)
             let (y, other) = numbers(b, lo, hi, mut over)
             and_into(mut known, other)
-            for i in 0u64 .. hi - lo {
-                let done = match f {
-                    Real => {
-                        let (p, q) = (float.from_bits64(w[i]), float.from_bits64(y[i]))
-                        Some(word_f64(
-                            match op {
-                                Plus => p + q,
-                                Minus => p - q,
-                                Times => p * q,
-                            },
-                        ))
-                    },
-                    Unsigned64 => work(op, w[i], y[i]),
-                    Signed => match work(op, signed_of(w[i]), signed_of(y[i])) {
-                        Some(r) => Some(bits_of(r)),
-                        None => None,
-                    },
-                    Truth | Chars => None,
-                }
-                match done {
-                    Some(r) => {
-                        w[i] = r
-                    },
-                    None => if is_known(known, i) {
-                        w[i] = 0
-                        over[i / 64] = over[i / 64] | (1 << (i % 64))
-                    },
-                }
+            match f {
+                Real => work_reals(op, mut w, y),
+                Signed => if fits(op, signed_width(w), signed_width(y)) {
+                    work_narrow(op, mut w, y)
+                } else {
+                    for i in 0u64 .. hi - lo {
+                        let r = match work(op, signed_of(w[i]), signed_of(y[i])) {
+                            Some(x) => Some(bits_of(x)),
+                            None => None,
+                        }
+                        keep_work(r, i, known, mut w, mut over)
+                    }
+                },
+                Unsigned64 => for i in 0u64 .. hi - lo {
+                    keep_work(work(op, w[i], y[i]), i, known, mut w, mut over)
+                },
+                Truth | Chars => fail("numbers: no arithmetic"),
             }
             (take w, take known)
+        },
+    }
+}
+
+fn keep_work(
+    r: Option[u64],
+    i: u64,
+    known: List[u64],
+    mut w: List[u64],
+    mut over: List[u64],
+) noalloc {
+    if let Some(x) = r {
+        w[i] = x
+    } else if is_known(known, i) {
+        w[i] = 0
+        over[i / 64] = over[i / 64] | (1 << (i % 64))
+    }
+}
+
+/// Whether no two values of these widths can overflow.
+fn fits(op: Math, a: u64, b: u64) -> bool noalloc {
+    match op {
+        Plus | Minus => a < 63 && b < 63,
+        Times => a + b < 63,
+    }
+}
+
+/// `w` becomes `w op y` for signed words that cannot overflow.
+fn work_narrow(op: Math, mut w: List[u64], y: List[u64]) noalloc {
+    let n = list.len(w)
+    let mut i = 0u64
+    match op {
+        Times => while i < n {
+            w[i] = int.wrapping_mul(w[i], y[i])
+            i += 1
+        },
+        Plus => {
+            while n - i >= 4 {
+                let a: Simd[u64, 4] = list.lanes(w, i)
+                let b: Simd[u64, 4] = list.lanes(y, i)
+                list.set_lanes(mut w, i, simd.wrapping_add(a, b))
+                i += 4
+            }
+            while i < n {
+                w[i] = int.wrapping_add(w[i], y[i])
+                i += 1
+            }
+        },
+        Minus => {
+            while n - i >= 4 {
+                let a: Simd[u64, 4] = list.lanes(w, i)
+                let b: Simd[u64, 4] = list.lanes(y, i)
+                list.set_lanes(mut w, i, simd.wrapping_sub(a, b))
+                i += 4
+            }
+            while i < n {
+                w[i] = int.wrapping_sub(w[i], y[i])
+                i += 1
+            }
+        },
+    }
+}
+
+fn work_reals(op: Math, mut w: List[u64], y: List[u64]) noalloc {
+    let n = list.len(w)
+    match op {
+        Plus => for i in 0u64 .. n {
+            w[i] = word_f64(float.from_bits64(w[i]) + float.from_bits64(y[i]))
+        },
+        Minus => for i in 0u64 .. n {
+            w[i] = word_f64(float.from_bits64(w[i]) - float.from_bits64(y[i]))
+        },
+        Times => for i in 0u64 .. n {
+            w[i] = word_f64(float.from_bits64(w[i]) * float.from_bits64(y[i]))
         },
     }
 }
@@ -1574,7 +1637,7 @@ fn computed[T: plain](
     e: Expr,
     x: Number,
     absent: T,
-    value: fn(u64) -> T noalloc,
+    put: fn(List[u64], mut List[T]),
 ) -> Result[(List[T], NullMask), Fault] {
     let n = f.live.len
     let mut out: List[T] = list.with_capacity(n)
@@ -1588,9 +1651,7 @@ fn computed[T: plain](
             if over_live(over, f.live, lo) {
                 return Error(overflowed(f.cols, e))
             }
-            for w in words {
-                list.push(mut out, value(w))
-            }
+            put(words, mut out)
             list.append(mut valid, known)
         } else {
             list.fill(mut out, hi - lo, absent)
@@ -1624,14 +1685,14 @@ fn one_word(t: DType, w: u64) -> Body {
 fn worked_body(f: Frame, e: Expr, t: DType, x: Number) -> Result[Body, Fault] {
     let n = f.live.len
     if t == F64 {
-        let (take xs, take nulls) = computed(f, e, x, 0.0f64, real_of)?
+        let (take xs, take nulls) = computed(f, e, x, 0.0f64, put_reals)?
         return Ok(Body(dtype: F64, len: n, nulls: take nulls, data: F64s(take xs)))
     }
     if t == U64 {
-        let (take xs, take nulls) = computed(f, e, x, 0u64, word_u64)?
+        let (take xs, take nulls) = computed(f, e, x, 0u64, put_words)?
         return Ok(Body(dtype: U64, len: n, nulls: take nulls, data: U64s(take xs)))
     }
-    let (take xs, take nulls) = computed(f, e, x, 0i64, signed_of)?
+    let (take xs, take nulls) = computed(f, e, x, 0i64, put_signed)?
     Ok(Body(dtype: I64, len: n, nulls: take nulls, data: I64s(take xs)))
 }
 
@@ -1661,7 +1722,7 @@ fn body_of(f: Frame, e: Expr) -> Result[Shared[Body], Fault] {
         },
         Truths(take t) => {
             let x = Flagged(box.new(take t))
-            let (take xs, take nulls) = computed(f, e, x, 0u8, flag_of)?
+            let (take xs, take nulls) = computed(f, e, x, 0u8, put_flags)?
             Body(dtype: Bool, len: n, nulls: take nulls, data: Flags(take xs))
         },
         Nothing => {
@@ -1671,12 +1732,47 @@ fn body_of(f: Frame, e: Expr) -> Result[Shared[Body], Fault] {
     Ok(shared.new(take body))
 }
 
-fn flag_of(w: u64) -> u8 noalloc {
-    int.truncate(w)
+fn put_flags(w: List[u64], mut out: List[u8]) {
+    for x in w {
+        list.push(mut out, int.truncate(x))
+    }
 }
 
-fn real_of(w: u64) -> f64 noalloc {
-    float.from_bits64(w)
+fn put_words(w: List[u64], mut out: List[u64]) {
+    list.append(mut out, w)
+}
+
+fn put_signed(w: List[u64], mut out: List[i64]) {
+    let n = list.len(w)
+    let base = list.len(out)
+    list.fill(mut out, n, 0i64)
+    let mut i = 0u64
+    while n - i >= 4 {
+        let x: Simd[u64, 4] = list.lanes(w, i)
+        let y: Simd[i64, 4] = simd.cast(x)
+        list.set_lanes(mut out, base + i, y)
+        i += 4
+    }
+    while i < n {
+        out[base + i] = signed_of(w[i])
+        i += 1
+    }
+}
+
+fn put_reals(w: List[u64], mut out: List[f64]) {
+    let n = list.len(w)
+    let base = list.len(out)
+    list.fill(mut out, n, 0.0f64)
+    let mut i = 0u64
+    while n - i >= 4 {
+        let x: Simd[u64, 4] = list.lanes(w, i)
+        list.set_lanes(mut out, base + i, simd.from_bits(x))
+        i += 4
+    }
+    while i < n {
+        out[base + i] = float.from_bits64(w[i])
+        i += 1
+    }
 }
 
 /// The same rows with one more column, `name`, that holds `e`. A column keeps its type and its
