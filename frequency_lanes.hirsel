@@ -210,7 +210,7 @@ const MIN_LANE_BYTES: u64 = 16384
 
 // A table of this size still finds most groups without leaving the cache or the
 // pages its core remembers.
-const TABLE_BYTES: u64 = 33554432
+const TABLE_BYTES: u64 = 8388608
 
 /// One lane's groups. Its table may use `room` bytes, and `memory` more are free.
 /// A full table that combines its rows gets more room. Otherwise its groups go to
@@ -1008,7 +1008,8 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
 // A lane needs room beside its table for its inbox, outgoing pairs and winners.
 const LANE_SLACK_BYTES: u64 = 33554432
 
-const LANE_INBOX: u64 = 2
+// Lanes split their tables at different times. Those that wait for one take these blocks.
+const LANE_INBOX: u64 = 8
 
 type Lanes {
     entry: Client[Delivery],
