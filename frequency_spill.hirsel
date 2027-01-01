@@ -38,7 +38,8 @@ const MAX_BLOCK: u64 = 262144
 
 const MAX_SLAB: u64 = 2097152
 
-const MAX_KEPT: u64 = 8388608
+// Large pages need blocks well over 8 MB.
+const MAX_KEPT: u64 = 33554432
 
 // Ranges split further only while the top half of a hash tells them apart.
 const MIN_RANGE_SHIFT: u64 = 32
