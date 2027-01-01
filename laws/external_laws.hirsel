@@ -261,6 +261,30 @@ fn external_groups_hold_a_block_of_rows_with_many_sums(_fixtures: Dir, scratch: 
     }
 }
 
+@test
+fn external_groups_replace_a_long_least_string_by_its_neighbours(
+    _fixtures: Dir,
+    scratch: Dir,
+    tasks: Tasks,
+) {
+    let long = "a string that is too long for its row"
+    let longest = "a string that is also too long for its row, and longer"
+    let f = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("k", [1, 2, 1, 2, 1, 2], None)),
+        text_case(
+            [clone(long), "z", "a", clone(long), clone(long), clone(longest)],
+            list.filled(6, 1u8),
+            0,
+        ),
+    ]))
+    let t = frequency_input(tasks, scratch, 1048576, 1, false)
+    result.unwrap(feed_frequencies(frequency_feed(t), f, ["k"], None, [], ["s"]))
+    let got = result.unwrap(finish_frequencies(take t, 2, ByKey))
+    assert(got.top[0].rows == 3 && same_cell(got.top[0].mins[0], Chars("a")))
+    assert(got.top[1].rows == 3 && same_cell(got.top[1].mins[0], Chars(longest)))
+}
+
 fn feed_numbers(t: FrequencyTable, take numbers: List[i64]) -> Result[(), FrequencyError] {
     let f = result.unwrap(frame_new([result.unwrap(col_i64("n", take numbers, None))]))
     feed_frequencies(frequency_feed(t), f, [], Some("n"), ["n"], [])
@@ -634,7 +658,7 @@ fn external_groups_high_cardinality_tuples_match_resident(
     ) in [
         (32768u64, 1u64, 8192u64),
         (32768u64, 3u64, 8192u64),
-        (1572864u64, 4u64, 8192u64),
+        (1048576u64, 4u64, 8192u64),
         (2097152u64, 2u64, 64u64),
     ] {
         let table = frequency_input(tasks, scratch, budget, lanes, false)

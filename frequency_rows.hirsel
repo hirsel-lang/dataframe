@@ -257,15 +257,22 @@ fn same_key(s: Shape, a: RowSet, at: u64, b: RowSet, bt: u64) -> bool noalloc {
     true
 }
 
+/// How many bytes a string takes beside its row.
+fn long_length(word: u64) -> u64 noalloc {
+    let size = text_length(word)
+    if size > TEXT_INLINE {
+        size
+    } else {
+        0
+    }
+}
+
 /// The bytes of the long strings of `n` rows from word `first`.
 fn long_bytes(s: Shape, words: List[u64], first: u64, n: u64) -> u64 noalloc {
     let mut total = 0u64
     for text in s.texts {
         for i in 0u64 .. n {
-            let size = text_length(words[first + i * s.width + text.at])
-            if size > TEXT_INLINE {
-                total += size
-            }
+            total += long_length(words[first + i * s.width + text.at])
         }
     }
     total

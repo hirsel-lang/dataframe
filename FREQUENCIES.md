@@ -47,13 +47,8 @@ in 1 MiB of counters and has at most as many entries as selected rows.
 Only observed values leave the page. A null count comes from the remaining
 selected rows. Dictionary IDs are local to the page and never reach a lane.
 
-For one or two numeric fields, including the distinct field, the worker
-combines adjacent equal tuples within each block of 1,024 selected rows.
-It adds up to 32 I32 or U32 sums over the same runs, skipping missing values.
-One stored string or binary key may accompany up to two numeric fields without sums.
-The worker checks the full tuple on a hash match and copies long strings into
-the outgoing block. Other layouts use the small table described below. All paths send
-the same typed values, so lanes can combine groups across encodings and row groups.
+Every other layout is folded before it travels, as [below](#memory-and-io). All paths
+send the same typed values, so lanes can combine groups across encodings and row groups.
 
 - `summary.groups` counts all observed keys, including a null key.
   With no key columns, any nonempty input forms one group. An empty stream has zero groups.
@@ -143,11 +138,12 @@ also reserves 32 MiB for messages, outgoing pairs and its winners. The budgets e
 the input frames, blocks on their way and the returned winners.
 For high-cardinality streaming joins and sort, see [ordered runs](ORDERED.md).
 
-`feed_frequencies` first combines equal tuples in a small table that fits a core's
-cache. The tuple includes the distinct metric, so a user appearing in two frames is
-counted once per group. A full table is added to the block and starts again, so this
-removes the repeats of clustered keys and never drops a row. If 4,096 rows combine by
-less than one in eight, the next 65,536 pass through as they are. `summary.io.rows` counts records entering the
+Both feeds first fold equal tuples, including the distinct metric, 1,024 rows and one
+column at a time. Keys of one or two numbers combine only with the row before them. Other
+keys combine with a row that the outgoing block still holds, found by the last place of its
+hash among 8,192. Only new rows are written, and only the strings of rows that leave are
+copied. This removes the repeats of clustered keys and never drops a row. A user appearing in
+two frames counts once per group. `summary.io.rows` counts records entering the
 first lanes after this reduction. `summary.io.groups` counts distinct tuples including
 the distinct metric when present. `blocks` and the byte counters cover the files of both stages and
 exclude filesystem metadata and device write amplification. `splits` is the most times
