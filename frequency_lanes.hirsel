@@ -1,135 +1,6 @@
-// The top hash bits pick a partition and each lane owns a contiguous range of
-// them, so a batch does not depend on the number of lanes.
-const PARTITION_BITS: u64 = 6
-
-const PARTITIONS: u64 = 1 << PARTITION_BITS
-
-fn partition_rows(take data: Bytes, rows: List[spill.Row]) -> RunRows {
-    let mut bounds: List[u64] = list.filled(PARTITIONS + 1, 0u64)
-    for row in rows {
-        bounds[(row.hash >> (64 - PARTITION_BITS)) + 1] += 1
-    }
-    for p in 0u64 .. PARTITIONS {
-        bounds[p + 1] += bounds[p]
-    }
-    let mut next = clone(bounds)
-    let mut sorted: List[spill.Row] = list.filled(
-        list.len(rows),
-        spill.Row(hash: 0, start: 0, end: 0),
-    )
-    for row in rows {
-        let p = row.hash >> (64 - PARTITION_BITS)
-        sorted[next[p]] = row
-        next[p] += 1
-    }
-    RunRows(data: take data, rows: take sorted, bounds: take bounds)
-}
-
-// A record's value is its row count, one total per sum, and a tail. The tail
-// of a batch record is the width of the key before its distinct field. The
-// tail of a grouped record is its number of distinct values.
-//
-// A total is a state byte and a little-endian signed sum, two words wide when
-// the column is I64. The state is 0 before any valid input and 2 once a
-// one-word sum has overflowed.
-fn wide_sums(layout: RunLayout) -> List[bool] {
-    let mut out: List[bool] = []
-    for field in parts(layout.sums) {
-        list.push(mut out, field.head.dtype == I64)
-    }
-    take out
-}
-
-fn total_width(wide: bool) -> u64 noalloc {
-    if wide {
-        17
-    } else {
-        9
-    }
-}
-
-fn state_width(wide: List[bool]) -> u64 noalloc {
-    let mut n = 8u64
-    for w in wide {
-        n += total_width(w)
-    }
-    n
-}
-
-fn put_total(mut out: Bytes, wide: bool, t: Total) {
-    if wide {
-        list.push(
-            mut out,
-            if t.seen == 0 {
-                0
-            } else {
-                1
-            },
-        )
-        list.put_word_le(mut out, t.low)
-        list.put_word_le(mut out, bits_of(t.high))
-    } else {
-        list.push(
-            mut out,
-            if t.seen == 0 {
-                0
-            } else if t.high == signed_of(t.low) >> 63 {
-                1
-            } else {
-                2
-            },
-        )
-        list.put_word_le(mut out, t.low)
-    }
-}
-
-fn add_word_at(mut data: Bytes, at: u64, value: Bytes, i: u64) {
-    let n: u64 = list.word_le(data, at + i)
-    list.set_word_le(mut data, at + i, n + list.word_le::[u64](value, i))
-}
-
-fn add_state(mut data: Bytes, at: u64, value: Bytes, wide: List[bool], counted: bool) {
-    add_word_at(mut data, at, value, 0)
-    let mut i = 8u64
-    for w in wide {
-        let j = at + i
-        let a: u64 = list.word_le(data, j + 1)
-        let b: u64 = list.word_le(value, i + 1)
-        let low = int.wrapping_add(a, b)
-        list.set_word_le(mut data, j + 1, low)
-        if w {
-            let carry: u64 = if low < a {
-                1
-            } else {
-                0
-            }
-            let high = int.wrapping_add(
-                list.word_le::[u64](data, j + 9),
-                list.word_le::[u64](value, i + 9),
-            )
-            list.set_word_le(mut data, j + 9, int.wrapping_add(high, carry))
-            data[j] = data[j] | value[i]
-            i += 17
-        } else {
-            let state = order.max(data[j], value[i])
-            data[j] = if (a ^ low) & (b ^ low) & SIGN != 0 {
-                2
-            } else {
-                state
-            }
-            i += 9
-        }
-    }
-    if counted {
-        add_word_at(mut data, at, value, i)
-    }
-}
-
 type Entry: plain + cross {
     score: u64,
-    start: u64,
-    key_end: u64,
-    end: u64,
+    at: u64,
 }
 
 /// The best k groups so far. A group behind the floor is never stored.
@@ -137,7 +8,7 @@ type Ranking {
     k: u64,
     by: FrequencyOrder,
     groups: u64,
-    data: Bytes,
+    rows: RowSet,
     entries: List[Entry],
     floor: Option[Entry],
 }
@@ -145,13 +16,16 @@ type Ranking {
 type LaneAnswer: cross {
     io: spill.Stats,
     groups: u64,
-    data: Bytes,
+    rows: RowSet,
     entries: List[Entry],
 }
 
 type LaneFault: cross = Reduce(spill.Fault) | Sum(String) | Abandoned
 
-type Delivery: cross = Route(Client[Delivery]) | Records(FrequencyBatch) | Finish(u64, FrequencyOrder)
+type Delivery: cross =
+    Route(Client[Delivery])
+    | Records(FrequencyBatch)
+    | Finish(u64, FrequencyOrder)
 
 /// A lane that receives routes groups by key and distinct value together, then
 /// sends one record per pair to the lane that owns the key alone. That spreads
@@ -164,108 +38,270 @@ type LaneJob: cross {
     ready: Client[Client[Delivery]],
 }
 
-fn entry_order(a_data: Bytes, a: Entry, b_data: Bytes, b: Entry) -> Order {
+fn entry_order(s: Shape, a_rows: RowSet, a: Entry, b_rows: RowSet, b: Entry) -> Order {
     if a.score != b.score {
         return order.compare(b.score, a.score)
     }
-    list.compare_bytes(
-        list.slice(a_data, a.start, a.key_end),
-        list.slice(b_data, b.start, b.key_end),
-    )
+    key_order(s, a_rows, a.at, b_rows, b.at)
 }
 
-fn prune(mut r: Ranking) {
-    let data = view r.data
+fn prune(s: Shape, mut r: Ranking) {
+    let rows = view r.rows
     list.sort(
         mut r.entries,
         scoped fn(a: Entry, b: Entry) -> Order {
-            entry_order(data, a, data, b)
+            entry_order(s, rows, a, rows, b)
         },
     )
     list.truncate(mut r.entries, order.min(r.k, list.len(r.entries)))
-    let mut kept: Bytes = []
+    let mut kept = new_rows()
     for i in 0u64 .. list.len(r.entries) {
         let e = r.entries[i]
-        let start = list.len(kept)
-        list.append(mut kept, list.slice(r.data, e.start, e.end))
-        r.entries[i] = Entry(
-            score: e.score,
-            start: start,
-            key_end: start + e.key_end - e.start,
-            end: start + e.end - e.start,
-        )
+        let at = list.len(kept.words)
+        append_row(s, mut kept, r.rows, e.at)
+        r.entries[i] = Entry(score: e.score, at: at)
     }
-    r.data = take kept
+    r.rows = take kept
     if r.k > 0 && list.len(r.entries) == r.k {
         r.floor = Some(r.entries[r.k - 1])
     }
 }
 
-fn rank_group(
-    mut r: Ranking,
+/// Whether a sum of any of `n` groups from word `first` left 64 bits.
+fn sum_overflows(s: Shape, j: u64, words: List[u64], first: u64, n: u64) -> bool noalloc {
+    let sum = s.sums[j]
+    let mut bad = 0u64
+    if sum.wide {
+        for i in 0u64 .. n {
+            let at = first + i * s.width + sum.at
+            bad |= bits_of(signed_of(words[at]) >> 63) ^ words[at + 1]
+        }
+        return bad != 0
+    }
+    let mark = s.marks + j / SUM_MARKS
+    for i in 0u64 .. n {
+        bad |= words[first + i * s.width + mark]
+    }
+    bad & 2 << (j % SUM_MARKS * 2) != 0
+}
+
+/// Where a ranking finds scores, and the floor a group must reach.
+type Bar: plain {
+    score: u64,
+    mask: u64,
+    least: u64,
+    key: u64,
+    shift: u64,
+    most: u64,
+}
+
+fn floor_bar(s: Shape, r: Ranking) -> Bar noalloc {
+    let (score, mask) = match r.by {
+        MostRows => (s.head, COUNT_MASK),
+        MostDistinct => (s.distinct, int.U64_MAX),
+        ByKey => (s.head, 0u64),
+    }
+    let mut bar = Bar(score: score, mask: mask, least: 0, key: 0, shift: 0, most: int.U64_MAX)
+    if let Some(f) = r.floor {
+        bar.least = f.score
+        if !list.is_empty(s.keys) && !key_missing(s, 0, r.rows.words, f.at) {
+            bar.key = s.keys[0].at
+            bar.shift = if s.keys[0].text {
+                32
+            } else {
+                0
+            }
+            bar.most = r.rows.words[f.at + bar.key] >> bar.shift
+        }
+    }
+    bar
+}
+
+/// The first of groups `from .. n` that may pass the bar. A group with the least
+/// score and a later first key field is behind the floor.
+fn next_ranked(b: Bar, words: List[u64], first: u64, width: u64, from: u64, n: u64) -> u64 noalloc {
+    for i in from .. n {
+        let at = first + i * width
+        let score = words[at + b.score] & b.mask
+        if score > b.least || (score == b.least && words[at + b.key] >> b.shift <= b.most) {
+            return i
+        }
+    }
+    n
+}
+
+fn rank_groups(
+    s: Shape,
     layout: RunLayout,
-    wide: List[bool],
-    key: Bytes,
-    value: Bytes,
+    mut r: Ranking,
+    rows: RowSet,
+    first: u64,
+    n: u64,
 ) -> Result[(), LaneFault] {
-    r.groups += 1
-    let mut at = 8u64
-    for i in 0u64 .. list.len(wide) {
-        let overflow = if wide[i] {
-            signed_of(list.word_le(value, at + 1)) >> 63 != signed_of(list.word_le(value, at + 9))
-        } else {
-            value[at] == 2
+    r.groups += n
+    for j in 0u64 .. list.len(s.sums) {
+        if sum_overflows(s, j, rows.words, first, n) {
+            return Error(Sum(clone(parts(layout.sums)[j].head.name)))
         }
-        if overflow {
-            return Error(Sum(clone(parts(layout.sums)[i].head.name)))
-        }
-        at += total_width(wide[i])
     }
     if r.k == 0 {
         return Ok(())
     }
-    let score: u64 = match r.by {
-        MostRows => list.word_le(value, 0),
-        MostDistinct => list.word_le(value, at),
-        ByKey => 0,
-    }
-    if let Some(f) = r.floor {
-        if score < f.score {
-            return Ok(())
+    let mut bar = floor_bar(s, r)
+    let mut next = next_ranked(bar, rows.words, first, s.width, 0, n)
+    while next < n {
+        let at = first + next * s.width
+        let score = rows.words[at + bar.score] & bar.mask
+        let behind = match r.floor {
+            Some(f) => score == f.score && key_order(s, rows, at, r.rows, f.at) == Greater,
+            None => false,
         }
-        if score == f.score {
-            let worst = list.slice(r.data, f.start, f.key_end)
-            if list.compare_bytes(key, worst) == Greater {
-                return Ok(())
+        if !behind {
+            list.push(mut r.entries, Entry(score: score, at: list.len(r.rows.words)))
+            append_row(s, mut r.rows, rows, at)
+            let held = list.len(r.entries)
+            if held > r.k && held - r.k > order.max(r.k, 1024) {
+                prune(s, mut r)
+                bar = floor_bar(s, r)
             }
         }
-    }
-    let start = list.len(r.data)
-    list.append(mut r.data, key)
-    let key_end = list.len(r.data)
-    list.append(mut r.data, value)
-    let end = list.len(r.data)
-    list.push(mut r.entries, Entry(score: score, start: start, key_end: key_end, end: end))
-    let n = list.len(r.entries)
-    if n > r.k && n - r.k > order.max(r.k, 1024) {
-        prune(mut r)
+        next = next_ranked(bar, rows.words, first, s.width, next + 1, n)
     }
     Ok(())
 }
 
-const PAIR_CHUNK_BYTES: u64 = 1048576
+/// One lane's groups. What does not fit its table goes to sorted runs.
+type LaneTable {
+    table: GroupTable,
+    sorter: Option[spill.Sorter],
+    scratch: Dir,
+    spilling: spill.Config,
+    records: u64,
+}
 
+// A quarter of a lane's memory is for writing and merging runs.
+fn lane_sorter(c: spill.Config) -> spill.Config {
+    spill.Config(memory_bytes: c.memory_bytes / 4, scratch_bytes: c.scratch_bytes, fan_in: c.fan_in)
+}
+
+fn spill_lane(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
+    let mut sorter = match replace(mut l.sorter, None) {
+        Some(take open) => take open,
+        None => spill.open(l.scratch, l.spilling)?,
+    }
+    let mut key: Bytes = []
+    let mut value: Bytes = []
+    for g in 0u64 .. l.table.groups {
+        push_spilled(s, mut sorter, l.table.rows, g * s.width, mut key, mut value)?
+    }
+    l.sorter = Some(take sorter)
+    clear_groups(mut l.table)
+    Ok(())
+}
+
+fn feed_lane(
+    s: Shape,
+    mut l: LaneTable,
+    input: RowSet,
+    from: u64,
+    to: u64,
+) -> Result[(), spill.Fault] {
+    l.records += to - from
+    let mut at = from
+    while at < to {
+        at = reduce_rows(s, mut l.table, input, at, to)?
+        if at < to {
+            if l.table.groups == 0 {
+                return Error(RecordLimit(l.table.max_chars))
+            }
+            spill_lane(s, mut l)?
+        }
+    }
+    Ok(())
+}
+
+type Pending[A] {
+    state: A,
+    group: RowSet,
+    next: RowSet,
+    start: List[u64],
+}
+
+/// Visits every group once, in no order, in ranges of `n` from a word.
+fn drain_lane[A](
+    s: Shape,
+    take input: LaneTable,
+    take initial: A,
+    visit: scoped fn(mut A, RowSet, u64, u64) -> Result[(), LaneFault],
+) -> Result[(A, spill.Stats), LaneFault] {
+    let mut l = take input
+    let mut state = take initial
+    if option.is_none(l.sorter) {
+        visit(mut state, l.table.rows, 0, l.table.groups)?
+        return Ok((
+            take state,
+            spill.Stats(
+                rows: l.records,
+                groups: l.table.groups,
+                runs: 0,
+                passes: 0,
+                bytes_read: 0,
+                bytes_written: 0,
+                peak_scratch_bytes: 0,
+            ),
+        ))
+    }
+    spill_lane(s, mut l) ?=> |e| Reduce(take e)
+    let LaneTable(table: take table, sorter: take sorter, records, ..) = take l
+    drop(take table)
+    let mut p = Pending(state: take state, group: new_rows(), next: new_rows(), start: [0])
+    let drained = spill.drain(
+        option.unwrap(take sorter),
+        mut p,
+        scoped fn(
+            mut p: Pending[A],
+            key: Bytes,
+            value: Bytes,
+            first: bool,
+        ) -> Result[(), LaneFault] {
+            if !first {
+                read_spilled(s, mut p.next, key, value)
+                add_rows(s, mut p.group.words, p.start, p.next.words, 0, 1)
+                return Ok(())
+            }
+            if !list.is_empty(p.group.words) {
+                visit(mut p.state, p.group, 0, 1)?
+            }
+            read_spilled(s, mut p.group, key, value)
+            Ok(())
+        },
+    )
+    let mut stats = match take drained {
+        Ok(stats) => stats,
+        Error(Sort(take e)) => return Error(Reduce(take e)),
+        Error(Visit(take e)) => return Error(take e),
+    }
+    visit(mut p.state, p.group, 0, 1)?
+    stats.rows = records
+    let Pending(state: take done, ..) = take p
+    Ok((take done, stats))
+}
+
+// A lane groups pairs by key in its own cache before it sends them.
+const LOCAL_BYTES: u64 = 2097152
+
+/// Turns the pairs of a lane into groups of their keys for the lanes that own
+/// those.
 type Emitter {
     layout: RunLayout,
     owners: List[Client[Delivery]],
-    data: Bytes,
-    rows: List[spill.Row],
+    shape: Shape,
+    table: GroupTable,
+    block: RowSet,
 }
 
-fn send_pairs(mut out: Emitter) -> Result[(), LaneFault] {
-    let data = replace(mut out.data, [])
-    let rows = shared.new(partition_rows(take data, out.rows))
-    list.clear(mut out.rows)
+fn send_rows(out: Emitter, take rows: RowSet) -> Result[(), LaneFault] {
+    let rows = shared.new(partition_rows(out.shape, take rows))
     for owner in out.owners {
         let batch = FrequencyBatch(layout: clone(out.layout), rows: clone(rows))
         conn.send(owner, Records(take batch)) ?=> |_| Abandoned
@@ -273,35 +309,133 @@ fn send_pairs(mut out: Emitter) -> Result[(), LaneFault] {
     Ok(())
 }
 
-fn emit_pair(mut out: Emitter, key: Bytes, value: Bytes) -> Result[(), LaneFault] {
-    let tail = list.len(value) - 4
-    let prefix: u64 = int.widen(list.word_le::[u32](value, tail))
-    let start = list.len(out.data)
-    list.append(mut out.data, list.slice(key, 0, prefix))
-    let end = list.len(out.data)
-    list.append(mut out.data, list.slice(value, 0, tail))
-    let distinct: u64 = if key[prefix] == 0 {
+fn send_groups(mut out: Emitter) -> Result[(), LaneFault] {
+    send_rows(out, clone(out.table.rows))?
+    clear_groups(mut out.table)
+    Ok(())
+}
+
+fn group_pairs(mut out: Emitter) -> Result[(), LaneFault] {
+    let n = list.len(out.block.words) / out.shape.width
+    let mut at = 0u64
+    while at < n {
+        at = reduce_rows(out.shape, mut out.table, out.block, at, n) ?=> |e| Reduce(take e)
+        if at < n {
+            if out.table.groups == 0 {
+                let mut alone = new_rows()
+                append_row(out.shape, mut alone, out.block, at * out.shape.width)
+                send_rows(out, take alone)?
+                at += 1
+            } else {
+                send_groups(mut out)?
+            }
+        }
+    }
+    clear_rows(mut out.block)
+    Ok(())
+}
+
+fn copy_words(
+    from: List[u64],
+    at: u64,
+    from_width: u64,
+    mut out: List[u64],
+    to: u64,
+    width: u64,
+    count: u64,
+    n: u64,
+) noalloc {
+    for i in 0u64 .. n {
+        for j in 0u64 .. count {
+            out[to + i * width + j] = from[at + i * from_width + j]
+        }
+    }
+}
+
+/// Keeps the count and the key marks in the head of a pair. One with a value
+/// counts once.
+fn count_pairs(
+    from: List[u64],
+    at: u64,
+    from_width: u64,
+    missing: u64,
+    bit: u64,
+    mut out: List[u64],
+    head: u64,
+    distinct: u64,
+    width: u64,
+    keep: u64,
+    n: u64,
+) noalloc {
+    for i in 0u64 .. n {
+        let row = at + i * from_width
+        out[i * width + head] = out[i * width + head] & keep
+        out[i * width + distinct] = (from[row + missing] >> bit ^ 1) & 1
+    }
+}
+
+fn emit_pairs(
+    pairs: Shape,
+    mut out: Emitter,
+    rows: RowSet,
+    first: u64,
+    groups: u64,
+) -> Result[(), LaneFault] {
+    let fields = list.len(out.shape.keys)
+    let width = out.shape.width
+    let head = out.shape.head
+    // A string among the distinct values alone puts a hash before the pair.
+    let skip: u64 = if pairs.hashed && !out.shape.hashed {
         1
     } else {
         0
     }
-    list.put_word_le(mut out.data, distinct)
-    let hash = hash_bytes(out.data, start, end)
-    list.push(mut out.rows, spill.Row(hash: hash, start: start, end: end))
-    if list.len(out.data) >= PAIR_CHUNK_BYTES {
-        send_pairs(mut out)?
+    let marks = (1u64 << order.min(fields, HEAD_FLAGS)) - 1
+    let (missing, bit) = if fields < HEAD_FLAGS {
+        (pairs.head, COUNT_BITS + fields)
+    } else {
+        (pairs.keys[fields].mark, 0u64)
+    }
+    let mut lo = 0u64
+    while lo < groups {
+        let n = order.min(groups - lo, PROBE)
+        let at = first + lo * pairs.width
+        list.fill(mut out.block.words, n * width, 0u64)
+        copy_words(rows.words, at + skip, pairs.width, mut out.block.words, 0, width, head, n)
+        copy_words(
+            rows.words,
+            at + pairs.head,
+            pairs.width,
+            mut out.block.words,
+            head,
+            width,
+            out.shape.distinct - head,
+            n,
+        )
+        count_pairs(
+            rows.words,
+            at,
+            pairs.width,
+            missing,
+            bit,
+            mut out.block.words,
+            head,
+            out.shape.distinct,
+            width,
+            COUNT_MASK | marks << COUNT_BITS,
+            n,
+        )
+        if out.shape.hashed {
+            for i in 0u64 .. n {
+                let hash = key_hash(out.shape, fields, rows.words, at + i * pairs.width, rows.chars)
+                out.block.words[i * width] = hash
+                own_text(out.shape, mut out.block, i * width, rows.chars)
+            }
+        }
+        group_pairs(mut out)?
+        lo += n
     }
     Ok(())
-}
-
-fn settle_lane[A](
-    take done: Result[(A, spill.Stats), spill.DrainError[LaneFault]],
-) -> Result[(A, spill.Stats), LaneFault] {
-    match take done {
-        Ok(take r) => Ok(take r),
-        Error(Sort(take e)) => Error(Reduce(take e)),
-        Error(Visit(take e)) => Error(take e),
-    }
 }
 
 fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
@@ -309,12 +443,10 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
     let (take tx, take rx) = conn.new::[Delivery](2, bytes 65536) ?=> |c| Reduce(Allocation(c))
     conn.send(ready, take tx) ?=> |_| Abandoned
     drop(take ready)
-    let mut table = spill.open_reducer(scratch, config) ?=> |e| Reduce(take e)
     let first = lane * PARTITIONS / lanes
     let stop = (lane + 1) * PARTITIONS / lanes
     let mut owners: List[Client[Delivery]] = []
-    let mut layout: Option[RunLayout] = None
-    let mut wide: List[bool] = []
+    let mut opened: Option[(RunLayout, Shape, LaneTable)] = None
     let mut goal: Option[(u64, FrequencyOrder)] = None
     while let Ok(take message) = conn.receive(rx) forever {
         match take message {
@@ -323,59 +455,78 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
                 goal = Some((k, by))
             },
             Records(take batch) => {
-                if option.is_none(layout) {
-                    layout = Some(clone(batch.layout))
-                    wide = wide_sums(batch.layout)
+                if option.is_none(opened) {
+                    let shape = row_shape(batch.layout, !list.is_empty(owners))
+                    let spilling = lane_sorter(config)
+                    let room = config.memory_bytes - spilling.memory_bytes
+                    let table = open_groups(shape, room, first, stop - first) ?=> |e| Reduce(take e)
+                    opened = Some((
+                        clone(batch.layout),
+                        take shape,
+                        LaneTable(
+                            table: take table,
+                            sorter: None,
+                            scratch: clone(scratch),
+                            spilling: spilling,
+                            records: 0,
+                        ),
+                    ))
                 }
-                let tail: u64 = if option.is_none(batch.layout.distinct) {
-                    0
-                } else if list.is_empty(owners) {
-                    8
-                } else {
-                    4
+                if let Some((_, shape, mut l)) = opened {
+                    let bounds = view batch.rows.bounds
+                    feed_lane(shape, mut l, batch.rows.set, bounds[first], bounds[stop])
+                        ?=> |e| Reduce(take e)
                 }
-                let width = state_width(wide) + tail
-                let rows = list.slice(batch.rows.rows, batch.rows.bounds[first], batch.rows.bounds[stop])
-                let combine = scoped fn(mut data: Bytes, at: u64, value: Bytes) {
-                    add_state(mut data, at, value, wide, tail == 8)
-                }
-                spill.reduce(mut table, batch.rows.data, rows, width, combine) ?=> |e| Reduce(take e)
             },
         }
     }
     let Some((k, by)) = goal else {
         return Error(Abandoned)
     }
-    let shape = option.unwrap_or(take layout, RunLayout(keys: None, distinct: None, sums: None))
+    let Some((take layout, take shape, take table)) = take opened else {
+        return Ok(LaneAnswer(io: no_io(), groups: 0, rows: new_rows(), entries: []))
+    }
     if !list.is_empty(owners) {
-        let combine = scoped fn(mut data: Bytes, at: u64, value: Bytes) {
-            add_state(mut data, at, value, wide, false)
-        }
-        let out = Emitter(layout: take shape, owners: take owners, data: [], rows: [])
-        let (take out, io) = settle_lane(spill.drain_reduced(take table, take out, combine, emit_pair))?
+        let keyed = row_shape(layout, false)
+        let groups = open_groups(keyed, LOCAL_BYTES, 0, PARTITIONS) ?=> |e| Reduce(take e)
+        let out = Emitter(
+            layout: take layout,
+            owners: take owners,
+            shape: take keyed,
+            table: take groups,
+            block: new_rows(),
+        )
+        let (
+            take out,
+            io,
+        ) = drain_lane(
+            shape,
+            take table,
+            take out,
+            scoped fn(mut out: Emitter, rows: RowSet, first: u64, n: u64) -> Result[(), LaneFault] {
+                emit_pairs(shape, mut out, rows, first, n)
+            },
+        )?
         let mut out = take out
-        if !list.is_empty(out.rows) {
-            send_pairs(mut out)?
-        }
-        return Ok(LaneAnswer(io: io, groups: 0, data: [], entries: []))
+        send_groups(mut out)?
+        return Ok(LaneAnswer(io: io, groups: 0, rows: new_rows(), entries: []))
     }
-    let counted = option.is_some(shape.distinct)
-    let combine = scoped fn(mut data: Bytes, at: u64, value: Bytes) {
-        add_state(mut data, at, value, wide, counted)
-    }
-    let best = Ranking(k: k, by: by, groups: 0, data: [], entries: [], floor: None)
-    let (take best, io) = settle_lane(spill.drain_reduced(
+    let best = Ranking(k: k, by: by, groups: 0, rows: new_rows(), entries: [], floor: None)
+    let (
+        take best,
+        io,
+    ) = drain_lane(
+        shape,
         take table,
         take best,
-        combine,
-        scoped fn(mut r: Ranking, key: Bytes, value: Bytes) -> Result[(), LaneFault] {
-            rank_group(mut r, shape, wide, key, value)
+        scoped fn(mut r: Ranking, rows: RowSet, first: u64, n: u64) -> Result[(), LaneFault] {
+            rank_groups(shape, layout, mut r, rows, first, n)
         },
-    ))?
+    )?
     let mut best = take best
-    prune(mut best)
-    let Ranking(groups, data: take data, entries: take entries, ..) = take best
-    Ok(LaneAnswer(io: io, groups: groups, data: take data, entries: take entries))
+    prune(shape, mut best)
+    let Ranking(groups, rows: take rows, entries: take entries, ..) = take best
+    Ok(LaneAnswer(io: io, groups: groups, rows: take rows, entries: take entries))
 }
 
 // A lane needs room beside its table for its inbox, outgoing pairs and winners.
@@ -392,11 +543,13 @@ fn start_lanes(
     config: spill.Config,
     lanes: u64,
 ) -> Result[Lanes, FrequencyError] {
-    let _ = spill.max_reduced_bytes(config) ?=> |e| Sort(take e)
+    let _ = spill.max_record_bytes(lane_sorter(config)) ?=> |e| Sort(take e)
     let mut out = Lanes(feeds: [], tasks: [])
     for lane in 0u64 .. lanes {
-        let (take tx, take rx) = conn.new::[Client[Delivery]](1, bytes 65536)
-            ?=> |c| Frame(Capacity(c))
+        let (
+            take tx,
+            take rx,
+        ) = conn.new::[Client[Delivery]](1, bytes 65536) ?=> |c| Frame(Capacity(c))
         let job = LaneJob(
             scratch: clone(scratch),
             config: config,
@@ -436,7 +589,8 @@ fn join_lanes(take lanes: Lanes) -> Result[List[LaneAnswer], FrequencyError] {
             Ok(Error(Reduce(take e))) => Sort(take e),
             Ok(Error(Sum(take name))) => Frame(SumOverflow(take name)),
             Ok(Error(Abandoned)) => continue,
-            Error(Failed(take causes)) | Error(Cancelled(take causes)) => Frame(refused(take causes)),
+            Error(Failed(take causes))
+                | Error(Cancelled(take causes)) => Frame(refused(take causes)),
         }
         if option.is_none(failed) {
             failed = Some(take fault)

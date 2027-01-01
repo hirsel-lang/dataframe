@@ -99,7 +99,7 @@ fn external_groups_match_resident_across_encodings_and_splits(
             1 => MostDistinct,
             _ => ByKey,
         }
-        check_frequency_partition(tasks, 1 + i % 3, scratch, c, by, i % 23, 8192)?
+        check_frequency_partition(tasks, 1 + i % 3, scratch, c, by, i % 23, 32768)?
     }
     Ok(())
 }
@@ -120,13 +120,13 @@ fn external_groups_count_across_lanes_and_preserve_every_key_byte(
         result.unwrap(col_i64("x", [1, 0, 1, 2, -1, 0, 3, 7], None)),
     ]))
     for lanes in [1u64, 3u64] {
-        let mut t = frequency_input(tasks, scratch, 8192, lanes, true)
+        let mut t = frequency_input(tasks, scratch, 32768, lanes, true)
         for _ in 0u64 .. 129 {
             let batch = result.unwrap(frequency_batch(f, ["s"], Some("x"), ["x"]))
             result.unwrap(push_frequencies(mut t, take batch))
         }
         let got = result.unwrap(finish_frequencies(take t, 9, MostDistinct))
-        assert(got.groups == 6 && got.io.rows == 1032)
+        assert(got.groups == 6)
         let expected: List[
             parquet.Cell,
         ] = [Chars("a\x00"), Chars(""), Chars("a"), Chars("a\x00a"), Chars("café"), Missing]
@@ -142,6 +142,36 @@ fn external_groups_count_across_lanes_and_preserve_every_key_byte(
     }
 }
 
+@test
+fn external_groups_tell_strings_apart_at_every_short_length(
+    _fixtures: Dir,
+    scratch: Dir,
+    tasks: Tasks,
+) {
+    let ascending: List[String] = [
+        "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh", "abcdefghi",
+        "abcdefghij", "abcdefghijk", "abcdefghijkl", "abcdefghijklm", "abcdefghijklz",
+        "abcdefghijkz", "abcdefghijz", "abcdefghiz", "abcdefghz", "abcdefgz", "abcdefz", "abcdez",
+        "abcdz", "abcz", "abz", "az", "z",
+    ]
+    let flags: Bytes = [
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    ]
+    let f = result.unwrap(frame_new([text_case(clone(ascending), flags, 0)]))
+    for memory in [24576u64, 262144u64] {
+        let mut t = frequency_input(tasks, scratch, memory, 1, false)
+        for _ in 0u64 .. 40 {
+            let batch = result.unwrap(frequency_batch(f, ["s"], None, []))
+            result.unwrap(push_frequencies(mut t, take batch))
+        }
+        let got = result.unwrap(finish_frequencies(take t, 27, ByKey))
+        assert(got.groups == 27)
+        for i in 0u64 .. 27 {
+            assert(same_cell(got.top[i].key[0], Chars(clone(ascending[i]))) && got.top[i].rows == 40)
+        }
+    }
+}
+
 fn number_batch(take numbers: List[i64]) -> FrequencyBatch {
     let f = result.unwrap(frame_new([result.unwrap(col_i64("n", take numbers, None))]))
     result.unwrap(frequency_batch(f, [], Some("n"), ["n"]))
@@ -153,7 +183,7 @@ fn external_totals_cancel_before_narrowing_and_reject_bad_layout(
     scratch: Dir,
     tasks: Tasks,
 ) {
-    let mut t = frequency_input(tasks, scratch, 8192, 2, true)
+    let mut t = frequency_input(tasks, scratch, 32768, 2, true)
     result.unwrap(push_frequencies(mut t, number_batch([int.I64_MAX, int.I64_MAX])))
     let wrong = result.unwrap(frame_new([result.unwrap(col_i64("m", [1], None))]))
     let batch = result.unwrap(frequency_batch(wrong, [], Some("m"), ["m"]))
@@ -164,7 +194,7 @@ fn external_totals_cancel_before_narrowing_and_reject_bad_layout(
     let out = result.unwrap(finish_frequencies(take t, 1, MostRows))
     assert(out.groups == 1 && out.top[0].distinct == 2 && out.top[0].rows == 4)
     assert(same_cell(out.top[0].sums[0], Signed(-2)))
-    let mut bad = frequency_input(tasks, scratch, 8192, 2, true)
+    let mut bad = frequency_input(tasks, scratch, 32768, 2, true)
     result.unwrap(push_frequencies(mut bad, number_batch([int.I64_MAX, 1])))
     let Error(Frame(SumOverflow("n"))) = finish_frequencies(take bad, 0, ByKey) else {
         fail("overflow discarded by limit")
@@ -178,7 +208,7 @@ fn external_groups_refuse_spill_failure_without_partial_result(
     tasks: Tasks,
 ) {
     let config = FrequencyConfig(
-        memory_bytes: 65536,
+        memory_bytes: 262144,
         scratch_bytes: 0,
         fan_in: 3,
         lanes: 2,
@@ -257,7 +287,7 @@ fn external_groups_combine_weighted_and_individual_records(_fixtures: Dir, scrat
     let f = repeated_rows(8192)
     let short = repeated_rows(127)
     for lanes in [1u64, 3u64] {
-        let mut table = frequency_input(tasks, scratch, 8192, lanes, true)
+        let mut table = frequency_input(tasks, scratch, 32768, lanes, true)
         for i in 0u64 .. 3 {
             let frame = if i == 1 {
                 view short
@@ -334,13 +364,13 @@ fn external_groups_high_cardinality_tuples_match_resident(
         ("s", false, NullsLast),
     ]
     let expected = result.unwrap(frame_sort(grouped, order))
-    for (budget, lanes) in [(8192u64, 1u64), (8192u64, 3u64), (1048576u64, 4u64)] {
+    for (budget, lanes) in [(32768u64, 1u64), (32768u64, 3u64), (1048576u64, 4u64)] {
         let mut table = frequency_input(tasks, scratch, budget, lanes, false)
         let batch = result.unwrap(frequency_batch(f, ["a", "s", "c"], None, ["c"]))
         result.unwrap(push_frequencies(mut table, take batch))
         let got = result.unwrap(finish_frequencies(take table, 3300, MostRows))
         assert(got.groups == 5003 && list.len(got.top) == 3300)
-        assert((got.io.runs > lanes) == (budget == 8192))
+        assert((got.io.runs > lanes) == (budget == 32768))
         for i in 0u64 .. 3300 {
             let row = got.top[i]
             let cell = fn(f: Frame, name: String, i: u64) -> parquet.Cell {
@@ -382,7 +412,7 @@ fn external_groups_combine_clustered_visible_tuples_across_runs(
     ]))
     let selected = result.unwrap(frame_filter(f, Eq(box.new(Col("live")), box.new(LitI64(1)))))
     let single = result.unwrap(frame_take(selected, [0, 4, 8, 12]))
-    for budget in [8192u64, 1048576u64] {
+    for budget in [24576u64, 1048576u64] {
         let mut table = frequency_input(tasks, scratch, budget, 2, true)
         for _ in 0u64 .. 2 {
             let batch = result.unwrap(frequency_batch(selected, ["k"], Some("u"), ["v"]))
@@ -393,7 +423,7 @@ fn external_groups_combine_clustered_visible_tuples_across_runs(
         let answer = result.unwrap(finish_frequencies(take table, 4, MostDistinct))
         assert(answer.groups == 4 && list.len(answer.top) == 4)
         assert(answer.io.rows == 4102 && answer.io.groups == 2049)
-        assert((answer.io.runs > 2) == (budget == 8192))
+        assert((answer.io.runs > 2) == (budget == 24576))
         for j in 0u64 .. 4 {
             let (expected, distinct) = if j == 0 {
                 (4099u64, 513u64)

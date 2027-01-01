@@ -370,3 +370,80 @@ pub fn drain_join[A, E](
         },
     ))
 }
+
+fn pack_run_field(mut out: Bytes, b: Body, row: u64, last: bool) {
+    if !body_valid(b, row) {
+        list.push(mut out, 1)
+        return
+    }
+    list.push(mut out, 0)
+    if family(b.dtype) == Chars {
+        let Some(raw) = stored_at(b, row) else {
+            fail("invalid string position")
+        }
+        if last {
+            list.append(mut out, raw)
+        } else {
+            std.codec.encode_key(std.codec.key_bytes(), mut out, raw)
+        }
+    } else {
+        let word = order_number(b, row)
+        if b.dtype == I32 || b.dtype == U32 {
+            let flip = if b.dtype == I32 {
+                0x80000000u32
+            } else {
+                0u32
+            }
+            list.put_word_be(mut out, int.truncate::[u64, u32](word) ^ flip)
+        } else {
+            list.put_word_be(mut out, word)
+        }
+    }
+}
+
+fn read_run_field(input: Bytes, mut at: u64, dtype: DType, last: bool) -> parquet.Cell {
+    let missing = input[at] != 0
+    at += 1
+    if missing {
+        return Missing
+    }
+    if last && family(dtype) == Chars {
+        let raw = list.slice(input, at, list.len(input))
+        at = list.len(input)
+        if dtype == Text {
+            return Chars(string.from(option.unwrap(string.view_utf8(raw))))
+        }
+        return Octets(clone(raw))
+    }
+    if dtype == I32 || dtype == U32 {
+        let raw: u32 = list.word_be(input, at)
+        at += 4
+        if dtype == I32 {
+            let v: i32 = int.truncate(raw ^ 0x80000000u32)
+            return Signed(int.widen(v))
+        }
+        return Unsigned(int.widen(raw))
+    }
+    if dtype == Text {
+        return Chars(result.unwrap(std.codec.take_key_string(input, mut at)))
+    }
+    if dtype == Bytes {
+        return Octets(result.unwrap(std.codec.take_key_bytes(input, mut at)))
+    }
+    let n: u64 = list.word_be(input, at)
+    at += 8
+    match dtype {
+        I32 | I64 | Micros => Signed(signed_of(n ^ SIGN)),
+        U32 => Unsigned(n ^ SIGN),
+        U64 => Unsigned(n),
+        Bool => Flag(n != 0),
+        F32 | F64 => Real(float.from_bits64(
+            if n & SIGN == 0 {
+                n ^ int.U64_MAX
+            } else {
+                n ^ SIGN
+            },
+        )),
+        Text | Bytes => fail("expected fixed key"),
+    }
+}

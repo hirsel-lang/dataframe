@@ -41,8 +41,11 @@ let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinc
 
 ## Lanes
 
-`frequency_batch` encodes each row's keys as order-preserving bytes, hashes them and
-groups the records by the top hash bits. Run it on the workers that decode the input.
+`frequency_batch` writes each group as one fixed-width row of 64-bit words: its keys,
+its row count, then its sums. A number is one word whose unsigned order is that of its
+values. A string is two, its length and first four bytes, then its other bytes or, past
+12 bytes, where they are in a buffer beside the rows. Rows are written, hashed and split
+by the top hash bits a column at a time. Run it on the workers that decode the input.
 `frequencies` starts `lanes` worker units that each own a range of hashes. A push hands
 every lane the same immutable batch, and each lane folds only its own records. No key
 reaches two lanes, so their groups add up and their winners merge without comparing
@@ -58,10 +61,12 @@ reserve their memory when the table opens.
 
 ## Memory and I/O
 
-Each lane folds records in a [hash reducer](https://github.com/hirsel-lang/collections/tree/main/spill).
-Memory follows the number of distinct tuples. If they fit, nothing is sorted and no
-scratch is used. A lane that fills writes its groups as a sorted run and starts again,
-then merges the runs. The lanes divide `memory_bytes` and `scratch_bytes` evenly. Each
+Each lane holds its groups as the same rows, with a hash index that grows
+as groups arrive. If they fit, nothing is sorted and no scratch is used. A lane
+that fills writes its groups as a sorted run and starts again, then merges the runs in a
+[spill sorter](https://github.com/hirsel-lang/collections/tree/main/spill). Three
+quarters of a lane's memory is for its groups and a quarter for the sorter. Half of the
+first part is for strings past 12 bytes, if a key is a string. The lanes divide `memory_bytes` and `scratch_bytes` evenly. Each
 also reserves 32 MiB for messages, outgoing pairs and its winners. The budgets exclude
 the input batches, their grouping scratch and the returned winners. Bound the number of
 in-flight batches as well as their size.
@@ -111,7 +116,7 @@ model, URLs with common prefixes and nearly unique ID pairs with two sums.
 
 Each iteration reports nanoseconds for the whole query and its three stages.
 The last argument is the number of lanes. `prepare` includes local grouping and
-encoding, `push` any wait for a full lane, and `finish` the remaining grouping,
+writing rows, `push` any wait for a full lane, and `finish` the remaining grouping,
 merging and selection. `visible`, `records` and `tuples` show the input, lane and
 distinct tuple counts.
 Formatting and output comparison follow the timer. Repeat with a larger workspace

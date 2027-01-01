@@ -124,12 +124,60 @@ fn put_known(m: NullMask, rows: View[List[u32]], mut known: List[u64]) {
     }
 }
 
+fn read_codes(codes: Codes, rows: Rows, lo: u64, hi: u64, mut out: List[u32]) noalloc {
+    match rows {
+        All(_) => match codes {
+            Codes8(xs) => for i in 0u64 .. hi - lo {
+                let c: u32 = int.widen(xs[lo + i])
+                out[i] = if c == 0xff {
+                    NONE
+                } else {
+                    c
+                }
+            },
+            Codes16(xs) => for i in 0u64 .. hi - lo {
+                let c: u32 = int.widen(xs[lo + i])
+                out[i] = if c == 0xffff {
+                    NONE
+                } else {
+                    c
+                }
+            },
+            Codes32(xs) => for i in 0u64 .. hi - lo {
+                out[i] = xs[lo + i]
+            },
+        },
+        Listed(rs) => match codes {
+            Codes8(xs) => for i in 0u64 .. hi - lo {
+                let c: u32 = int.widen(xs[int.widen(rs[lo + i])])
+                out[i] = if c == 0xff {
+                    NONE
+                } else {
+                    c
+                }
+            },
+            Codes16(xs) => for i in 0u64 .. hi - lo {
+                let c: u32 = int.widen(xs[int.widen(rs[lo + i])])
+                out[i] = if c == 0xffff {
+                    NONE
+                } else {
+                    c
+                }
+            },
+            Codes32(xs) => for i in 0u64 .. hi - lo {
+                out[i] = xs[int.widen(rs[lo + i])]
+            },
+        },
+    }
+}
+
 /// For each visited row in `lo .. hi`, its row in the dictionary or the run values.
 fn inner_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
     let mut at: List[u32] = list.with_capacity(hi - lo)
     match b.data {
-        Coded(codes, _) => for i in lo .. hi {
-            list.push(mut at, code_at(codes, row_at(rows, i)))
+        Coded(codes, _) => {
+            list.fill(mut at, hi - lo, NONE)
+            read_codes(codes, rows, lo, hi, mut at)
         },
         Runs(ends, _) => {
             let mut run = 0u64
@@ -227,6 +275,37 @@ type Equality: key = Exact | Keyed
 
 type Source = Values(Shared[Body], Equality) | Pairs(List[u32], List[u32], u64)
 
+/// A word for each pair, which means nothing where either is `NONE`.
+fn put_pairs(
+    firsts: List[u32],
+    seconds: List[u32],
+    count: u64,
+    lo: u64,
+    hi: u64,
+    mut w: List[u64],
+    mut known: List[u64],
+) noalloc {
+    for i in 0u64 .. hi - lo {
+        let a: u64 = int.widen(firsts[lo + i])
+        let b: u64 = int.widen(seconds[lo + i])
+        w[i] = int.wrapping_add(int.wrapping_mul(a, count), b)
+    }
+    for i in 0u64 .. word_count(hi - lo) {
+        let at = lo + i * 64
+        if at + 64 <= hi {
+            known[i] = ~(code_bits32(firsts, at, NONE) | code_bits32(seconds, at, NONE))
+            continue
+        }
+        let mut bits = 0u64
+        for k in 0u64 .. hi - at {
+            if firsts[at + k] != NONE && seconds[at + k] != NONE {
+                bits |= 1 << k
+            }
+        }
+        known[i] = bits
+    }
+}
+
 fn load_source(src: Source, rows: Rows, lo: u64, hi: u64, mut w: List[u64], mut known: List[u64]) {
     match src {
         Values(b, eq) => {
@@ -239,20 +318,9 @@ fn load_source(src: Source, rows: Rows, lo: u64, hi: u64, mut w: List[u64], mut 
         Pairs(firsts, seconds, count) => {
             list.clear(mut w)
             list.clear(mut known)
-            let mut bits = 0u64
-            for i in lo .. hi {
-                let (a, b) = (firsts[i], seconds[i])
-                if a != NONE && b != NONE {
-                    bits |= 1 << ((i - lo) % 64)
-                    list.push(mut w, int.widen(a) * count + int.widen(b))
-                } else {
-                    list.push(mut w, 0u64)
-                }
-                if (i - lo) % 64 == 63 || i + 1 == hi {
-                    list.push(mut known, bits)
-                    bits = 0
-                }
-            }
+            list.fill(mut w, hi - lo, 0u64)
+            list.fill(mut known, word_count(hi - lo), 0u64)
+            put_pairs(firsts, seconds, count, lo, hi, mut w, mut known)
         },
     }
 }
@@ -773,129 +841,74 @@ fn factorize(b: Shared[Body], rows: Rows, eq: Equality, group_nulls: bool) -> Ke
     }
 }
 
-/// Coded columns are the common low-cardinality path.  Decode each code in the
-/// consumer loop instead of materializing a BLOCK-sized `inner_rows` buffer.
-/// The generic path below remains for run tables, where run locality is needed
-/// to avoid rescanning the end markers.
-fn through_coded_entries(
-    codes: Codes,
-    rows: Rows,
-    take entries: Keys,
+/// Numbers each entry the first time a row has it. Returns the new count.
+fn rename_entries(
+    inner: List[u32],
+    entries: List[u32],
+    null_id: u32,
     group_nulls: bool,
-) -> Keys {
-    let n = row_total(rows)
-    let mut renamed: List[u32] = list.filled(entries.index.count, NONE)
-    let mut null_id = NONE
-    let mut count = 0u32
-    let mut ids: List[u32] = list.with_capacity(n)
-    let mut firsts: List[u32] = list.new()
-    let mut lo = 0u64
-    while lo < n {
-        let hi = order.min(lo + BLOCK, n)
-        for i in 0u64 .. hi - lo {
-            let r = code_at(codes, row_at(rows, lo + i))
-            let entry = if r == NONE {
-                NONE
-            } else {
-                entries.ids[int.widen(r)]
+    mut renamed: List[u32],
+    mut ids: List[u32],
+    mut firsts: List[u32],
+    lo: u64,
+    n: u64,
+    before: u64,
+) -> u64 noalloc {
+    // The last entry stands for null.
+    let null = list.len(renamed) - 1
+    let mut count = before
+    for i in 0u64 .. n {
+        let r = inner[i]
+        let mut entry = null
+        if r != NONE {
+            let found = entries[int.widen(r)]
+            if found != NONE && found != null_id {
+                entry = int.widen(found)
             }
-            let null = entry == NONE || entry == entries.index.null_id
-            if null && !group_nulls {
-                list.push(mut ids, NONE)
-                continue
-            }
-            let mut id = if null {
-                null_id
-            } else {
-                renamed[int.widen(entry)]
-            }
-            if id == NONE {
-                id = count
-                count += 1
-                list.push(mut firsts, int.narrow(lo + i))
-                if null {
-                    null_id = id
-                } else {
-                    renamed[int.widen(entry)] = id
-                }
-            }
-            list.push(mut ids, id)
         }
-        lo = hi
+        let mut id = renamed[entry]
+        if id == NONE && (group_nulls || entry != null) {
+            id = int.truncate(count)
+            renamed[entry] = id
+            firsts[count] = int.truncate(lo + i)
+            count += 1
+        }
+        ids[lo + i] = id
     }
-    let Keys(index: take inner, ..) = take entries
-    Keys(
-        index: Index(
-            table: Inner(shared.new(take inner), take renamed),
-            count: int.widen(count),
-            null_id,
-        ),
-        ids: take ids,
-        firsts: take firsts,
-    )
+    count
 }
 
 fn through_entries(b: Body, rows: Rows, take entries: Keys, group_nulls: bool) -> Keys {
-    match b.data {
-        Coded(codes, _) => return through_coded_entries(codes, rows, take entries, group_nulls),
-        Runs(..) => {},
-        Flags(..)
-            | I32s(..)
-            | I64s(..)
-            | U32s(..)
-            | U64s(..)
-            | F32s(..)
-            | F64s(..)
-            | Vars(..) => fail("through_entries: a plain column"),
-    }
     let n = row_total(rows)
-    let mut renamed: List[u32] = list.filled(entries.index.count, NONE)
-    let mut null_id = NONE
-    let mut count = 0u32
-    let mut ids: List[u32] = list.with_capacity(n)
-    let mut firsts: List[u32] = list.new()
+    let known = entries.index.count
+    let mut renamed: List[u32] = list.filled(known + 1, NONE)
+    let mut ids: List[u32] = list.filled(n, NONE)
+    let mut firsts: List[u32] = list.filled(order.min(n, known + 1), 0u32)
+    let mut count = 0u64
     let mut lo = 0u64
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
         let inner = inner_rows(b, rows, lo, hi)
-        for i in 0u64 .. hi - lo {
-            let r = inner[i]
-            let entry = if r == NONE {
-                NONE
-            } else {
-                entries.ids[int.widen(r)]
-            }
-            let null = entry == NONE || entry == entries.index.null_id
-            if null && !group_nulls {
-                list.push(mut ids, NONE)
-                continue
-            }
-            let mut id = if null {
-                null_id
-            } else {
-                renamed[int.widen(entry)]
-            }
-            if id == NONE {
-                id = count
-                count += 1
-                list.push(mut firsts, int.narrow(lo + i))
-                if null {
-                    null_id = id
-                } else {
-                    renamed[int.widen(entry)] = id
-                }
-            }
-            list.push(mut ids, id)
-        }
+        count = rename_entries(
+            inner,
+            entries.ids,
+            entries.index.null_id,
+            group_nulls,
+            mut renamed,
+            mut ids,
+            mut firsts,
+            lo,
+            hi - lo,
+            count,
+        )
         lo = hi
     }
+    list.truncate(mut firsts, count)
+    let null_id = renamed[known]
+    list.truncate(mut renamed, known)
     let Keys(index: take inner, ..) = take entries
     Keys(
-        index: Index(
-            table: Inner(shared.new(take inner), take renamed),
-            count: int.widen(count),
-            null_id,
-        ),
+        index: Index(table: Inner(shared.new(take inner), take renamed), count: count, null_id),
         ids: take ids,
         firsts: take firsts,
     )
@@ -903,6 +916,93 @@ fn through_entries(b: Body, rows: Rows, take entries: Keys, group_nulls: bool) -
 
 fn factorize_words(src: Source, rows: Rows, group_nulls: bool) -> Keys {
     index_words(src, rows, group_nulls, direct_table(src, rows))
+}
+
+/// Numbers each new word of a block from `before`, and null when it groups.
+/// Returns the new count and the id of null.
+fn number_direct(
+    w: List[u64],
+    known: List[u64],
+    all: bool,
+    group_nulls: bool,
+    null_before: u32,
+    low: u64,
+    mut by_value: List[u32],
+    mut ids: List[u32],
+    mut firsts: List[u32],
+    lo: u64,
+    before: u64,
+) -> (u64, u32) noalloc {
+    let mut count = before
+    let mut null_id = null_before
+    for i in 0u64 .. list.len(w) {
+        if !all && !is_known(known, i) {
+            if group_nulls {
+                if null_id == NONE {
+                    null_id = int.truncate(count)
+                    firsts[count] = int.truncate(lo + i)
+                    count += 1
+                }
+                ids[lo + i] = null_id
+            }
+            continue
+        }
+        let at = w[i] - low
+        let mut id = by_value[at]
+        if id == NONE {
+            id = int.truncate(count)
+            by_value[at] = id
+            firsts[count] = int.truncate(lo + i)
+            count += 1
+        }
+        ids[lo + i] = id
+    }
+    (count, null_id)
+}
+
+/// `number_direct` for a hash table with room for the whole block.
+fn number_hashed(
+    w: List[u64],
+    known: List[u64],
+    all: bool,
+    group_nulls: bool,
+    null_before: u32,
+    mut slots: List[Slot],
+    mut ids: List[u32],
+    mut firsts: List[u32],
+    lo: u64,
+    before: u64,
+) -> (u64, u32) noalloc {
+    let mask = list.len(slots) - 1
+    let mut count = before
+    let mut null_id = null_before
+    for i in 0u64 .. list.len(w) {
+        if !all && !is_known(known, i) {
+            if group_nulls {
+                if null_id == NONE {
+                    null_id = int.truncate(count)
+                    firsts[count] = int.truncate(lo + i)
+                    count += 1
+                }
+                ids[lo + i] = null_id
+            }
+            continue
+        }
+        let word = w[i]
+        let mut at = mix(word) & mask
+        while slots[at].id != NONE && slots[at].word != word {
+            at = (at + 1) & mask
+        }
+        let mut id = slots[at].id
+        if id == NONE {
+            id = int.truncate(count)
+            slots[at] = Slot(word, id)
+            firsts[count] = int.truncate(lo + i)
+            count += 1
+        }
+        ids[lo + i] = id
+    }
+    (count, null_id)
 }
 
 fn index_words(src: Source, rows: Rows, group_nulls: bool, take direct: Option[Table]) -> Keys {
@@ -928,23 +1028,26 @@ fn index_words(src: Source, rows: Rows, group_nulls: bool, take direct: Option[T
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
         load_source(src, rows, lo, hi, mut w, mut known)
-        match table {
-            Direct(low, mut by_value) => for i in 0u64 .. hi - lo {
-                if !is_known(known, i) {
-                    list.push(mut ids, null_row(group_nulls, lo + i, mut null_id, mut firsts))
-                    continue
-                }
-                let at = w[i] - low
-                let mut id = by_value[at]
-                if id == NONE {
-                    id = int.narrow(list.len(firsts))
-                    by_value[at] = id
-                    list.push(mut firsts, int.narrow(lo + i))
-                }
-                list.push(mut ids, id)
-            },
+        let fresh = list.len(firsts)
+        list.fill(mut firsts, hi - lo, 0u32)
+        list.fill(mut ids, hi - lo, NONE)
+        let all = all_known(known, hi - lo)
+        let (count, null) = match table {
+            Direct(low, mut by_value) => number_direct(
+                w,
+                known,
+                all,
+                group_nulls,
+                null_id,
+                low,
+                mut by_value,
+                mut ids,
+                mut firsts,
+                lo,
+                fresh,
+            ),
             Hashed(mut slots) => {
-                while (list.len(firsts) + (hi - lo)) * 2 > list.len(slots) {
+                while (fresh + (hi - lo)) * 2 > list.len(slots) {
                     slots = grown(slots)
                 }
                 let mask = list.len(slots) - 1
@@ -953,27 +1056,23 @@ fn index_words(src: Source, rows: Rows, group_nulls: bool, take direct: Option[T
                         list.prefetch(slots, mix(x) & mask)
                     }
                 }
-                for i in 0u64 .. hi - lo {
-                    if !is_known(known, i) {
-                        list.push(mut ids, null_row(group_nulls, lo + i, mut null_id, mut firsts))
-                        continue
-                    }
-                    let word = w[i]
-                    let mut at = mix(word) & mask
-                    while slots[at].id != NONE && slots[at].word != word {
-                        at = (at + 1) & mask
-                    }
-                    let mut id = slots[at].id
-                    if id == NONE {
-                        id = int.narrow(list.len(firsts))
-                        slots[at] = Slot(word, id)
-                        list.push(mut firsts, int.narrow(lo + i))
-                    }
-                    list.push(mut ids, id)
-                }
+                number_hashed(
+                    w,
+                    known,
+                    all,
+                    group_nulls,
+                    null_id,
+                    mut slots,
+                    mut ids,
+                    mut firsts,
+                    lo,
+                    fresh,
+                )
             },
             Strings(..) | Inner(..) => fail("index_words: wrong table"),
         }
+        list.truncate(mut firsts, count)
+        null_id = null
         lo = hi
     }
     Keys(

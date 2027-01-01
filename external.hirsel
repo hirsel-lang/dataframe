@@ -43,10 +43,9 @@ pub opaque type FrequencyBatch: shareable + cross {
     rows: Shared[RunRows],
 }
 
-/// Records grouped by partition. Partition p holds rows[bounds[p] .. bounds[p + 1]].
+/// Rows by partition. Partition p holds rows bounds[p] .. bounds[p + 1].
 type RunRows: shareable + cross {
-    data: Bytes,
-    rows: List[spill.Row],
+    set: RowSet,
     bounds: List[u64],
 }
 
@@ -87,12 +86,7 @@ pub fn frequencies(
             conn.send(feed, Route(conn.client(owner))) ?=> |_| Sort(Poisoned)
         }
     }
-    Ok(FrequencyTable(
-        layout: None,
-        distinct,
-        intake: Some(take intake),
-        owners: Some(take owners),
-    ))
+    Ok(FrequencyTable(layout: None, distinct, intake: Some(take intake), owners: Some(take owners)))
 }
 
 fn run_field(c: Column) -> RunField {
@@ -118,62 +112,214 @@ fn run_fields(
     Ok(links(take fields))
 }
 
-/// One block of a fixed-width column. Words of a key are in sort order.
-type Block {
+/// The words of each string of a dictionary, and its hash.
+type TextEntries {
+    first: List[u64],
+    second: List[u64],
+    hash: List[u64],
+}
+
+fn text_entries(b: Body) -> TextEntries {
+    let Vars(offsets, chars) = view b.data else {
+        fail("text_entries: not a plain string column")
+    }
+    let mut out = TextEntries(
+        first: list.with_capacity(b.len),
+        second: list.with_capacity(b.len),
+        hash: list.with_capacity(b.len),
+    )
+    for i in 0u64 .. b.len {
+        let (first, short) = text_words(chars, offsets[i], offsets[i + 1])
+        let second = if text_length(first) > TEXT_INLINE {
+            offsets[i]
+        } else {
+            short
+        }
+        list.push(mut out.first, first)
+        list.push(mut out.second, second)
+        list.push(mut out.hash, text_hash(first, second, chars))
+    }
+    take out
+}
+
+/// One key column, ready to fill rows.
+type KeySource {
+    plain: Shared[Body],
+    entries: Option[TextEntries],
     words: List[u64],
     known: List[u64],
 }
 
-fn load_block(b: Body, rows: Rows, lo: u64, hi: u64, mut block: Block) {
-    load(b, rows, lo, hi, mut block.words, mut block.known)
-}
-
-fn block_valid(block: Block, i: u64) -> bool noalloc {
-    block.known[i / 64] >> (i % 64) & 1 != 0
-}
-
-fn pack_word(mut out: Bytes, dtype: DType, block: Block, i: u64) {
-    if !block_valid(block, i) {
-        list.push(mut out, 1)
-        return
+fn key_source(b: Shared[Body], rows: u64) -> KeySource {
+    let (take plain, inside) = match b.data {
+        Coded(_, inner) | Runs(_, inner) => (shared.share(inner), true),
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => (shared.share(b), false),
     }
-    list.push(mut out, 0)
-    let word = block.words[i]
-    if dtype == I32 {
-        list.put_word_be(mut out, int.truncate::[u64, u32](word) ^ 0x80000000u32)
-    } else if dtype == U32 {
-        list.put_word_be(mut out, int.truncate::[u64, u32](word))
+    let entries = if family(b.dtype) == Chars && inside && plain.len <= rows {
+        Some(text_entries(plain))
     } else {
-        list.put_word_be(mut out, word)
+        None
+    }
+    KeySource(plain: take plain, entries: take entries, words: [], known: [])
+}
+
+fn put_all(mut out: List[u64], at: u64, width: u64, word: u64, n: u64) noalloc {
+    for i in 0u64 .. n {
+        out[at + i * width] = word
     }
 }
 
-fn pack_run_field(mut out: Bytes, b: Body, row: u64, last: bool) {
-    if !body_valid(b, row) {
-        list.push(mut out, 1)
-        return
+fn put_column(mut out: List[u64], at: u64, width: u64, words: List[u64], n: u64) noalloc {
+    for i in 0u64 .. n {
+        out[at + i * width] = words[i]
     }
-    list.push(mut out, 0)
-    if family(b.dtype) == Chars {
-        let Some(raw) = stored_at(b, row) else {
-            fail("invalid string position")
-        }
-        if last {
-            list.append(mut out, raw)
-        } else {
-            std.codec.encode_key(std.codec.key_bytes(), mut out, raw)
-        }
-    } else {
-        let word = order_number(b, row)
-        if b.dtype == I32 || b.dtype == U32 {
-            let flip = if b.dtype == I32 {
-                0x80000000u32
-            } else {
-                0u32
+}
+
+fn put_weights(
+    mut out: List[u64],
+    at: u64,
+    width: u64,
+    weights: List[i64],
+    lo: u64,
+    hi: u64,
+) noalloc {
+    for i in 0u64 .. hi - lo {
+        out[at + i * width] = bits_of(weights[lo + i])
+    }
+}
+
+fn fill_words(
+    s: Shape,
+    f: u64,
+    b: Body,
+    mut source: KeySource,
+    rows: Rows,
+    lo: u64,
+    hi: u64,
+    mut out: RowSet,
+    mut hashes: List[u64],
+) {
+    let n = hi - lo
+    let first = lo * s.width
+    load(b, rows, lo, hi, mut source.words, mut source.known)
+    order_words(family(b.dtype), mut source.words)
+    if !all_known(source.known, n) {
+        for i in 0u64 .. n {
+            if !is_known(source.known, i) {
+                source.words[i] = NULL_WORD
+                mark_missing(s, f, mut out.words, first + i * s.width)
             }
-            list.put_word_be(mut out, int.truncate::[u64, u32](word) ^ flip)
+        }
+    }
+    put_column(mut out.words, first + s.keys[f].at, s.width, source.words, n)
+    if s.hashed {
+        mix_column(source.words, 0, 1, n, mut hashes)
+    }
+}
+
+fn fill_text(
+    s: Shape,
+    f: u64,
+    b: Body,
+    source: KeySource,
+    rows: Rows,
+    lo: u64,
+    hi: u64,
+    mut out: RowSet,
+    mut hashes: List[u64],
+) {
+    let key = s.keys[f]
+    let Vars(offsets, chars) = view source.plain.data else {
+        fail("fill_text: not a string column")
+    }
+    let inner = match b.data {
+        Coded(..) | Runs(..) => inner_rows(b, rows, lo, hi),
+        Flags(..) | I32s(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..) => {
+            let mut at: List[u32] = list.with_capacity(hi - lo)
+            for i in lo .. hi {
+                list.push(mut at, int.narrow(row_at(rows, i)))
+            }
+            take at
+        },
+    }
+    for i in 0u64 .. hi - lo {
+        let row: u64 = int.widen(inner[i])
+        let at = (lo + i) * s.width
+        if inner[i] == NONE || !mask_is_valid(source.plain.nulls, row) {
+            mark_missing(s, f, mut out.words, at)
+            out.words[at + key.at + 1] = 1
+            hashes[i] = mix_pair(mix_pair(0, 1), hashes[i])
+            continue
+        }
+        let start = offsets[row]
+        let (first, second, hash) = if let Some(known) = source.entries {
+            (known.first[row], known.second[row], known.hash[row])
         } else {
-            list.put_word_be(mut out, word)
+            let (first, short) = text_words(chars, start, offsets[row + 1])
+            let second = if text_length(first) > TEXT_INLINE {
+                start
+            } else {
+                short
+            }
+            (first, second, text_hash(first, second, chars))
+        }
+        let n = text_length(first)
+        out.words[at + key.at] = first
+        out.words[at + key.at + 1] = if n > TEXT_INLINE {
+            list.len(out.chars)
+        } else {
+            second
+        }
+        if n > TEXT_INLINE {
+            list.append(mut out.chars, list.slice(chars, start, start + n))
+        }
+        hashes[i] = mix_pair(hash, hashes[i])
+    }
+}
+
+/// The sums of single rows.
+fn put_values(
+    s: Shape,
+    j: u64,
+    words: List[u64],
+    known: List[u64],
+    mut out: List[u64],
+    lo: u64,
+) noalloc {
+    let sum = s.sums[j]
+    let mark = s.marks + j / SUM_MARKS
+    for i in 0u64 .. list.len(words) {
+        if is_known(known, i) {
+            let at = (lo + i) * s.width
+            out[at + sum.at] = words[i]
+            if sum.wide {
+                out[at + sum.at + 1] = bits_of(signed_of(words[i]) >> 63)
+            }
+            out[at + mark] = out[at + mark] | 1 << (j % SUM_MARKS * 2)
+        }
+    }
+}
+
+/// The sums of groups of rows. Those of 32-bit values fit one word.
+fn put_totals(s: Shape, j: u64, totals: List[Total], mut out: List[u64], lo: u64, hi: u64) noalloc {
+    let sum = s.sums[j]
+    let mark = s.marks + j / SUM_MARKS
+    for i in lo .. hi {
+        let total = totals[i]
+        if total.seen != 0 {
+            let at = i * s.width
+            out[at + sum.at] = total.low
+            if sum.wide {
+                out[at + sum.at + 1] = bits_of(total.high)
+            }
+            out[at + mark] = out[at + mark] | 1 << (j % SUM_MARKS * 2)
         }
     }
 }
@@ -238,8 +384,8 @@ fn local_groups(
     Some(LocalGroups(reps: take reps, weights: take weights, sums: take sums))
 }
 
-/// Encode only visible rows. Each result owns its buffers and can be
-/// prepared on a worker.
+/// Group only visible rows. Each result owns its buffers and can be prepared on
+/// a worker.
 pub fn frequency_batch(
     f: Frame,
     keys: List[String],
@@ -274,82 +420,57 @@ pub fn frequency_batch(
             }
             let n = row_total(picked)
             let layout = RunLayout(keys: take fields, distinct: take suffix, sums: take totals)
-            let wide = wide_sums(layout)
+            let s = row_shape(layout, true)
             if let Some(i) = extra {
                 list.push(mut columns, i)
             }
-            let mut out: Bytes = list.with_capacity(
-                n * (list.len(columns) * 9 + 4 + state_width(wide)),
-            )
-            let mut records: List[spill.Row] = list.with_capacity(n)
-            let mut keyed: List[Block] = []
-            for _ in columns {
-                list.push(mut keyed, Block(words: [], known: []))
+            let mut sources: List[KeySource] = []
+            for i in columns {
+                list.push(mut sources, key_source(f.cols[i].body, n))
             }
-            let mut summed: List[Block] = []
-            for _ in measures {
-                list.push(mut summed, Block(words: [], known: []))
-            }
-            let final_column = list.len(columns)
+            let mut out = new_rows()
+            list.fill(mut out.words, n * s.width, 0u64)
+            let mut hashes: List[u64] = list.filled(BLOCK, 0u64)
+            let mut words: List[u64] = list.with_capacity(BLOCK)
+            let mut known: List[u64] = list.with_capacity(BLOCK / 64)
             let mut lo = 0u64
             while lo < n {
                 let hi = order.min(lo + BLOCK, n)
+                let first = lo * s.width
+                match local {
+                    None => put_all(mut out.words, first + s.head, s.width, 1, hi - lo),
+                    Some(chunk) => {
+                        put_weights(mut out.words, first + s.head, s.width, chunk.weights, lo, hi)
+                    },
+                }
+                if s.hashed {
+                    put_all(mut hashes, 0, 1, 0, hi - lo)
+                }
                 for j in 0u64 .. list.len(columns) {
                     let b = view f.cols[columns[j]].body
-                    if family(b.dtype) != Chars {
-                        load_block(b, picked, lo, hi, mut keyed[j])
-                        order_words(family(b.dtype), mut keyed[j].words)
+                    if s.keys[j].text {
+                        fill_text(s, j, b, sources[j], picked, lo, hi, mut out, mut hashes)
+                    } else {
+                        fill_words(s, j, b, mut sources[j], picked, lo, hi, mut out, mut hashes)
                     }
+                }
+                if s.hashed {
+                    put_column(mut out.words, first, s.width, hashes, hi - lo)
                 }
                 for j in 0u64 .. list.len(measures) {
-                    load_block(f.cols[measures[j]].body, picked, lo, hi, mut summed[j])
-                }
-                for i in lo .. hi {
-                    let start = list.len(out)
-                    let mut prefix = 0u64
-                    for j in 0u64 .. list.len(columns) {
-                        if j + 1 == final_column {
-                            prefix = list.len(out) - start
-                        }
-                        let b = view f.cols[columns[j]].body
-                        if family(b.dtype) == Chars {
-                            pack_run_field(mut out, b, row_at(picked, i), j + 1 == final_column)
-                        } else {
-                            pack_word(mut out, b.dtype, keyed[j], i - lo)
-                        }
-                    }
-                    let end = list.len(out)
-                    let hash = hash_bytes(out, start, end)
-                    list.push(mut records, spill.Row(hash: hash, start: start, end: end))
-                    list.put_word_le(
-                        mut out,
-                        match local {
-                            None => 1u64,
-                            Some(chunk) => int.narrow::[i64, u64](chunk.weights[i]),
+                    match local {
+                        None => {
+                            let b = view f.cols[measures[j]].body
+                            load(b, picked, lo, hi, mut words, mut known)
+                            put_values(s, j, words, known, mut out.words, lo)
                         },
-                    )
-                    for j in 0u64 .. list.len(measures) {
-                        let total = match local {
-                            None => if block_valid(summed[j], i - lo) {
-                                total_from_i64(signed_of(summed[j].words[i - lo]), 1)
-                            } else {
-                                total_from_i64(0, 0)
-                            },
-                            Some(chunk) => chunk.sums[j][i],
-                        }
-                        put_total(mut out, wide[j], total)
-                    }
-                    if option.is_some(extra) {
-                        // A lane rejects keys longer than u32 before it reads this.
-                        list.put_word_le(mut out, int.truncate::[u64, u32](prefix))
+                        Some(chunk) => put_totals(s, j, chunk.sums[j], mut out.words, lo, hi),
                     }
                 }
                 lo = hi
             }
-            Ok(FrequencyBatch(
-                layout: take layout,
-                rows: shared.new(partition_rows(take out, records)),
-            ))
+            let found = partition_rows(s, take out)
+            Ok(FrequencyBatch(layout: take layout, rows: shared.new(take found)))
         },
     ))
 }
@@ -413,38 +534,13 @@ pub fn push_frequencies(
     Error(Sort(Poisoned))
 }
 
-fn read_run_field(input: Bytes, mut at: u64, dtype: DType, last: bool) -> parquet.Cell {
-    let missing = input[at] != 0
-    at += 1
-    if missing {
+fn read_key(s: Shape, f: u64, rows: RowSet, at: u64) -> parquet.Cell {
+    if key_missing(s, f, rows.words, at) {
         return Missing
     }
-    if last && family(dtype) == Chars {
-        let raw = list.slice(input, at, list.len(input))
-        at = list.len(input)
-        if dtype == Text {
-            return Chars(string.from(option.unwrap(string.view_utf8(raw))))
-        }
-        return Octets(clone(raw))
-    }
-    if dtype == I32 || dtype == U32 {
-        let raw: u32 = list.word_be(input, at)
-        at += 4
-        if dtype == I32 {
-            let v: i32 = int.truncate(raw ^ 0x80000000u32)
-            return Signed(int.widen(v))
-        }
-        return Unsigned(int.widen(raw))
-    }
-    if dtype == Text {
-        return Chars(result.unwrap(std.codec.take_key_string(input, mut at)))
-    }
-    if dtype == Bytes {
-        return Octets(result.unwrap(std.codec.take_key_bytes(input, mut at)))
-    }
-    let n: u64 = list.word_be(input, at)
-    at += 8
-    match dtype {
+    let key = s.keys[f]
+    let n = rows.words[at + key.at]
+    match key.dtype {
         I32 | I64 | Micros => Signed(signed_of(n ^ SIGN)),
         U32 => Unsigned(n ^ SIGN),
         U64 => Unsigned(n),
@@ -456,42 +552,55 @@ fn read_run_field(input: Bytes, mut at: u64, dtype: DType, last: bool) -> parque
                 n ^ SIGN
             },
         )),
-        Text | Bytes => fail("expected fixed key"),
+        Text | Bytes => {
+            let mut raw: Bytes = []
+            push_text(mut raw, rows, at + key.at)
+            if key.dtype == Bytes {
+                return Octets(take raw)
+            }
+            Chars(string.from(option.unwrap(string.view_utf8(raw))))
+        },
     }
 }
 
-fn read_winner(layout: RunLayout, wide: List[bool], data: Bytes, e: Entry) -> Frequency {
-    let input = list.slice(data, e.start, e.key_end)
+fn read_winner(s: Shape, rows: RowSet, at: u64) -> Frequency {
     let mut key: List[parquet.Cell] = []
-    let mut at = 0u64
-    let fields = parts(layout.keys)
-    for j in 0u64 .. list.len(fields) {
-        let last = j + 1 == list.len(fields) && option.is_none(layout.distinct)
-        list.push(mut key, read_run_field(input, mut at, fields[j].head.dtype, last))
+    for f in 0u64 .. list.len(s.keys) {
+        list.push(mut key, read_key(s, f, rows, at))
     }
-    let value = list.slice(data, e.key_end, e.end)
     let mut sums: List[parquet.Cell] = []
-    let mut i = 8u64
-    for w in wide {
+    for j in 0u64 .. list.len(s.sums) {
+        let seen = rows.words[at + s.marks + j / SUM_MARKS] >> (j % SUM_MARKS * 2) & 1 != 0
         list.push(
             mut sums,
-            if value[i] == 0 {
-                Missing
+            if seen {
+                Signed(signed_of(rows.words[at + s.sums[j].at]))
             } else {
-                Signed(signed_of(list.word_le(value, i + 1)))
+                Missing
             },
         )
-        i += total_width(w)
     }
     Frequency(
         key: take key,
-        rows: list.word_le(value, 0),
-        distinct: if option.is_some(layout.distinct) {
-            list.word_le(value, i)
+        rows: rows.words[at + s.head] & COUNT_MASK,
+        distinct: if s.distinct < s.width {
+            rows.words[at + s.distinct]
         } else {
             0
         },
         sums: take sums,
+    )
+}
+
+fn no_io() -> spill.Stats {
+    spill.Stats(
+        rows: 0,
+        groups: 0,
+        runs: 0,
+        passes: 0,
+        bytes_read: 0,
+        bytes_written: 0,
+        peak_scratch_bytes: 0,
     )
 }
 
@@ -509,7 +618,12 @@ pub fn finish_frequencies(
     k: u64,
     by: FrequencyOrder,
 ) -> Result[Frequencies, FrequencyError] {
-    let FrequencyTable(layout: take shape, distinct, intake: take intake, owners: take owners) = take input
+    let FrequencyTable(
+        layout: take shape,
+        distinct,
+        intake: take intake,
+        owners: take owners,
+    ) = take input
     if by == MostDistinct && !distinct {
         return Error(NoDistinctColumn)
     }
@@ -524,15 +638,7 @@ pub fn finish_frequencies(
     }
     let _ = feed_all(intake, finish)
     let mut answers = join_lanes(take intake)?
-    let mut io = spill.Stats(
-        rows: 0,
-        groups: 0,
-        runs: 0,
-        passes: 0,
-        bytes_read: 0,
-        bytes_written: 0,
-        peak_scratch_bytes: 0,
-    )
+    let mut io = no_io()
     for a in answers {
         io.rows += a.io.rows
         io.groups += a.io.groups
@@ -545,25 +651,25 @@ pub fn finish_frequencies(
         }
     }
     let mut groups = 0u64
-    let mut ranked: List[(u64, Entry)] = []
-    for i in 0u64 .. list.len(answers) {
-        groups += answers[i].groups
-        for e in answers[i].entries {
-            list.push(mut ranked, (i, e))
-        }
-    }
-    list.sort(
-        mut ranked,
-        scoped fn(a: (u64, Entry), b: (u64, Entry)) -> Order {
-            entry_order(answers[a.0].data, a.1, answers[b.0].data, b.1)
-        },
-    )
     let mut top: List[Frequency] = []
     if let Some(layout) = shape {
-        let wide = wide_sums(layout)
+        let s = row_shape(layout, false)
+        let mut ranked: List[(u64, Entry)] = []
+        for i in 0u64 .. list.len(answers) {
+            groups += answers[i].groups
+            for e in answers[i].entries {
+                list.push(mut ranked, (i, e))
+            }
+        }
+        list.sort(
+            mut ranked,
+            scoped fn(a: (u64, Entry), b: (u64, Entry)) -> Order {
+                entry_order(s, answers[a.0].rows, a.1, answers[b.0].rows, b.1)
+            },
+        )
         for i in 0u64 .. order.min(k, list.len(ranked)) {
             let (lane, e) = ranked[i]
-            list.push(mut top, read_winner(layout, wide, answers[lane].data, e))
+            list.push(mut top, read_winner(s, answers[lane].rows, e.at))
         }
     }
     Ok(Frequencies(groups: groups, top: take top, io: io))
