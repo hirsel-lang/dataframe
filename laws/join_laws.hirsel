@@ -122,6 +122,36 @@ fn join_gen() -> std.prop.Gen[JoinCase] {
     )
 }
 
+/// A scan filtered by the index keeps exactly the rows with a match.
+fn filter_keeps_matches(
+    index: JoinIndex,
+    keys: List[u64],
+    left: List[Row],
+    right: List[Row],
+) -> Result[(), String] {
+    let found = join_filter(index, column_name(keys[0]))
+    if list.len(keys) == 1 && keys[0] == 1 && option.is_none(found) {
+        return Error("no filter for keys that lie close together")
+    }
+    let Some(keep) = found else {
+        return Ok(())
+    }
+    if list.len(left) > 200 || list.len(right) > 2000 {
+        return Ok(())
+    }
+    for a in left {
+        let mut matches = false
+        for b in right {
+            matches = matches
+                || (!same_cell(a[keys[0]], Missing) && same_cell(a[keys[0]], b[keys[0]]))
+        }
+        if accepts(keep, a) != matches {
+            return Error("the filter is wrong about a row")
+        }
+    }
+    Ok(())
+}
+
 fn joins_like_rows(c: JoinCase) -> Result[(), String] {
     let every = sample_rows(c.left)
     let right = sample_rows(c.right)
@@ -199,6 +229,7 @@ fn joins_like_rows(c: JoinCase) -> Result[(), String] {
         list.push(mut right_keys, clone(b))
     }
     let index = result.unwrap(join_index(r, right_keys))
+    filter_keeps_matches(index, c.keys, left, right)?
     holds(result.unwrap(join_with(l, index, left_keys, kind_of(c.kind))), names, want)
 }
 
@@ -207,9 +238,57 @@ fn joins_like_rows(c: JoinCase) -> Result[(), String] {
 /// a join of the two frames.
 @test
 fn joins_agree_with_rows_under_every_encoding() -> Result[(), String] {
+    // With a few rows on each side, as many rows often match as there are keys, though some keys
+    // match none and others several.
+    for seed in 0u64 .. 200 {
+        let rows = 2 + seed % 4
+        joins_like_rows(JoinCase(
+            left: Sample(seed, rows, encodings: [0, 0, 0, 0]),
+            right: Sample(seed: seed + 1000, rows: rows + 1 + seed % 3, encodings: [0, 0, 0, 0]),
+            keys: [seed % 3],
+            kind: seed % 2,
+        ))?
+    }
     let mut cfg = std.prop.config()
     cfg.cases = 150
     cfg.case_bytes = 134217728
     cfg.case_steps = 1000000000
     result_of(std.prop.check(cfg, join_gen(), joins_like_rows))
+}
+
+/// Catches keys of an unsigned column read as signed ones and a range that leaves the signed
+/// numbers, at which a filter cannot reach.
+@test
+fn unsigned_keys_join_by_value() -> Result[(), String] {
+    let top = 1u64 << 63
+    let sets: List[
+        List[u64],
+    ] = [[3, 70, 5], [top - 1, top - 200], [top - 1, top], [top, top + 64], [0, int.U64_MAX], []]
+    let probes: List[
+        u64,
+    ] = [0, 3, 4, 5, 70, 71, 128, top - 200, top - 1, top, top + 3, top + 64, int.U64_MAX]
+    for keys in sets {
+        let l = result
+            .unwrap(frame_new([column("k", full_body(U64, list.len(probes), U64s(clone(probes))))]))
+        let r = result
+            .unwrap(frame_new([column("k", full_body(U64, list.len(keys), U64s(clone(keys))))]))
+        let index = result.unwrap(join_index(r, ["k"]))
+        let filter = join_filter(index, "k")
+        let mut want: List[Row] = []
+        for x in probes {
+            let hit = std.list.contains(keys, x)
+            if hit {
+                list.push(mut want, [Unsigned(x)])
+            }
+            if let Some(In(_, set)) = filter {
+                if in_set(Unsigned(x), set) != hit {
+                    return Error("the filter is wrong about \(x)")
+                }
+            }
+        }
+        for kind in [Inner, Semi] {
+            holds(result.unwrap(join_with(l, index, ["k"], kind)), ["k"], want)?
+        }
+    }
+    Ok(())
 }

@@ -1,0 +1,183 @@
+/// The whole numbers of a join key, numbered in ascending order. `keys` has one bit per number
+/// of their range and `before[i]` is how many keys come before its word `i`. A probe that
+/// misses reads one bit, and keys that lie together stay together. `low` is the lowest key as
+/// `order_words` leaves it.
+type Ranks: shareable + cross {
+    low: u64,
+    keys: Shared[parquet.KeySet],
+    before: List[u32],
+    count: u64,
+}
+
+/// Rows of one side that have a match, in order, and the id of the key of each.
+type Hits: cross {
+    rows: List[u32],
+    ids: List[u32],
+}
+
+/// Ranks take 12 bytes for 64 numbers of the range. At this many numbers for each row they take
+/// about the memory of a hashed table.
+const RANGE_PER_ROW: u64 = 256
+
+/// The lowest and highest visited key as ordered words, unless they are too far apart.
+fn key_range(src: Source, rows: Rows) -> Option[(u64, u64)] {
+    let n = row_total(rows)
+    let widest = n * RANGE_PER_ROW + BLOCK
+    let mut low = int.U64_MAX
+    let mut high = 0u64
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        load_source(src, rows, lo, hi, mut w, mut known)
+        for i in 0u64 .. hi - lo {
+            if is_known(known, i) {
+                low = order.min(low, w[i])
+                high = order.max(high, w[i])
+            }
+        }
+        if high >= low && high - low > widest {
+            return None
+        }
+        lo = hi
+    }
+    Some(
+        if low > high {
+            (SIGN, SIGN)
+        } else {
+            (low, high)
+        },
+    )
+}
+
+/// The ranks of the visited keys, if they are whole numbers that lie close enough together.
+fn rank_keys(b: Shared[Body], rows: Rows) -> Option[Ranks] {
+    let f = family(b.dtype)
+    if f != Signed && f != Unsigned64 {
+        return None
+    }
+    let src = Values(shared.share(b), Keyed)
+    let Some((low, high)) = key_range(src, rows) else {
+        return None
+    }
+    if f == Unsigned64 && high >= SIGN {
+        return None
+    }
+    // No key has a bit in the last word. Numbers outside the range are looked up there.
+    let mut words: List[u64] = list.filled((high - low) / 64 + 2, 0u64)
+    let n = row_total(rows)
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        load_source(src, rows, lo, hi, mut w, mut known)
+        set_keys(w, known, low, mut words)
+        lo = hi
+    }
+    let mut before: List[u32] = list.with_capacity(list.len(words))
+    let mut count = 0u64
+    for word in words {
+        list.push(mut before, int.narrow(count))
+        count += int.widen(int.count_ones(word))
+    }
+    let first = if f == Signed {
+        signed_of(low ^ SIGN)
+    } else {
+        signed_of(low)
+    }
+    Some(Ranks(
+        low,
+        keys: shared.new(parquet.KeySet(low: first, words: take words)),
+        before: take before,
+        count,
+    ))
+}
+
+fn set_keys(w: List[u64], known: List[u64], low: u64, mut words: List[u64]) noalloc {
+    let outside = (list.len(words) - 1) * 64
+    for i in 0u64 .. list.len(w) {
+        let at = order.min(int.wrapping_sub(w[i], low), outside)
+        let bit = (known[i / 64] >> (i % 64)) & 1
+        words[at / 64] = words[at / 64] | (bit << (at % 64))
+    }
+}
+
+/// The id of the key `at` above the lowest one.
+fn rank_of(words: List[u64], before: List[u32], at: u64) -> u32 noalloc {
+    let below = words[at / 64] & ((1 << (at % 64)) - 1)
+    before[at / 64] + int.count_ones(below)
+}
+
+/// The id of each row whose key was ranked, and `NONE` for null.
+fn ranked_ids(r: Ranks, b: Shared[Body], rows: Rows) -> List[u32] {
+    let n = row_total(rows)
+    let src = Values(shared.share(b), Keyed)
+    let words = view r.keys.words
+    let mut ids: List[u32] = list.with_capacity(n)
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        load_source(src, rows, lo, hi, mut w, mut known)
+        for i in 0u64 .. hi - lo {
+            list.push(
+                mut ids,
+                if is_known(known, i) {
+                    rank_of(words, r.before, int.wrapping_sub(w[i], r.low))
+                } else {
+                    NONE
+                },
+            )
+        }
+        lo = hi
+    }
+    take ids
+}
+
+/// Lists which of the words are keys and returns how many. Nothing predicts which rows match a
+/// selective join, so nothing here branches on it.
+fn list_keys(
+    w: List[u64],
+    known: List[u64],
+    low: u64,
+    words: List[u64],
+    mut found: List[u32],
+) -> u64 noalloc {
+    let outside = (list.len(words) - 1) * 64
+    let mut n = 0u64
+    for i in 0u64 .. list.len(w) {
+        let at = order.min(int.wrapping_sub(w[i], low), outside)
+        found[n] = int.narrow(i)
+        n += (words[at / 64] >> (at % 64)) & (known[i / 64] >> (i % 64)) & 1
+    }
+    n
+}
+
+/// The visited rows `begin .. end` that match a key.
+fn ranked_hits(r: Ranks, b: Shared[Body], rows: Rows, begin: u64, end: u64) -> Hits {
+    let src = Values(shared.share(b), Keyed)
+    let words = view r.keys.words
+    let mut hits = Hits(rows: [], ids: [])
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut found: List[u32] = list.filled(BLOCK, 0u32)
+    let mut ids: List[u32] = list.filled(BLOCK, 0u32)
+    let mut lo = begin
+    while lo < end {
+        let hi = order.min(lo + BLOCK, end)
+        load_source(src, rows, lo, hi, mut w, mut known)
+        let n = list_keys(w, known, r.low, words, mut found)
+        for i in 0u64 .. n {
+            let pick: u64 = int.widen(found[i])
+            ids[i] = rank_of(words, r.before, int.wrapping_sub(w[pick], r.low))
+            found[i] = int.narrow(row_at(rows, lo + pick))
+        }
+        list.append(mut hits.rows, list.slice(found, 0, n))
+        list.append(mut hits.ids, list.slice(ids, 0, n))
+        lo = hi
+    }
+    take hits
+}

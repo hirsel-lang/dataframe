@@ -10,7 +10,7 @@ let answer = dataframe.frame_join_parallel(
 
 The calling program supplies `Tasks` and `Cores`. A four-worker run needs three available helper cores. The operation takes at most the available helpers and follows the serial path for one worker or an empty input. Zero workers returns `BadWorkers`. A zero row limit accepts an empty result.
 
-The smaller input builds one immutable lookup table per key and a table of combined ids for each extra key. Workers probe consecutive ranges of the other input. The ordered merge preserves left row order and, for each matching left row, the source order of its right matches. A heavily repeated probe key can span several workers. A null in any key never matches. Semi and anti joins return a mask over the left columns.
+The smaller input builds one immutable lookup table per key and a table of combined ids for each extra key. A single key of whole numbers needs no hashing if they lie close together, within about 256 times their count: the table is then a bitmap of their range. Workers probe consecutive ranges of the other input. The ordered merge preserves left row order and, for each matching left row, the source order of its right matches. A heavily repeated probe key can span several workers. A null in any key never matches. Semi and anti joins return a mask over the left columns.
 
 The output count is checked before expanding duplicate matches. A refusal returns `JoinInput(LengthMismatch(actual, limit))`, where the effective limit is the smaller of the requested limit and the frame limit. The limit covers rows. The caller's byte budget independently covers indexes, retained matches, worker allocations, and result columns. A refusal can occur before counting finishes. Allocation failures return `JoinInput(Capacity(...))`. The caller gets `JoinWorker(...)` if a helper fails to join.
 
@@ -22,6 +22,14 @@ A scan delivers its rows in batches. `join_index` builds the right side once, an
 let index = dataframe.join_index(orders, ["id"])?
 let placed = dataframe.join_with(items, index, ["order_id"], Inner)?
 ```
+
+An inner or semi join with few matches can drop the other rows while the file is read, before their remaining columns are decoded. `join_filter` turns the index into a filter for the scan, and the join still runs on what the scan returns.
+
+```hirsel
+let filter = dataframe.join_filter(index, "order_id")
+```
+
+It is `None` unless the index has one key column of whole numbers close together. Use `And` to combine it with the scan's own filter.
 
 The index always holds the right frame, however small the batch is, so put the smaller input there. The result has the columns, order and errors of `frame_join`. Filter and select the right frame before indexing it. The index keeps its columns alive, and an inner or left join copies every one of them that is not a key.
 

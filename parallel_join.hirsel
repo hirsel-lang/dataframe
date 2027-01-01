@@ -6,49 +6,17 @@ type JoinJob: cross {
     table: Shared[JoinTable],
     probes: Shared[Probes],
     live: Shared[NullMask],
-    sparse: bool,
     lo: u64,
     hi: u64,
 }
 
-type JoinPart: cross {
-    rows: List[u32],
-    ids: List[u32],
-}
-
-type JoinPartial = collections.reduce.Partial[JoinPart, Capacity]
-
-fn probe_join_range(
-    table: JoinTable,
-    probes: Probes,
-    live: NullMask,
-    sparse: bool,
-    lo: u64,
-    hi: u64,
-) -> JoinPart {
-    if sparse {
-        let (take rows, take ids) = probe_join_hits(table, probes, live, lo, hi)
-        return JoinPart(rows: take rows, ids: take ids)
-    }
-    let mut rs = valid_rows(mask_slice(live, lo, hi))
-    let base: u32 = int.narrow(lo)
-    for i in 0u64 .. list.len(rs) {
-        rs[i] += base
-    }
-    let listed = Listed(take rs)
-    let ids = probe_join(table, probes, listed)
-    let Listed(take rows) = take listed else {
-        fail("missing probe rows")
-    }
-    JoinPart(rows: take rows, ids: take ids)
-}
+type JoinPartial = collections.reduce.Partial[Hits, Capacity]
 
 fn join_job(build: JoinBuild, live: Shared[NullMask], lo: u64, hi: u64) -> JoinJob {
     JoinJob(
         table: shared.share(build.table),
         probes: shared.share(build.probes),
         live: shared.share(live),
-        sparse: build.sparse,
         lo,
         hi,
     )
@@ -56,8 +24,8 @@ fn join_job(build: JoinBuild, live: Shared[NullMask], lo: u64, hi: u64) -> JoinJ
 
 fn join_piece(take job: JoinJob) -> JoinPartial {
     let isolated = isolate(
-        fn() -> JoinPart {
-            probe_join_range(job.table, job.probes, job.live, job.sparse, job.lo, job.hi)
+        fn() -> Hits {
+            probe_hits(job.table, job.probes, job.live, job.lo, job.hi)
         },
     )
     range_result(take isolated)
@@ -69,15 +37,10 @@ fn join_phase(
     width: u64,
     build: JoinBuild,
     live: Shared[NullMask],
-) -> Result[List[JoinPart], JoinFault] {
-    let block_rows = if build.sparse {
-        64u64
-    } else {
-        1u64
-    }
-    let width = order.min(width, 1 + (live.len - 1) / block_rows)
-    let plan = collections.reduce.Plan(block_rows, max_partials: width, workers: width)
-    let mut output: List[JoinPart] = list.new()
+) -> Result[List[Hits], JoinFault] {
+    let width = order.min(width, live.len)
+    let plan = collections.reduce.Plan(block_rows: 1, max_partials: width, workers: width)
+    let mut output: List[Hits] = list.new()
     list.try_reserve(mut output, width) ?=> |cap| JoinInput(Capacity(cap))
     let ceiling = int.U64_MAX
     let available = match (
@@ -92,7 +55,7 @@ fn join_phase(
     let done = collections.reduce.partition(
         live.len,
         plan,
-        JoinPart(rows: [], ids: []),
+        Hits(rows: [], ids: []),
         scoped fn(lo: u64, hi: u64) -> JoinPartial {
             join_piece(join_job(build, live, lo, hi))
         },
@@ -106,7 +69,7 @@ fn join_phase(
         fn(take h: Task[JoinPartial]) -> Result[JoinPartial, JoinError] {
             task.join(take h)
         },
-        scoped fn(mut unused: JoinPart, take p: JoinPart) {
+        scoped fn(mut unused: Hits, take p: Hits) {
             list.push(mut output, take p)
         },
     )
@@ -118,7 +81,7 @@ fn join_phase(
     }
 }
 
-fn collect_join(parts: List[JoinPart]) -> JoinPart {
+fn collect_join(parts: List[Hits]) -> Hits {
     let mut n = 0u64
     for part in parts {
         n += list.len(part.rows)
@@ -129,7 +92,7 @@ fn collect_join(parts: List[JoinPart]) -> JoinPart {
         list.append(mut rows, part.rows)
         list.append(mut ids, part.ids)
     }
-    JoinPart(rows: take rows, ids: take ids)
+    Hits(rows: take rows, ids: take ids)
 }
 
 /// Build the smaller side once. Probe contiguous source ranges on at most
@@ -171,12 +134,11 @@ pub fn frame_join_parallel(
         view left.live
     }
     let parts = join_phase(tasks, cores, width, build, live)?
-    let JoinBuild(side: take side, sparse, ..) = take build
+    let JoinBuild(side: take side, ..) = take build
     Ok(
         settle(isolate(
             fn() -> Result[Frame, Fault] {
-                let JoinPart(rows: take rows, ids: take ids) = collect_join(parts)
-                finish_join(left, payload, side, sparse, Listed(take rows), ids, kind, limit)
+                finish_join(left, payload, side, collect_join(parts), kind, limit)
             },
         ))
             ?=> |e| JoinInput(take e),
