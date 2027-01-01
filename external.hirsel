@@ -588,7 +588,18 @@ fn load_numbers(
         PageRows(g, picks, computed) => {
             let size = parquet.group_column_count(g)
             if c < size {
-                page_words(g, c, field.dtype, picks, lo, hi - lo, mut words, mut marks, bit)
+                page_words(
+                    g,
+                    c,
+                    field.dtype,
+                    picks,
+                    lo,
+                    hi - lo,
+                    mut room.places,
+                    mut words,
+                    mut marks,
+                    bit,
+                )
             } else {
                 let b = page_column(computed, c - size)
                 load_body(b, All(hi), lo, hi, mut words, mut room.known, mut marks, bit)
@@ -1005,19 +1016,22 @@ fn send_rows_of(
     fields: RowFields,
     mut out: OutRows,
 ) -> Result[(), FrequencyError] {
-    let mut rows = partition_words(s, out.words, out.texts)
-    for p in 0u64 .. PARTITIONS {
-        let at = rows.bounds[p]
-        let n = rows.bounds[p + 1] - at
-        for text in s.texts {
-            let chars = text_chars(input, fields.cells[text.source].column)
-            take_spans(chars, s.width, text.at, mut rows.set, at * s.width, n)
+    for take part in partition_words(s, out.words, out.texts) {
+        let mut rows = take part
+        for p in 0u64 .. PARTITIONS {
+            let at = rows.bounds[p]
+            let n = rows.bounds[p + 1] - at
+            for text in s.texts {
+                let chars = text_chars(input, fields.cells[text.source].column)
+                take_spans(chars, s.width, text.at, mut rows.set, at * s.width, n)
+            }
+            rows.texts[p + 1] = list.len(rows.set.chars)
         }
-        rows.texts[p + 1] = list.len(rows.set.chars)
+        send_block(feed, layout, take rows)?
     }
     list.clear(mut out.words)
     out.texts = 0
-    send_block(feed, layout, take rows)
+    Ok(())
 }
 
 type PageNumber {
@@ -1248,6 +1262,111 @@ fn count_dictionary(
     send_rows_of(feed, layout, s, input, fields, mut out)
 }
 
+fn low_words(
+    low: List[u32],
+    places: List[u32],
+    n: u64,
+    flip: u64,
+    base: u64,
+    mut words: List[u64],
+    mut marks: List[u64],
+    bit: u64,
+) noalloc {
+    for i in 0u64 .. n {
+        let place = places[i]
+        if place == NONE {
+            marks[i] = marks[i] | bit
+            words[i] = NULL_WORD
+        } else {
+            words[i] = int.wrapping_add(word_u32(low[int.widen(place)]) ^ flip, base)
+        }
+    }
+}
+
+fn high_words(
+    high: List[u64],
+    places: List[u32],
+    n: u64,
+    flip: u64,
+    mut words: List[u64],
+    mut marks: List[u64],
+    bit: u64,
+) noalloc {
+    for i in 0u64 .. n {
+        let place = places[i]
+        if place == NONE {
+            marks[i] = marks[i] | bit
+            words[i] = NULL_WORD
+        } else {
+            words[i] = high[int.widen(place)] ^ flip
+        }
+    }
+}
+
+fn plain_low_words(
+    raw: List[u8],
+    at: u64,
+    n: u64,
+    flip: u64,
+    base: u64,
+    mut words: List[u64],
+) noalloc {
+    for i in 0u64 .. n {
+        let bits: u32 = list.word_le(raw, at + i * 4)
+        words[i] = int.wrapping_add(word_u32(bits) ^ flip, base)
+    }
+}
+
+fn plain_high_words(raw: List[u8], at: u64, n: u64, flip: u64, mut words: List[u64]) noalloc {
+    for i in 0u64 .. n {
+        words[i] = list.word_le(raw, at + i * 8) ^ flip
+    }
+}
+
+/// The numbers at `places` of a column that is no dictionary, or whose order is not that
+/// of an integer.
+fn other_words(
+    g: parquet.ColumnGroup,
+    c: u64,
+    t: DType,
+    places: List[u32],
+    n: u64,
+    mut words: List[u64],
+    mut marks: List[u64],
+    bit: u64,
+) {
+    let coded = !list.is_empty(parquet.col_dict_ids(g, c))
+    let low = parquet.col_dict_u32(g, c)
+    let high = parquet.col_dict_u64(g, c)
+    let raw = parquet.col_raw_bytes(g, c)
+    let narrow = t == I32 || t == U32 || t == F32
+    for i in 0u64 .. n {
+        if places[i] == NONE {
+            marks[i] |= bit
+            words[i] = NULL_WORD
+            continue
+        }
+        let at: u64 = int.widen(places[i])
+        let bits = if t == Bool && !coded {
+            word_u8(raw[at])
+        } else if narrow {
+            word_u32(
+                if coded {
+                    low[at]
+                } else {
+                    list.word_le(raw, at * 4)
+                },
+            )
+        } else if coded {
+            high[at]
+        } else {
+            list.word_le(raw, at * 8)
+        }
+        words[i] = ordered_bits(t, bits)
+    }
+}
+
+/// The numbers of rows `lo .. lo + n` of a stored column, as in a key.
 fn page_words(
     g: parquet.ColumnGroup,
     c: u64,
@@ -1255,49 +1374,41 @@ fn page_words(
     picks: List[u32],
     lo: u64,
     n: u64,
+    mut places: List[u32],
     mut words: List[u64],
     mut marks: List[u64],
     bit: u64,
 ) {
     let ids = parquet.col_dict_ids(g, c)
-    let low = parquet.col_dict_u32(g, c)
-    let high = parquet.col_dict_u64(g, c)
-    let raw = parquet.col_raw_bytes(g, c)
     let valid = parquet.col_valid(g, c)
-    let narrow = t == I32 || t == U32 || t == F32
-    for i in 0u64 .. n {
-        let row = if list.is_empty(picks) {
-            lo + i
+    // `ordered_bits` as one sum for the integers.
+    let (flip, base) = if t == I32 {
+        (1u64 << 31, SIGN - (1u64 << 31))
+    } else if t == U64 {
+        (0u64, 0u64)
+    } else {
+        (SIGN, 0u64)
+    }
+    let narrow = t == I32 || t == U32
+    let whole = narrow || t == I64 || t == U64
+    if whole && list.is_empty(ids) && list.is_empty(valid) && list.is_empty(picks) {
+        let raw = parquet.col_raw_bytes(g, c)
+        if narrow {
+            plain_low_words(raw, lo * 4, n, flip, base, mut words)
         } else {
-            int.widen(picks[lo + i])
+            plain_high_words(raw, lo * 8, n, flip, mut words)
         }
-        let bits = if list.is_empty(ids) {
-            if !list.is_empty(valid) && valid[row] == 0 {
-                marks[i] |= bit
-                words[i] = NULL_WORD
-                continue
-            }
-            if narrow {
-                word_u32(list.word_le(raw, row * 4))
-            } else if t == Bool {
-                word_u8(raw[row])
-            } else {
-                list.word_le(raw, row * 8)
-            }
-        } else {
-            let id = ids[row]
-            if id == NONE {
-                marks[i] |= bit
-                words[i] = NULL_WORD
-                continue
-            }
-            if narrow {
-                word_u32(low[int.widen(id)])
-            } else {
-                high[int.widen(id)]
-            }
-        }
-        words[i] = ordered_bits(t, bits)
+        return
+    }
+    list.clear(mut places)
+    list.fill(mut places, n, NONE)
+    page_entries(ids, valid, picks, lo, n, mut places)
+    if !whole || list.is_empty(ids) {
+        other_words(g, c, t, places, n, mut words, mut marks, bit)
+    } else if narrow {
+        low_words(parquet.col_dict_u32(g, c), places, n, flip, base, mut words, mut marks, bit)
+    } else {
+        high_words(parquet.col_dict_u64(g, c), places, n, flip, mut words, mut marks, bit)
     }
 }
 
@@ -1311,23 +1422,20 @@ fn number_runs(
     mut out: List[u64],
     at: u64,
 ) -> u64 noalloc {
-    let mut end = at
-    for i in 0u64 .. n {
-        if i > 0
-            && first[i] == first[i - 1]
-            && marks[i] == marks[i - 1]
-            && (head == 1 || second[i] == second[i - 1]) {
-            out[end - width + head] += 1
-            continue
-        }
-        out[end] = first[i]
-        if head == 2 {
-            out[end + 1] = second[i]
-        }
-        out[end + head] = marks[i] | 1
-        end += width
+    out[at + head - 1] = second[0]
+    out[at] = first[0]
+    out[at + head] = marks[0] | 1
+    let mut last = at
+    for i in 1u64 .. n {
+        let change = (first[i] ^ first[i - 1])
+            | (second[i] ^ second[i - 1])
+            | (marks[i] ^ marks[i - 1])
+        last += order.min(change, 1) * width
+        out[last + head - 1] = second[i]
+        out[last] = first[i]
+        out[last + head] = (out[last + head] + 1) | marks[i]
     }
-    end
+    last + width
 }
 
 fn sum_runs(
@@ -1441,9 +1549,11 @@ fn feed_page_runs(
         load_page_keys(s, input, fields, lo, hi, mut room, mut selected)
         let at = list.len(out.words)
         list.fill(mut out.words, count * s.width, 0u64)
+        let first = view selected.numbers[0].values
+        let second = view selected.numbers[s.head - 1].values
         let end = number_runs(
-            selected.numbers[0].values,
-            selected.numbers[s.head - 1].values,
+            first,
+            second,
             selected.marks,
             count,
             s.head,
@@ -1455,6 +1565,10 @@ fn feed_page_runs(
         for j in 0u64 .. list.len(fields.sums) {
             list.fill_slice(mut selected.marks, 0, count, 0u64)
             load_numbers(input, fields.sums[j], lo, hi, mut room, mut values, mut selected.marks, 1)
+            if end - at == count * s.width {
+                put_values(s, j, values, selected.marks, count, mut out.words, at)
+                continue
+            }
             sum_runs(
                 values,
                 selected.marks,
@@ -1609,7 +1723,8 @@ pub fn feed_parquet_frequencies(
     // An empty selection can leave the columns undecoded. Still send the
     // layout so an incompatible or stopped lane reports its usual error.
     if n == 0 {
-        return send_block(feed, layout, partition_words(s, [], 0))
+        let mut none = OutRows(words: [], texts: 0)
+        return send_rows_of(feed, layout, s, whole, fields, mut none)
     }
     let plain = list.is_empty(s.sums) && list.is_empty(s.mins)
     if plain && list.len(s.keys) == 1 && stored_field(g, fields.cells[0]) {

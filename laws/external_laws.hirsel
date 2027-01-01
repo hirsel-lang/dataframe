@@ -319,6 +319,159 @@ fn external_groups_refuse_spill_failure_without_partial_result(
     }
 }
 
+// Rows `places` of a table whose key `k` is the place. Its other numbers reach `edge`.
+fn edge_rows(places: List[u64], values: List[i64], edge: i64) -> Frame {
+    let n = list.len(places)
+    let mut a: List[i64] = []
+    let mut b: List[i64] = []
+    let mut c: List[u32] = []
+    let mut some: Bytes = []
+    let mut seen: Bytes = []
+    for i in places {
+        list.push(mut a, int.narrow(i))
+        list.push(
+            mut b,
+            if i % 2 == 0 {
+                edge
+            } else {
+                0
+            },
+        )
+        list.push(
+            mut c,
+            if i % 3 == 0 {
+                int.truncate(edge)
+            } else {
+                0
+            },
+        )
+        list.push(
+            mut some,
+            if i % 4 == 1 {
+                0
+            } else {
+                1
+            },
+        )
+        list.push(
+            mut seen,
+            if i % 7 == 3 {
+                0
+            } else {
+                1
+            },
+        )
+    }
+    result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("k", take a, None)),
+        result.unwrap(col_i64("b", take b, Some(mask_from_byte_flags(some)))),
+        column("c", full_body(U32, n, U32s(take c))),
+        result.unwrap(col_i64("v", clone(values), Some(mask_from_byte_flags(seen)))),
+    ]))
+}
+
+@test
+fn external_groups_keep_numbers_at_the_edge_of_every_width(
+    _fixtures: Dir,
+    scratch: Dir,
+    tasks: Tasks,
+) {
+    for edge in [
+        0i64,
+        127i64,
+        128i64,
+        -128i64,
+        -129i64,
+        32767i64,
+        32768i64,
+        -32768i64,
+        -32769i64,
+        2147483647i64,
+        2147483648i64,
+        -2147483648i64,
+        -2147483649i64,
+        int.I64_MAX,
+        int.I64_MIN,
+    ] {
+        // Every later value of a group moves its sum back from the edge.
+        let back: i64 = if edge < 0 {
+            1
+        } else {
+            -1
+        }
+        let mut early: List[u64] = []
+        let mut early_values: List[i64] = []
+        for i in 0u64 .. 1536 {
+            list.push(mut early, i)
+            list.push(mut early_values, edge)
+            if i % 5 == 0 {
+                list.push(mut early, i)
+                list.push(mut early_values, back)
+            }
+        }
+        let mut late: List[u64] = []
+        let mut late_values: List[i64] = []
+        for i in 1024u64 .. 2048 {
+            list.push(mut late, i)
+            list.push(
+                mut late_values,
+                if i < 1536 {
+                    back
+                } else {
+                    edge
+                },
+            )
+        }
+        for budget in [32768u64, 1048576u64] {
+            let t = frequency_input(tasks, scratch, budget, 2, false)
+            for f in [edge_rows(early, early_values, edge), edge_rows(late, late_values, edge)] {
+                result
+                    .unwrap(feed_frequencies(
+                    frequency_feed(t),
+                    f,
+                    ["k", "b", "c"],
+                    None,
+                    ["v"],
+                    [],
+                ))
+            }
+            let got = result.unwrap(finish_frequencies(take t, 2048, ByKey))
+            assert(got.groups == 2048 && (got.io.blocks > 0) == (budget == 32768))
+            for i in 0u64 .. 2048 {
+                let row = got.top[i]
+                let mut more = 0i64
+                if i < 1536 && i % 5 == 0 {
+                    more += 1
+                }
+                if i >= 1024 && i < 1536 {
+                    more += 1
+                }
+                let b: parquet.Cell = if i % 4 == 1 {
+                    Missing
+                } else if i % 2 == 0 {
+                    Signed(edge)
+                } else {
+                    Signed(0)
+                }
+                let c: u64 = if i % 3 == 0 {
+                    int.widen(int.truncate::[i64, u32](edge))
+                } else {
+                    0
+                }
+                let sum: parquet.Cell = if i % 7 == 3 {
+                    Missing
+                } else {
+                    Signed(edge + back * more)
+                }
+                assert(same_cell(row.key[0], Signed(int.narrow(i))) && same_cell(row.key[1], b))
+                assert(same_cell(row.key[2], Unsigned(c)) && same_cell(row.sums[0], sum))
+                assert(row.rows == int.narrow::[i64, u64](1 + more))
+            }
+        }
+    }
+}
+
 fn repeated_rows(n: u64) -> Frame {
     let mut keys: List[i32] = []
     let mut ids: List[u32] = []
@@ -474,7 +627,11 @@ fn external_groups_high_cardinality_tuples_match_resident(
     ] = [("hits", true, NullsLast), ("a", false, NullsLast), ("s", false, NullsLast)]
     let expected = result.unwrap(frame_sort(grouped, order))
     // Blocks of the third budget all stay in memory. Short feeds follow one another.
-    for (budget, lanes, step) in [
+    for (
+        budget,
+        lanes,
+        step,
+    ) in [
         (32768u64, 1u64, 8192u64),
         (32768u64, 3u64, 8192u64),
         (1572864u64, 4u64, 8192u64),

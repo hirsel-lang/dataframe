@@ -103,6 +103,9 @@ its row count, its sums, then its least strings. A number is one word whose unsi
 values. A string is two, its length and first four bytes, then its other bytes or, past
 12 bytes, where they are in a buffer beside the rows. Rows are written, hashed and split
 by the top hash bits a column at a time, and leave in blocks of about 1 MiB.
+If at least half the rows of a block hold one value of each number and no nulls, those
+rows travel packed: without a count, and with the 8, 16, 32 or 64 bits that each column
+needs in that block. Rows with strings never pack.
 `frequencies` starts `lanes` worker units that each own a range of hashes. Each lane
 passes an immutable block on to the next, then folds only its own records. No key
 reaches two lanes, so their groups add up and their winners merge without comparing
@@ -125,7 +128,8 @@ gets four times the room, until the lane's memory is gone. Otherwise the lane sp
 range of hashes into at most 64 smaller ones, appends its rows to a block per range and
 starts again. When the input ends, each range returns to the table alone. The table gets
 room for all rows of the range if that much is free, and splits again if not. Nothing is
-sorted. Rows keep their form in a block, so reading one back costs a copy. A table that
+sorted. Rows that came packed wait packed
+for the table. Rows keep their form in a block, so reading one back costs a copy. A table that
 combined less than half its rows sends the next rows, eight times its groups, straight
 to the blocks.
 

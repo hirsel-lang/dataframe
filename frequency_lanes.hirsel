@@ -68,22 +68,35 @@ fn prune(s: Shape, mut r: Ranking) {
     }
 }
 
-/// Whether a sum of any of `n` groups from word `first` left 64 bits.
-fn sum_overflows(s: Shape, j: u64, words: List[u64], first: u64, n: u64) -> bool noalloc {
-    let sum = s.sums[j]
-    let mut bad = 0u64
-    if sum.wide {
+/// The first sum that left 64 bits in any of `n` groups from word `first`.
+fn overflowed_sum(s: Shape, words: List[u64], first: u64, n: u64) -> Option[u64] noalloc {
+    let count = list.len(s.sums)
+    let mut part = 0u64
+    while part * SUM_MARKS < count {
+        let mut marks = 0u64
         for i in 0u64 .. n {
-            let at = first + i * s.width + sum.at
-            bad |= bits_of(signed_of(words[at]) >> 63) ^ words[at + 1]
+            marks |= words[first + i * s.width + s.marks + part]
         }
-        return bad != 0
+        let over = marks & 0xaaaaaaaaaaaaaaaa
+        if over != 0 {
+            let bit: u64 = int.widen(int.trailing_zeros(over))
+            return Some(part * SUM_MARKS + bit / 2)
+        }
+        part += 1
     }
-    let mark = s.marks + j / SUM_MARKS
-    for i in 0u64 .. n {
-        bad |= words[first + i * s.width + mark]
+    for j in 0u64 .. count {
+        if s.sums[j].wide {
+            let mut bad = 0u64
+            for i in 0u64 .. n {
+                let at = first + i * s.width + s.sums[j].at
+                bad |= bits_of(signed_of(words[at]) >> 63) ^ words[at + 1]
+            }
+            if bad != 0 {
+                return Some(j)
+            }
+        }
     }
-    bad & 2 << (j % SUM_MARKS * 2) != 0
+    None
 }
 
 /// Where a ranking finds scores, and the floor a group must reach.
@@ -131,7 +144,8 @@ fn next_ranked(b: Bar, words: List[u64], first: u64, width: u64, from: u64, n: u
     n
 }
 
-fn rank_groups(
+/// Ranks `n` groups from word `first`, few enough to stay in the cache between two passes.
+fn rank_near(
     s: Shape,
     layout: RunLayout,
     mut r: Ranking,
@@ -139,11 +153,8 @@ fn rank_groups(
     first: u64,
     n: u64,
 ) -> Result[(), LaneFault] {
-    r.groups += n
-    for j in 0u64 .. list.len(s.sums) {
-        if sum_overflows(s, j, rows.words, first, n) {
-            return Error(Sum(clone(parts(layout.sums)[j].head.name)))
-        }
+    if let Some(j) = overflowed_sum(s, rows.words, first, n) {
+        return Error(Sum(clone(parts(layout.sums)[j].head.name)))
     }
     if r.k == 0 {
         return Ok(())
@@ -171,6 +182,24 @@ fn rank_groups(
     Ok(())
 }
 
+fn rank_groups(
+    s: Shape,
+    layout: RunLayout,
+    mut r: Ranking,
+    rows: RowSet,
+    first: u64,
+    n: u64,
+) -> Result[(), LaneFault] {
+    r.groups += n
+    let mut lo = 0u64
+    while lo < n {
+        let count = order.min(n - lo, PROBE)
+        rank_near(s, layout, mut r, rows, first + lo * s.width, count)?
+        lo += count
+    }
+    Ok(())
+}
+
 type LaneBudget: plain + cross {
     memory_bytes: u64,
     scratch_bytes: u64,
@@ -192,6 +221,7 @@ type LaneTable {
     shape: BlockShape,
     split: Option[Split],
     pending: Bytes,
+    whole: RowSet,
     scratch: Dir,
     scratch_bytes: u64,
     live_bytes: u64,
@@ -227,6 +257,7 @@ fn open_lane(
         shape: block_shape(s, share)?,
         split: None,
         pending: [],
+        whole: new_rows(),
         scratch: scratch,
         scratch_bytes: c.scratch_bytes,
         live_bytes: 0,
@@ -352,6 +383,34 @@ fn feed_lane(
     Ok(())
 }
 
+// So many rows are whole at a time, which the cache next to a core holds.
+const UNPACKED: u64 = PROBE * 2
+
+/// `feed_lane` for rows that may be packed.
+fn feed_rows(
+    s: Shape,
+    mut l: LaneTable,
+    packing: Packing,
+    input: RowSet,
+    from: u64,
+    to: u64,
+) -> Result[(), spill.Fault] {
+    let packed = match packing {
+        Whole => return feed_lane(s, mut l, input, from, to),
+        Packed(plan) => packed_shape(s, plan),
+    }
+    let mut whole = replace(mut l.whole, new_rows())
+    let mut at = from
+    while at < to {
+        let n = order.min(to - at, UNPACKED)
+        unpack_rows(s, packed, input.words, at, n, mut whole.words)
+        feed_lane(s, mut l, whole, 0, n)?
+        at += n
+    }
+    l.whole = take whole
+    Ok(())
+}
+
 /// Takes partitions `first .. stop` of a delivery.
 fn feed_block(
     s: Shape,
@@ -370,7 +429,7 @@ fn feed_block(
             }
         }
     }
-    feed_lane(s, mut l, rows.set, from, to)
+    feed_rows(s, mut l, rows.packing, rows.set, from, to)
 }
 
 /// Finishes the blocks under way and takes the split out of the lane.
@@ -428,7 +487,7 @@ fn drain_lane[A](
         for kept in p.kept {
             let mut at = part
             while at < list.len(kept.bounds) {
-                feed_lane(s, mut l, kept.set, kept.bounds[at], kept.bounds[at + 1])
+                feed_rows(s, mut l, kept.packing, kept.set, kept.bounds[at], kept.bounds[at + 1])
                     ?=> |e| Reduce(take e)
                 at += stride
             }
@@ -458,10 +517,12 @@ type Emitter {
 fn send_rows(out: Emitter, set: RowSet) -> Result[(), LaneFault] {
     let n = list.len(set.words) / out.shape.width
     let text_bytes = long_bytes(out.shape, set.words, 0, n)
-    let mut rows = partition_words(out.shape, set.words, text_bytes)
-    own_partitions(out.shape, mut rows, set.chars)
-    conn.send(out.owners, Records(RowBlock(layout: clone(out.layout), rows: shared.new(take rows))))
-        ?=> |_| Abandoned
+    for take part in partition_words(out.shape, set.words, text_bytes) {
+        let mut rows = take part
+        own_partitions(out.shape, mut rows, set.chars)
+        let block = RowBlock(layout: clone(out.layout), rows: shared.new(take rows))
+        conn.send(out.owners, Records(take block)) ?=> |_| Abandoned
+    }
     Ok(())
 }
 
@@ -585,8 +646,9 @@ fn emit_pairs(
             for i in 0u64 .. n {
                 if out.shape.hashed {
                     let row = at + i * pairs.width
-                    out.block.words[i * width] =
-                        key_hash(out.shape, fields, rows.words, row, rows.chars)
+                    out.block.words[
+                        i * width
+                    ] = key_hash(out.shape, fields, rows.words, row, rows.chars)
                 }
                 own_text(out.shape, mut out.block, i * width, rows.chars)
             }
