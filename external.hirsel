@@ -639,52 +639,115 @@ fn send_block(
     Ok(())
 }
 
+/// The scalar column, if any, is gathered in surviving row order. For a
+/// partially selected group, picks maps these rows back to the string page.
+type PageSelection {
+    picks: List[u32],
+    values: List[u64],
+    present: Bytes,
+}
+
 /// Each hash slot remembers one row in the outgoing block. A collision
 /// only sends a separate count, which the receiving lane combines. The
 /// long keys still refer to the page until the block leaves the worker.
 fn count_page_strings(
+    s: Shape,
     data: Bytes,
     offsets: List[u64],
     ids: List[u32],
+    valid: Bytes,
+    selected: PageSelection,
     lo: u64,
     hi: u64,
     mut recent: List[u64],
     mut words: List[u64],
     mut used: u64,
 ) -> (u64, u64) noalloc {
-    let mut at = list.len(words) - (hi - lo) * 4
+    let text = s.texts[0]
+    let pair = list.len(s.keys) == 2
+    let other = if pair {
+        1 - text.source
+    } else {
+        0u64
+    }
+    let value = s.keys[other]
+    let flip = if family(value.dtype) != Signed {
+        0u64
+    } else {
+        SIGN
+    }
+    let mut at = list.len(words) - (hi - lo) * s.width
     for i in lo .. hi {
-        let row = if list.is_empty(ids) {
+        let row = if list.is_empty(selected.picks) {
             i
         } else {
-            int.widen(ids[i])
+            int.widen(selected.picks[i])
         }
-        let start = offsets[row] + 4
-        let end = offsets[row + 1]
-        let (first, second) = placed_text(data, start, end)
-        let hash = mix_pair(text_hash(first, second, data), 0)
+        let mut flags = 0u64
+        let absent = if list.is_empty(ids) {
+            !list.is_empty(valid) && valid[row] == 0
+        } else {
+            ids[row] == NONE
+        }
+        let (first, second) = if absent {
+            flags = 1u64 << (COUNT_BITS + text.source)
+            (0u64, 1u64)
+        } else {
+            let j = if list.is_empty(ids) {
+                row
+            } else {
+                int.widen(ids[row])
+            }
+            placed_text(data, offsets[j] + 4, offsets[j + 1])
+        }
+        let h = text_hash(first, second, data)
+        let mut w = 0u64
+        let hash = if pair {
+            if selected.present[i] == 0 {
+                flags |= 1u64 << (COUNT_BITS + other)
+                w = NULL_WORD
+            } else {
+                w = selected.values[i] ^ flip
+            }
+            if text.source == 0 {
+                mix_pair(w, mix_pair(h, 0))
+            } else {
+                mix_pair(h, mix_pair(w, 0))
+            }
+        } else {
+            mix_pair(h, 0)
+        }
         let slot = hash % list.len(recent)
         let prev = recent[slot]
-        if prev != 0 && words[prev - 1] == hash && words[prev] == first {
-            let old = words[prev + 1]
-            if old == second
-                || (
-                    end - start > TEXT_INLINE
-                        && list.slice(data, old, old + (end - start))
-                            == list.slice(data, start, end)
-                ) {
-                words[prev + 2] += 1
-                continue
+        if prev != 0 && words[prev - 1] == hash {
+            let p = prev - 1
+            if words[p + text.at] == first
+                && (!pair || words[p + value.at] == w)
+                && words[p + s.head] & ~COUNT_MASK == flags {
+                let old = words[p + text.at + 1]
+                let n = text_length(first)
+                if old == second
+                    || (
+                        n > TEXT_INLINE
+                            && list.slice(data, old, old + n)
+                                == list.slice(data, second, second + n)
+                    ) {
+                    words[p + s.head] += 1
+                    continue
+                }
             }
         }
         recent[slot] = at + 1
         words[at] = hash
-        words[at + 1] = first
-        words[at + 2] = second
-        words[at + 3] = 1
-        at += 4
-        if end - start > TEXT_INLINE {
-            used += end - start
+        words[at + text.at] = first
+        words[at + text.at + 1] = second
+        if pair {
+            words[at + value.at] = w
+        }
+        words[at + s.head] = flags | 1
+        at += s.width
+        if text_length(first) > TEXT_INLINE {
+            used += text_length(first)
         }
         if at * 8 + used >= SEND_BYTES {
             return (i + 1, at)
@@ -693,50 +756,107 @@ fn count_page_strings(
     (hi, at)
 }
 
-/// Count the values of a projected Parquet column. Dense plain strings
-/// and dictionary strings combine on the decoded page. Other layouts,
-/// masks and nulls use the frame's local grouping and shared values.
-pub fn feed_parquet_counts(
-    feed: FrequencyFeed,
+fn page_count_layout(
     g: parquet.ColumnGroup,
-    name: String,
-) -> Result[(), FrequencyError] {
-    if feed.distinct {
-        return Error(DifferentLayout)
+    keys: List[String],
+    distinct: Option[String],
+) -> Option[(RunLayout, u64, u64)] {
+    if list.len(keys) > 2 {
+        return None
     }
-    let mut c = 0u64
+    let mut names = clone(keys)
+    if let Some(name) = distinct {
+        list.push(mut names, clone(name))
+    }
+    if list.len(names) > 2 {
+        return None
+    }
     let fields = parquet.group_fields(g)
-    while c < list.len(fields) && fields[c].name != name {
-        c += 1
+    let mut projected: List[RunField] = []
+    let mut strings = list.len(fields)
+    let mut numbers = list.len(fields)
+    for name in names {
+        let mut c = 0u64
+        while c < list.len(fields) && fields[c].name != name {
+            c += 1
+        }
+        if c == list.len(fields) {
+            return None
+        }
+        let Some(kind) = fields[c].kind else {
+            return None
+        }
+        let dtype = type_of_kind(kind)
+        if family(dtype) == Chars && strings == list.len(fields) {
+            strings = c
+        } else if dtype == I64 || dtype == U64 || dtype == Micros {
+            numbers = c
+        } else {
+            return None
+        }
+        list.push(mut projected, RunField(name: clone(name), dtype))
     }
-    if c == list.len(fields) {
-        return Error(Frame(BadColumn(clone(name))))
+    if strings == list.len(fields) {
+        return None
     }
-    let n = parquet.group_rows(g)
-    if n > MAX_ROWS {
-        return Error(Frame(LengthMismatch(n, MAX_ROWS)))
-    }
-    let storage = parquet.col_layout(g, c)
-    if !parquet.group_all_pass(g)
-        || (storage != VarLayout && storage != DictVarLayout)
-        || (storage == DictVarLayout && fields[c].nullable)
-        || !list.is_empty(parquet.col_valid(g, c)) {
-        let f = from_parquet_group(g) ?=> |e| Frame(take e)
-        return feed_frequencies(feed, f, [clone(name)], None, [], [])
-    }
-    let Some(kind) = fields[c].kind else {
-        return Error(Frame(Parquet(Unsupported(clone(name)))))
+    let suffix = if option.is_some(distinct) {
+        list.pop(mut projected)
+    } else {
+        None
     }
     let layout = RunLayout(
-        keys: links([RunField(name: clone(name), dtype: type_of_kind(kind))]),
-        distinct: None,
+        keys: links(take projected),
+        distinct: take suffix,
         sums: None,
         mins: None,
     )
+    Some((take layout, strings, numbers))
+}
+
+/// Count the selected Parquet rows by key with an optional distinct count.
+/// A string key alone or paired with a 64-bit integer can stay on the
+/// decoded page until its block is sent. Other types use the frame feed.
+pub fn feed_parquet_counts(
+    feed: FrequencyFeed,
+    g: parquet.ColumnGroup,
+    keys: List[String],
+    distinct: Option[String],
+) -> Result[(), FrequencyError] {
+    if feed.distinct != option.is_some(distinct) {
+        return Error(DifferentLayout)
+    }
+    let rows = parquet.group_rows(g)
+    if rows > MAX_ROWS {
+        return Error(Frame(LengthMismatch(rows, MAX_ROWS)))
+    }
+    let Some((take layout, c, other)) = page_count_layout(g, keys, distinct) else {
+        let f = from_parquet_group(g) ?=> |e| Frame(take e)
+        return feed_frequencies(feed, f, keys, distinct, [], [])
+    }
     let s = row_shape(layout, true)
+    let n = parquet.group_surviving_rows(g)
+    // An empty selection can leave the columns undecoded. Still send the
+    // layout so an incompatible or stopped lane reports its usual error.
+    if n == 0 {
+        return send_block(feed, layout, s, new_rows())
+    }
+    let picks = if parquet.group_all_pass(g) {
+        []
+    } else {
+        valid_rows(mask_from_byte_flags(parquet.group_row_mask(g)))
+    }
+    let mut values: List[u64] = []
+    let mut present: Bytes = []
+    if list.len(s.keys) == 2 {
+        list.reserve(mut values, n)
+        list.reserve(mut present, n)
+        parquet.col_gather_u64(g, other, mut values, mut present)
+    }
+    let selected = PageSelection(picks: take picks, values: take values, present: take present)
     let offsets = parquet.col_var_offsets(g, c)
     let data = parquet.col_raw_bytes(g, c)
     let ids = parquet.col_dict_ids(g, c)
+    let valid = parquet.col_valid(g, c)
     let mut recent = list.filled(NEAR_TRIAL * 2, 0u64)
     let mut lo = 0u64
     let mut used = 0u64
@@ -747,11 +867,23 @@ pub fn feed_parquet_counts(
         let (
             next,
             stop,
-        ) = count_page_strings(data, offsets, ids, lo, hi, mut recent, mut out.words, mut used)
+        ) = count_page_strings(
+            s,
+            data,
+            offsets,
+            ids,
+            valid,
+            selected,
+            lo,
+            hi,
+            mut recent,
+            mut out.words,
+            mut used,
+        )
         list.truncate(mut out.words, stop)
         lo = next
         if stop * 8 + used >= SEND_BYTES || lo == n {
-            take_spans(data, s.width, 1, mut out, 0, stop / s.width)
+            take_spans(data, s.width, s.texts[0].at, mut out, 0, stop / s.width)
             if lo != n {
                 send_block(feed, layout, s, replace(mut out, open_block(s, n - lo)))?
                 used = 0

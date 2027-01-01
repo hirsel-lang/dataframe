@@ -1290,7 +1290,7 @@ fn check_page_projections(
     assert(!result.is_ok(from_parquet_group_lengths(g, [("absent", "n")])))
     assert(!result.is_ok(from_parquet_group_lengths(g, [("i", "n")])))
     assert(!result.is_ok(from_parquet_group_lengths(g, [("key", "n"), ("key", "m")])))
-    feed_parquet_counts(feeds.0, g, "key") ?=> |_| "page feed"
+    feed_parquet_counts(feeds.0, g, ["key"], None) ?=> |_| "page feed"
     feed_frequencies(feeds.1, f, ["key"], None, [], []) ?=> |_| "frame feed"
     Ok(())
 }
@@ -1360,5 +1360,145 @@ fn page_lengths_and_counts_match_frame_rows(_fixtures: Dir, scratch: Dir, tasks:
     for i in 0u64 .. 8192 {
         assert(same_cell(actual.top[i].key[0], expected.top[i].key[0]))
         assert(actual.top[i].rows == expected.top[i].rows)
+    }
+}
+
+type PageComparison {
+    page: FrequencyFeed,
+    frame: FrequencyFeed,
+    keys: List[String],
+    distinct: Option[String],
+}
+
+fn compare_page_keys(g: parquet.ColumnGroup, test: PageComparison) -> Result[(), FrequencyError] {
+    let f = from_parquet_group(g) ?=> |e| Frame(take e)
+    if parquet.group_all_pass(g) {
+        let dict = parquet.group_index(g) == 1
+        assert((parquet.col_layout(g, 0) == DictVarLayout) == dict)
+        let Error(
+            Frame(BadColumn("absent")),
+        ) = feed_parquet_counts(test.page, g, ["absent"], test.distinct) else {
+            fail("accepted missing key")
+        }
+        let wrong = if option.is_some(test.distinct) {
+            None
+        } else {
+            Some("id")
+        }
+        let Error(DifferentLayout) = feed_parquet_counts(test.page, g, test.keys, wrong) else {
+            fail("accepted mismatched distinct setting")
+        }
+        // Mixing the feeds must combine a key in the same lane and bucket.
+        feed_frequencies(test.page, f, test.keys, test.distinct, [], [])?
+        feed_frequencies(test.frame, f, test.keys, test.distinct, [], [])?
+    }
+    feed_parquet_counts(test.page, g, test.keys, test.distinct)?
+    feed_frequencies(test.frame, f, test.keys, test.distinct, [], [])
+}
+
+@test
+fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+    let mut w = result
+        .unwrap(parquet.writer(
+        [
+            parquet.Column(name: "key", kind: Blob, nullable: true),
+            parquet.Column(name: "id", kind: Int(64), nullable: true),
+            parquet.Column(name: "u", kind: Uint(64), nullable: true),
+            parquet.Column(name: "bucket", kind: Int(32), nullable: false),
+        ],
+        Uncompressed,
+        4096,
+    ))
+    for i in 0u64 .. 8192 {
+        let k = if i < 4096 {
+            i
+        } else {
+            i % 23
+        }
+        if k % 43 == 0 {
+            parquet.push_null(mut w)
+        } else if k <= 14 {
+            parquet.push_bytes(mut w, list.filled(k - 1, 0u8))
+        } else {
+            let mut raw = list.filled(320, 0u8)
+            list.put_word_le(mut raw, k)
+            parquet.push_bytes(mut w, raw)
+        }
+        // A real word with the null hash still has to form its own group.
+        match i % 17 {
+            0 => parquet.push_null(mut w),
+            1 => parquet.push_i64(mut w, signed_of(NULL_WORD ^ SIGN)),
+            2 => parquet.push_i64(mut w, int.I64_MIN),
+            3 => parquet.push_i64(mut w, int.I64_MAX),
+            _ => parquet.push_i64(mut w, int.narrow(k)),
+        }
+        if i % 7 == 0 {
+            parquet.push_null(mut w)
+        } else {
+            parquet.push_u64(mut w, int.U64_MAX - i % 19)
+        }
+        parquet.push_i64(
+            mut w,
+            if i % 3 == 0 {
+                0
+            } else {
+                2
+            },
+        )
+    }
+    let raw = parquet.finish(take w)
+    let l = parquet.limits()
+    let file = result.unwrap(parquet.open(raw, l))
+    let cases: List[
+        (List[String], Option[String]),
+    ] = [
+        (["key"], None),
+        (["id", "key"], None),
+        (["key", "u"], None),
+        (["key"], Some("id")),
+        (["u"], Some("key")),
+        (["bucket", "key"], None),
+    ]
+    let filters: List[
+        Option[parquet.Pred],
+    ] = [None, Some(Eq("bucket", Signed(0))), Some(Eq("bucket", Signed(1)))]
+    for (keys, distinct) in cases {
+        let pairs = option.is_some(distinct)
+        let page = frequency_input(tasks, scratch, 32768, 2, pairs)
+        let frame = frequency_input(tasks, scratch, 12582912, 1, pairs)
+        for filter in filters {
+            let query = parquet.Query(columns: None, groups: None, filter: clone(filter))
+            let plan = result.unwrap(parquet.plan(file, query))
+            let test = PageComparison(
+                page: frequency_feed(page),
+                frame: frequency_feed(frame),
+                keys: clone(keys),
+                distinct: clone(distinct),
+            )
+            let checked = result
+                .unwrap(parquet.fold_column_groups(file, plan, raw, [], l, test, compare_page_keys))
+            if option.is_none(filter) {
+                assert(list.len(checked) == 2)
+            }
+            for take answer in take checked {
+                result.unwrap(take answer)
+            }
+        }
+        let actual = result.unwrap(finish_frequencies(take page, 8192, ByKey))
+        let expected = result.unwrap(finish_frequencies(take frame, 8192, ByKey))
+        assert(
+            actual.io.blocks > 0
+                && expected.io.blocks
+                    == 0, "key \(keys[0]) page \(actual.io.blocks) frame \(expected.io.blocks)",
+        )
+        assert(actual.groups == expected.groups && actual.groups > 0)
+        assert(list.len(actual.top) == actual.groups && list.len(expected.top) == actual.groups)
+        for i in 0u64 .. actual.groups {
+            assert(actual.top[i].rows == expected.top[i].rows)
+            assert(actual.top[i].distinct == expected.top[i].distinct)
+            for j in 0u64 .. list.len(keys) {
+                assert(same_cell(actual.top[i].key[j], expected.top[i].key[j]))
+            }
+        }
     }
 }

@@ -19,11 +19,17 @@ for part in frames {
 let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinct))
 ```
 
-For a count by one column, call `feed_parquet_counts(feed, g, "key")` inside the
-Parquet fold. It has the same result as feeding the selected frame with `["key"]`,
-no distinct column and no measures. For dense strings it combines repeated keys
-while the decoded page is available. The lanes receive owned copies of the keys
-and combine counts across blocks, including collisions in the worker's local table.
+Inside a Parquet fold, `feed_parquet_counts(feed, g, ["key"], Some("id"))`
+counts the selected rows by key and their distinct non-null IDs. Use `None`
+to count rows alone or pass several column names for a composite key. The
+result is the same as feeding the selected frame with no sums or minima.
+
+One string or binary column can stay on the decoded page, alone or with an
+I64, U64 or Micros column in either position. The second field can be another
+key or the distinct value. Workers combine matches after checking nulls and
+the entire key. Each outgoing block owns its long strings. The lanes combine
+counts across blocks and local hash collisions. Other layouts use the frame
+feed.
 
 - `summary.groups` counts all observed keys, including a null key.
   With no key columns, any nonempty input forms one group. An empty stream has zero groups.
