@@ -182,7 +182,11 @@ pub fn main(
         if stream {
             return ordered_bench(q, root, hits, repeats, workspace, clock, out)
         }
-        return frequency_bench(q, root, hits, repeats, workspace, clock, out)
+        let lanes: u64 = match args.get(argv, 4) {
+            Some(n) => int.parse(n) ?=> |_| "provide a lane count",
+            None => 1,
+        }
+        return frequency_bench(tasks, lanes, q, root, hits, repeats, workspace, clock, out)
     }
     if q == "parallel-join" || q == "parallel-groups" {
         let workers: u64 = int.parse(option.unwrap(args.get(argv, 3)))

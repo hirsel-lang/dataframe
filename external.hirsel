@@ -1,6 +1,6 @@
 /// Bounded exact frequencies, with an optional non-null distinct count and
 /// integer sums. Ties use ascending key order, nulls last.
-pub type FrequencyOrder: key = MostRows | MostDistinct | ByKey
+pub type FrequencyOrder: key + cross = MostRows | MostDistinct | ByKey
 
 pub type Frequency {
     key: List[parquet.Cell],
@@ -15,12 +15,17 @@ pub type Frequencies {
     io: spill.Stats,
 }
 
-pub type FrequencyError =
-    Frame(Fault)
-    | Sort(spill.Fault)
-    | DifferentLayout
-    | NoDistinctColumn
-    | CountOverflow
+pub type FrequencyError = Frame(Fault) | Sort(spill.Fault) | DifferentLayout | NoDistinctColumn
+
+/// The lanes share memory_bytes and scratch_bytes. A table with distinct set
+/// accepts only batches with a distinct column, and one without it refuses them.
+pub type FrequencyConfig: plain + cross {
+    memory_bytes: u64,
+    scratch_bytes: u64,
+    fan_in: u64,
+    lanes: u64,
+    distinct: bool,
+}
 
 type RunField: shareable + cross {
     name: String,
@@ -36,34 +41,58 @@ type RunLayout: shareable + cross {
 pub opaque type FrequencyBatch: shareable + cross {
     layout: RunLayout,
     rows: Shared[RunRows],
-    direct_typed: Option[Shared[DirectTyped]],
 }
 
+/// Records grouped by partition. Partition p holds rows[bounds[p] .. bounds[p + 1]].
 type RunRows: shareable + cross {
     data: Bytes,
-    ends: List[(u64, u64)],
-}
-
-type DirectTyped: shareable + cross {
-    data: Bytes,
-    stride: u64,
-    key_width: u64,
+    rows: List[spill.Row],
+    bounds: List[u64],
 }
 
 pub opaque type FrequencyTable {
     layout: Option[RunLayout],
-    sorter: spill.Sorter,
+    distinct: bool,
+    intake: Option[Lanes],
+    owners: Option[Lanes],
 }
 
+/// Starts the lanes. Each takes an equal share of the memory and scratch. With
+/// a distinct column, a second group of lanes counts the pairs of the first and
+/// takes a quarter of both.
 pub fn frequencies(
+    tasks: Tasks,
     scratch: Dir,
-    memory_bytes: u64,
-    scratch_bytes: u64,
-    fan_in: u64,
+    config: FrequencyConfig,
 ) -> Result[FrequencyTable, FrequencyError] {
-    let c = spill.Config(memory_bytes: memory_bytes, scratch_bytes: scratch_bytes, fan_in: fan_in)
-    let sorter = spill.open(scratch, c) ?=> |e| Sort(take e)
-    Ok(FrequencyTable(layout: None, sorter: take sorter))
+    let FrequencyConfig(memory_bytes, scratch_bytes, fan_in, lanes, distinct) = config
+    if lanes == 0 || lanes > PARTITIONS {
+        return Error(Sort(InvalidConfig))
+    }
+    let share = scoped fn(quarters: u64) -> spill.Config {
+        spill.Config(
+            memory_bytes: memory_bytes / 4 * quarters / lanes,
+            scratch_bytes: scratch_bytes / 4 * quarters / lanes,
+            fan_in: fan_in,
+        )
+    }
+    if !distinct {
+        let intake = start_lanes(tasks, scratch, share(4), lanes)?
+        return Ok(FrequencyTable(layout: None, distinct, intake: Some(take intake), owners: None))
+    }
+    let intake = start_lanes(tasks, scratch, share(3), lanes)?
+    let owners = start_lanes(tasks, scratch, share(1), lanes)?
+    for feed in intake.feeds {
+        for owner in owners.feeds {
+            conn.send(feed, Route(conn.client(owner))) ?=> |_| Sort(Poisoned)
+        }
+    }
+    Ok(FrequencyTable(
+        layout: None,
+        distinct,
+        intake: Some(take intake),
+        owners: Some(take owners),
+    ))
 }
 
 fn run_field(c: Column) -> RunField {
@@ -87,6 +116,36 @@ fn run_fields(
         list.push(mut columns, i)
     }
     Ok(links(take fields))
+}
+
+/// One block of a fixed-width column. Words of a key are in sort order.
+type Block {
+    words: List[u64],
+    known: List[u64],
+}
+
+fn load_block(b: Body, rows: Rows, lo: u64, hi: u64, mut block: Block) {
+    load(b, rows, lo, hi, mut block.words, mut block.known)
+}
+
+fn block_valid(block: Block, i: u64) -> bool noalloc {
+    block.known[i / 64] >> (i % 64) & 1 != 0
+}
+
+fn pack_word(mut out: Bytes, dtype: DType, block: Block, i: u64) {
+    if !block_valid(block, i) {
+        list.push(mut out, 1)
+        return
+    }
+    list.push(mut out, 0)
+    let word = block.words[i]
+    if dtype == I32 {
+        list.put_word_be(mut out, int.truncate::[u64, u32](word) ^ 0x80000000u32)
+    } else if dtype == U32 {
+        list.put_word_be(mut out, int.truncate::[u64, u32](word))
+    } else {
+        list.put_word_be(mut out, word)
+    }
 }
 
 fn pack_run_field(mut out: Bytes, b: Body, row: u64, last: bool) {
@@ -119,79 +178,6 @@ fn pack_run_field(mut out: Bytes, b: Body, row: u64, last: bool) {
     }
 }
 
-/// Build the existing sorter record directly for the common Q33 shape. This
-/// path is deliberately narrow. It only accepts plain, all-valid numeric
-/// columns, so null masks and encoded/run bodies continue through the generic
-/// encoder with their existing byte representation. The fixed key/value
-/// widths let push_frequencies derive slices from one packed byte stream and
-/// avoid materialising an `(end, stop)` pair for every row.
-fn direct_numeric_ready(b: Body, dtype: DType) -> bool {
-    if b.dtype != dtype || b.nulls.nulls != 0 {
-        return false
-    }
-    match b.data {
-        I32s(..) | I64s(..) | Coded(..) => true,
-        Runs(_, values) => {
-            let inner = view values
-            inner.nulls.nulls == 0
-                && match inner.data {
-                    I32s(..) | I64s(..) => true,
-                    Flags(..)
-                        | U32s(..)
-                        | U64s(..)
-                        | F32s(..)
-                        | F64s(..)
-                        | Vars(..)
-                        | Coded(..)
-                        | Runs(..) => false,
-                }
-        },
-        Flags(..)
-            | U32s(..)
-            | U64s(..)
-            | F32s(..)
-            | F64s(..)
-            | Vars(..) => false,
-    }
-}
-
-fn direct_typed_rows(
-    rows: Rows,
-    key0: Body,
-    key1: Body,
-    sum0: Body,
-    sum1: Body,
-) -> Option[DirectTyped] {
-    if !direct_numeric_ready(key0, I64)
-        || !direct_numeric_ready(key1, I32)
-        || !direct_numeric_ready(sum0, I32)
-        || !direct_numeric_ready(sum1, I32) {
-        return None
-    }
-    let n = row_total(rows)
-    // key: two valid numeric fields (1+8 and 1+4), value: two I32 totals
-    // encoded as width marker + four-byte payload. This is the same byte
-    // sequence emitted by the generic path for every accepted row.
-    let key_width = 14u64
-    let stride = key_width + 10u64
-    let mut out: Bytes = list.with_capacity(n * stride)
-    for i in 0u64 .. n {
-        let row = row_at(rows, i)
-        list.push(mut out, 0)
-        list.put_word_be(mut out, order_number(key0, row))
-        list.push(mut out, 0)
-        list.put_word_be(
-            mut out,
-            int.truncate::[u64, u32](order_number(key1, row)) ^ 0x80000000u32,
-        )
-        list.push(mut out, 4)
-        list.put_word_le(mut out, int.truncate::[u64, u32](order_number(sum0, row) ^ SIGN))
-        list.push(mut out, 4)
-        list.put_word_le(mut out, int.truncate::[u64, u32](order_number(sum1, row) ^ SIGN))
-    }
-    Some(DirectTyped(data: take out, stride, key_width))
-}
-
 type LocalGroups {
     reps: List[u32],
     weights: List[i64],
@@ -212,12 +198,6 @@ fn local_groups(
     let n = row_total(rows)
     if n < 1024 || list.is_empty(columns) {
         return None
-    }
-    for i in measures {
-        let t = f.cols[i].body.dtype
-        if t != I32 && t != U32 {
-            return None
-        }
     }
     let mut keys: List[Column] = []
     for i in columns {
@@ -258,57 +238,8 @@ fn local_groups(
     Some(LocalGroups(reps: take reps, weights: take weights, sums: take sums))
 }
 
-fn frequency_batch_direct_typed(
-    f: Frame,
-    keys: List[String],
-    sums: List[String],
-) -> Result[Option[FrequencyBatch], Fault] {
-    if list.len(keys) != 2 || list.len(sums) != 2 {
-        return Ok(None)
-    }
-    let mut columns: List[u64] = []
-    let mut measures: List[u64] = []
-    let fields = run_fields(f, keys, false, mut columns)?
-    let totals = run_fields(f, sums, true, mut measures)?
-    let rows = live_rows(f)
-    let key0 = view f.cols[columns[0]].body
-    let key1 = view f.cols[columns[1]].body
-    let sum0 = view f.cols[measures[0]].body
-    let sum1 = view f.cols[measures[1]].body
-    let direct = direct_typed_rows(
-        rows,
-        key0,
-        key1,
-        sum0,
-        sum1,
-    )
-    let Some(take direct) = direct else {
-        return Ok(None)
-    }
-    let layout = RunLayout(keys: take fields, distinct: None, sums: take totals)
-    Ok(Some(FrequencyBatch(
-        layout: take layout,
-        rows: shared.new(RunRows(data: [], ends: [])),
-        direct_typed: Some(shared.new(take direct)),
-    )))
-}
-
-/// Typed frequency entry point. The fixed numeric shape uses the strided
-/// record builder. Other shapes and encodings retain the generic byte path.
-pub fn frequency_batch_typed(
-    f: Frame,
-    keys: List[String],
-    sums: List[String],
-) -> Result[FrequencyBatch, Fault] {
-    let direct = frequency_batch_direct_typed(f, clone(keys), clone(sums))?
-    if let Some(take direct) = direct {
-        return Ok(take direct)
-    }
-    frequency_batch(f, keys, None, sums)
-}
-
 /// Encode only visible rows. Each result owns its buffers and can be
-/// prepared on a worker. The distinct suffix sorts after the whole key.
+/// prepared on a worker.
 pub fn frequency_batch(
     f: Frame,
     keys: List[String],
@@ -331,75 +262,93 @@ pub fn frequency_batch(
             }
             let rows = live_rows(f)
             let local = local_groups(f, rows, columns, extra, measures)
-            let n = match local {
-                None => row_total(rows),
-                Some(chunk) => list.len(chunk.reps),
+            let picked = match local {
+                None => take rows,
+                Some(chunk) => {
+                    let mut reps: List[u32] = list.with_capacity(list.len(chunk.reps))
+                    for at in chunk.reps {
+                        list.push(mut reps, int.narrow(row_at(rows, int.widen(at))))
+                    }
+                    Listed(take reps)
+                },
+            }
+            let n = row_total(picked)
+            let layout = RunLayout(keys: take fields, distinct: take suffix, sums: take totals)
+            let wide = wide_sums(layout)
+            if let Some(i) = extra {
+                list.push(mut columns, i)
             }
             let mut out: Bytes = list.with_capacity(
-                n * (list.len(columns) + list.len(measures)) * 9,
+                n * (list.len(columns) * 9 + 4 + state_width(wide)),
             )
-            let mut ends: List[(u64, u64)] = list.with_capacity(n)
-            for i in 0u64 .. n {
-                let at = match local {
-                    None => i,
-                    Some(chunk) => int.widen(chunk.reps[i]),
-                }
-                let row = row_at(rows, at)
-                let start = list.len(out)
-                for j in 0u64 .. list.len(columns) {
-                    let last = j + 1 == list.len(columns) && option.is_none(extra)
-                    pack_run_field(mut out, f.cols[columns[j]].body, row, last)
-                }
-                let prefix = list.len(out) - start
-                if let Some(k) = extra {
-                    pack_run_field(mut out, f.cols[k].body, row, true)
-                }
-                let end = list.len(out)
-                if option.is_some(extra) {
-                    // The sorter rejects keys longer than u32 before the fold.
-                    list.put_word_le(mut out, int.truncate::[u64, u32](prefix))
-                }
-                match local {
-                    None => {
-                        for k in measures {
-                            let b = view f.cols[k].body
-                            if body_valid(b, row) {
-                                let word = order_number(b, row) ^ SIGN
-                                if b.dtype == I32 {
-                                    list.push(mut out, 4)
-                                    list.put_word_le(mut out, int.truncate::[u64, u32](word))
-                                } else {
-                                    list.push(mut out, 8)
-                                    list.put_word_le(mut out, word)
-                                }
-                            } else {
-                                list.push(mut out, 0)
-                            }
-                        }
-                    },
-                    Some(chunk) => {
-                        for values in chunk.sums {
-                            let total = values[i]
-                            if total.seen == 0 {
-                                list.push(mut out, 0)
-                            } else {
-                                if total.high != signed_of(total.low) >> 63 {
-                                    return Error(SumOverflow("local aggregation"))
-                                }
-                                list.push(mut out, 8)
-                                list.put_word_le(mut out, total.low)
-                            }
-                        }
-                        list.put_word_le(mut out, int.narrow::[i64, u32](chunk.weights[i]))
-                    },
-                }
-                list.push(mut ends, (end, list.len(out)))
+            let mut records: List[spill.Row] = list.with_capacity(n)
+            let mut keyed: List[Block] = []
+            for _ in columns {
+                list.push(mut keyed, Block(words: [], known: []))
             }
-            let layout = RunLayout(keys: take fields, distinct: take suffix, sums: take totals)
+            let mut summed: List[Block] = []
+            for _ in measures {
+                list.push(mut summed, Block(words: [], known: []))
+            }
+            let final_column = list.len(columns)
+            let mut lo = 0u64
+            while lo < n {
+                let hi = order.min(lo + BLOCK, n)
+                for j in 0u64 .. list.len(columns) {
+                    let b = view f.cols[columns[j]].body
+                    if family(b.dtype) != Chars {
+                        load_block(b, picked, lo, hi, mut keyed[j])
+                        order_words(family(b.dtype), mut keyed[j].words)
+                    }
+                }
+                for j in 0u64 .. list.len(measures) {
+                    load_block(f.cols[measures[j]].body, picked, lo, hi, mut summed[j])
+                }
+                for i in lo .. hi {
+                    let start = list.len(out)
+                    let mut prefix = 0u64
+                    for j in 0u64 .. list.len(columns) {
+                        if j + 1 == final_column {
+                            prefix = list.len(out) - start
+                        }
+                        let b = view f.cols[columns[j]].body
+                        if family(b.dtype) == Chars {
+                            pack_run_field(mut out, b, row_at(picked, i), j + 1 == final_column)
+                        } else {
+                            pack_word(mut out, b.dtype, keyed[j], i - lo)
+                        }
+                    }
+                    let end = list.len(out)
+                    let hash = hash_bytes(out, start, end)
+                    list.push(mut records, spill.Row(hash: hash, start: start, end: end))
+                    list.put_word_le(
+                        mut out,
+                        match local {
+                            None => 1u64,
+                            Some(chunk) => int.narrow::[i64, u64](chunk.weights[i]),
+                        },
+                    )
+                    for j in 0u64 .. list.len(measures) {
+                        let total = match local {
+                            None => if block_valid(summed[j], i - lo) {
+                                total_from_i64(signed_of(summed[j].words[i - lo]), 1)
+                            } else {
+                                total_from_i64(0, 0)
+                            },
+                            Some(chunk) => chunk.sums[j][i],
+                        }
+                        put_total(mut out, wide[j], total)
+                    }
+                    if option.is_some(extra) {
+                        // A lane rejects keys longer than u32 before it reads this.
+                        list.put_word_le(mut out, int.truncate::[u64, u32](prefix))
+                    }
+                }
+                lo = hi
+            }
             Ok(FrequencyBatch(
                 layout: take layout,
-                rows: shared.new(RunRows(data: take out, ends: take ends)),
-                direct_typed: None,
+                rows: shared.new(partition_rows(take out, records)),
             ))
         },
     ))
@@ -431,11 +380,16 @@ fn same_layout(a: RunLayout, b: RunLayout) -> bool {
     same_distinct && same_run_fields(a.keys, b.keys) && same_run_fields(a.sums, b.sums)
 }
 
-/// A schema mismatch leaves the table unchanged. A sort failure poisons it.
+/// A schema mismatch leaves the table unchanged. Lanes group the batch after
+/// this returns, so their failure is reported by a later push or by
+/// finish_frequencies. It poisons the table.
 pub fn push_frequencies(
     mut table: FrequencyTable,
     take batch: FrequencyBatch,
 ) -> Result[(), FrequencyError] {
+    if option.is_some(batch.layout.distinct) != table.distinct {
+        return Error(DifferentLayout)
+    }
     if let Some(schema) = table.layout {
         if !same_layout(schema, batch.layout) {
             return Error(DifferentLayout)
@@ -443,32 +397,20 @@ pub fn push_frequencies(
     } else {
         table.layout = Some(clone(batch.layout))
     }
-    if let Some(direct) = batch.direct_typed {
-        let stride = direct.stride
-        let key_width = direct.key_width
-        let mut at = 0u64
-        while at < list.len(direct.data) {
-            spill.push(
-                mut table.sorter,
-                list.slice(direct.data, at, at + key_width),
-                list.slice(direct.data, at + key_width, at + stride),
-            )
-                ?=> |e| Sort(take e)
-            at += stride
-        }
+    let Some(lanes) = view table.intake else {
+        return Error(Sort(Poisoned))
+    }
+    if feed_all(
+        lanes,
+        scoped fn() -> Delivery {
+            Records(clone(batch))
+        },
+    ) {
         return Ok(())
     }
-    let mut at = 0u64
-    for (end, stop) in batch.rows.ends {
-        spill.push(
-            mut table.sorter,
-            list.slice(batch.rows.data, at, end),
-            list.slice(batch.rows.data, end, stop),
-        )
-            ?=> |e| Sort(take e)
-        at = stop
-    }
-    Ok(())
+    let lanes = option.unwrap(replace(mut table.intake, None))
+    let _ = join_lanes(take lanes)?
+    Error(Sort(Poisoned))
 }
 
 fn read_run_field(input: Bytes, mut at: u64, dtype: DType, last: bool) -> parquet.Cell {
@@ -518,186 +460,111 @@ fn read_run_field(input: Bytes, mut at: u64, dtype: DType, last: bool) -> parque
     }
 }
 
-type Kept = (u64, u64, u64)
-
-type FrequencyFold {
-    n: u64,
-    key: Bytes,
-    count: u64,
-    distinct: u64,
-    totals: List[Total],
-    best: List[Frequency],
-    rank: heap.Heap[Kept],
-}
-
-fn finish_frequency(
-    mut state: FrequencyFold,
-    layout: RunLayout,
-    k: u64,
-    by: FrequencyOrder,
-) -> Result[(), FrequencyError] {
-    if state.count == 0 {
-        return Ok(())
-    }
-    let score = match by {
-        MostRows => state.count,
-        MostDistinct => state.distinct,
-        ByKey => 0u64,
-    }
-    let ordinal = int.U64_MAX - state.n
-    state.n += 1
-    let mut keep = k > 0
-    if heap.len(state.rank) == k {
-        if let Some(worst) = heap.peek(state.rank) {
-            keep = score > worst.0
-        }
-    }
-    for i in 0u64 .. list.len(state.totals) {
-        let t = state.totals[i]
-        if t.high != signed_of(t.low) >> 63 {
-            let fields = parts(layout.sums)
-            return Error(Frame(SumOverflow(clone(fields[i].head.name))))
-        }
-    }
-    if !keep {
-        return Ok(())
-    }
+fn read_winner(layout: RunLayout, wide: List[bool], data: Bytes, e: Entry) -> Frequency {
+    let input = list.slice(data, e.start, e.key_end)
     let mut key: List[parquet.Cell] = []
     let mut at = 0u64
     let fields = parts(layout.keys)
     for j in 0u64 .. list.len(fields) {
         let last = j + 1 == list.len(fields) && option.is_none(layout.distinct)
-        list.push(mut key, read_run_field(state.key, mut at, fields[j].head.dtype, last))
+        list.push(mut key, read_run_field(input, mut at, fields[j].head.dtype, last))
     }
+    let value = list.slice(data, e.key_end, e.end)
     let mut sums: List[parquet.Cell] = []
-    for t in state.totals {
+    let mut i = 8u64
+    for w in wide {
         list.push(
             mut sums,
-            if t.seen == 0 {
+            if value[i] == 0 {
                 Missing
             } else {
-                Signed(signed_of(t.low))
+                Signed(signed_of(list.word_le(value, i + 1)))
             },
         )
+        i += total_width(w)
     }
-    let out = Frequency(key: take key, rows: state.count, distinct: state.distinct, sums: take sums)
-    let slot = list.len(state.best)
-    if slot < k {
-        heap.push(mut state.rank, (score, ordinal, slot))
-        list.push(mut state.best, take out)
-    } else {
-        let (_, _, i) = option.unwrap(heap.pop(mut state.rank))
-        heap.push(mut state.rank, (score, ordinal, i))
-        state.best[i] = take out
-    }
-    Ok(())
+    Frequency(
+        key: take key,
+        rows: list.word_le(value, 0),
+        distinct: if option.is_some(layout.distinct) {
+            list.word_le(value, i)
+        } else {
+            0
+        },
+        sums: take sums,
+    )
 }
 
-fn fold_record(
-    mut acc: FrequencyFold,
-    layout: RunLayout,
-    key: Bytes,
-    value: Bytes,
-    first: bool,
-    k: u64,
-    by: FrequencyOrder,
-) -> Result[(), FrequencyError] {
-    let extended = option.is_some(layout.distinct)
-    let end: u64 = if extended {
-        int.widen(list.word_le::[u32](value, 0))
-    } else {
-        list.len(key)
-    }
-    let prefix = list.slice(key, 0, end)
-    if first && (acc.count == 0 || !extended || acc.key != prefix) {
-        finish_frequency(mut acc, layout, k, by)?
-        list.clear(mut acc.key)
-        list.append(mut acc.key, prefix)
-        acc.count = 0
-        acc.distinct = 0
-        for i in 0u64 .. list.len(acc.totals) {
-            acc.totals[i] = total_from_i64(0, 0)
-        }
-    }
-    if first && extended && key[end] == 0 {
-        acc.distinct += 1
-    }
-    let mut at = if extended {
-        4u64
-    } else {
-        0u64
-    }
-    for i in 0u64 .. list.len(acc.totals) {
-        let width = value[at]
-        if width != 0 {
-            let word = if width == 4 {
-                word_i32(list.word_le::[i32](value, at + 1))
-            } else {
-                list.word_le(value, at + 1)
-            }
-            add_word(mut acc.totals[i], Signed, word)
-        }
-        at += 1 + int.widen::[u8, u64](width)
-    }
-    let weight = if at == list.len(value) {
-        1u64
-    } else {
-        int.widen(list.word_le::[u32](value, at))
-    }
-    if int.U64_MAX - acc.count < weight {
-        return Error(CountOverflow)
-    }
-    acc.count += weight
-    Ok(())
+fn add_io(mut a: spill.Stats, b: spill.Stats) {
+    a.runs += b.runs
+    a.passes = order.max(a.passes, b.passes)
+    a.bytes_read += b.bytes_read
+    a.bytes_written += b.bytes_written
+    a.peak_scratch_bytes += b.peak_scratch_bytes
 }
 
-/// k=0 computes exact cardinality without retaining rows. The single-group
-/// accumulator is independent of the number of distinct values in that group.
+/// k=0 computes exact cardinality without retaining rows.
 pub fn finish_frequencies(
     take input: FrequencyTable,
     k: u64,
     by: FrequencyOrder,
 ) -> Result[Frequencies, FrequencyError] {
-    let FrequencyTable(layout: take shape, sorter: take sorter) = take input
-    let layout = match take shape {
-        None => RunLayout(keys: None, distinct: None, sums: None),
-        Some(take l) => {
-            if by == MostDistinct && option.is_none(l.distinct) {
-                return Error(NoDistinctColumn)
-            }
-            take l
-        },
+    let FrequencyTable(layout: take shape, distinct, intake: take intake, owners: take owners) = take input
+    if by == MostDistinct && !distinct {
+        return Error(NoDistinctColumn)
     }
-    let mut state = FrequencyFold(
-        n: 0,
-        key: [],
-        count: 0,
-        distinct: 0,
-        totals: list.filled(list.len(parts(layout.sums)), total_from_i64(0, 0)),
-        best: [],
-        rank: heap.new(),
+    let Some(take intake) = take intake else {
+        return Error(Sort(Poisoned))
+    }
+    let finish = scoped fn() -> Delivery {
+        Finish(k, by)
+    }
+    if let Some(lanes) = view owners {
+        let _ = feed_all(lanes, finish)
+    }
+    let _ = feed_all(intake, finish)
+    let mut answers = join_lanes(take intake)?
+    let mut io = spill.Stats(
+        rows: 0,
+        groups: 0,
+        runs: 0,
+        passes: 0,
+        bytes_read: 0,
+        bytes_written: 0,
+        peak_scratch_bytes: 0,
     )
-    let io = spill.drain(
-        take sorter,
-        mut state,
-        scoped fn(
-            mut acc: FrequencyFold,
-            key: Bytes,
-            value: Bytes,
-            first: bool,
-        ) -> Result[(), FrequencyError] {
-            fold_record(mut acc, layout, key, value, first, k, by)
-        },
-    )
-        ?=> |e| match take e {
-            Visit(take f) => take f,
-            Sort(take f) => Sort(take f),
+    for a in answers {
+        io.rows += a.io.rows
+        io.groups += a.io.groups
+        add_io(mut io, a.io)
+    }
+    if let Some(take lanes) = take owners {
+        answers = join_lanes(take lanes)?
+        for a in answers {
+            add_io(mut io, a.io)
         }
-    finish_frequency(mut state, layout, k, by)?
-    let mut out: List[Frequency] = list.with_capacity(list.len(state.best))
-    while let Some((_, _, i)) = heap.pop(mut state.rank) {
-        list.push(mut out, clone(state.best[i]))
     }
-    list.reverse(mut out)
-    Ok(Frequencies(groups: state.n, top: take out, io: io))
+    let mut groups = 0u64
+    let mut ranked: List[(u64, Entry)] = []
+    for i in 0u64 .. list.len(answers) {
+        groups += answers[i].groups
+        for e in answers[i].entries {
+            list.push(mut ranked, (i, e))
+        }
+    }
+    list.sort(
+        mut ranked,
+        scoped fn(a: (u64, Entry), b: (u64, Entry)) -> Order {
+            entry_order(answers[a.0].data, a.1, answers[b.0].data, b.1)
+        },
+    )
+    let mut top: List[Frequency] = []
+    if let Some(layout) = shape {
+        let wide = wide_sums(layout)
+        for i in 0u64 .. order.min(k, list.len(ranked)) {
+            let (lane, e) = ranked[i]
+            list.push(mut top, read_winner(layout, wide, answers[lane].data, e))
+        }
+    }
+    Ok(Frequencies(groups: groups, top: take top, io: io))
 }

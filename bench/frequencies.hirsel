@@ -1,5 +1,6 @@
 fn frequency_once(
-    q: String,
+    tasks: Tasks,
+    lanes: u64,
     root: Dir,
     parts: List[dataframe.Frame],
     budget: u64,
@@ -8,17 +9,20 @@ fn frequency_once(
     sums: List[String],
     clock: Clock,
 ) -> Result[(dataframe.Frequencies, u64, u64, u64), String] {
-    let mut groups = dataframe.frequencies(root, budget, 64u64 << 30, 16)
+    let config = dataframe.FrequencyConfig(
+        memory_bytes: budget,
+        scratch_bytes: 64u64 << 30,
+        fan_in: 16,
+        lanes: lanes,
+        distinct: option.is_some(distinct),
+    )
+    let mut groups = dataframe.frequencies(tasks, root, config)
         ?=> |_| "workspace refused"
     let mut prepare = 0u64
     let mut push = 0u64
     for batch in parts {
         let start = host.mono_ns(clock)
-        let piece = if q == "q33" {
-            dataframe.frequency_batch_typed(batch, keys, sums)
-        } else {
-            dataframe.frequency_batch(batch, keys, distinct, sums)
-        } ?=> |_| "bad input"
+        let piece = dataframe.frequency_batch(batch, keys, distinct, sums) ?=> |_| "bad input"
         let ready = host.mono_ns(clock)
         dataframe.push_frequencies(mut groups, take piece) ?=> |_| "cannot enqueue run"
         prepare += ready - start
@@ -55,6 +59,8 @@ fn answer_digest(text: String) -> u64 {
 }
 
 pub fn frequency_bench(
+    tasks: Tasks,
+    lanes: u64,
     q: String,
     root: Dir,
     hits: String,
@@ -77,8 +83,6 @@ pub fn frequency_bench(
         "frequent-skew" => (["SearchPhrase"], None, []),
         "frequent-sparse" => (["MobilePhoneModel"], Some("UserID"), []),
         "q9" => (["RegionID"], Some("UserID"), []),
-        // Q23 control keeps the ordinary frequency path in the matrix while
-        // avoiding the Q33 two-key/two-sum specialization.
         "q23" => (["SearchPhrase"], Some("UserID"), []),
         "q33" => (["WatchID", "ClientIP"], None, ["IsRefresh", "ResolutionWidth"]),
         "q34" | "q35" => (["URL"], None, []),
@@ -127,7 +131,7 @@ pub fn frequency_bench(
             prepare,
             push,
             finish,
-        ) = frequency_once(q, root, batches, budget, keys, distinct, sums, clock)?
+        ) = frequency_once(tasks, lanes, root, batches, budget, keys, distinct, sums, clock)?
         let ns = host.mono_ns(clock) - start
         let text = frequency_output(result)
         let digest = answer_digest(text)

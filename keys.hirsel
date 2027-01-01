@@ -301,33 +301,35 @@ fn mix(w: u64) -> u64 noalloc {
     hi ^ lo
 }
 
-fn hash_span(chars: List[u8], start: u64, end: u64) -> u32 noalloc {
+fn mix_pair(a: u64, b: u64) -> u64 noalloc {
+    let (hi, lo) = int.mul_wide(a ^ 0x9e3779b97f4a7c15, b ^ 0xd6e8feb86659fd93)
+    hi ^ lo
+}
+
+/// Reads the last 16 bytes again instead of a partial block.
+fn hash_bytes(chars: List[u8], start: u64, end: u64) -> u64 noalloc {
     let n = end - start
     let mut h = mix(n)
-    let mut at = start
-    let limit = if n >= 8 {
-        end - 7
-    } else {
-        start
-    }
-    while at < limit {
-        let w: u64 = list.word_le(chars, at)
-        h = mix(h ^ w)
-        at += 8
-    }
-    if at < end {
-        let tail: u64 = if n >= 8 {
-            list.word_le(chars, end - 8)
-        } else {
-            let mut t = 0u64
-            while at < end {
-                t = (t << 8) | int.widen(chars[at])
-                at += 1
-            }
-            t
+    if n > 16 {
+        let mut at = start
+        while at + 16 < end {
+            h = mix_pair(list.word_le(chars, at), h ^ list.word_le::[u64](chars, at + 8))
+            at += 16
         }
-        h = mix(h ^ tail)
+        return mix_pair(list.word_le(chars, end - 16), h ^ list.word_le::[u64](chars, end - 8))
     }
+    if n >= 8 {
+        return mix_pair(list.word_le(chars, start), h ^ list.word_le::[u64](chars, end - 8))
+    }
+    let mut tail = 0u64
+    for at in start .. end {
+        tail = (tail << 8) | int.widen(chars[at])
+    }
+    mix(h ^ tail)
+}
+
+fn hash_span(chars: List[u8], start: u64, end: u64) -> u32 noalloc {
+    let h = hash_bytes(chars, start, end)
     int.truncate(h ^ (h >> 32))
 }
 

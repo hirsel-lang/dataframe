@@ -18,6 +18,7 @@ pkg_v1.Workspace(
             ("group.hirsel", "dataframe"),
             ("partial.hirsel", "dataframe"),
             ("external.hirsel", "dataframe"),
+            ("frequency_lanes.hirsel", "dataframe"),
             ("ordered.hirsel", "dataframe"),
             ("rank.hirsel", "dataframe"),
             ("expressions.hirsel", "dataframe"),
@@ -58,10 +59,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/spill",
                     major: 1,
-                    root: "sha256:b010df4dfaa4307ac710687dd6a58774895c6fd219e668881f15a55c52a04071",
+                    root: "sha256:7af50b9fe2d1752078b1e1620b06fde3376256a3360f571c90d0cbb67e59ee32",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/collections",
-                        rev: "550c088d5177414b7006111f84bf00eda2c339f1",
+                        rev: "455a27a71cafe93caa1b15c7e8f8d37b0caee7e1",
                         dir: Some("spill"),
                     ),
                     authority: [Dir],
