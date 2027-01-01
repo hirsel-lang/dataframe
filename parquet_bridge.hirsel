@@ -202,10 +202,91 @@ fn append_strings(
     }
 }
 
-/// Append the selected physical rows directly. Null and empty values both
-/// contribute zero bytes, but only the column validity mask marks nulls.
-fn append_selected_strings(mut onto: Body, g: parquet.ColumnGroup, c: u64, picks: List[u32]) {
-    if let Vars(mut offsets, mut chars) = onto.data {
+fn gather_bytes[T: plain](
+    mut xs: List[T],
+    raw: Bytes,
+    picks: List[u32],
+    zero: T,
+    value: fn(Bytes, u64) -> T noalloc,
+) {
+    let base = list.len(xs)
+    list.fill(mut xs, list.len(picks), zero)
+    for i in 0u64 .. list.len(picks) {
+        xs[base + i] = value(raw, int.widen(picks[i]))
+    }
+}
+
+fn append_selected_words(mut onto: Data, raw: Bytes, picks: List[u32]) {
+    match onto {
+        Flags(mut xs) => gather_bytes(
+            mut xs,
+            raw,
+            picks,
+            0u8,
+            fn(b, i) noalloc {
+                b[i]
+            },
+        ),
+        I32s(mut xs) => gather_bytes(
+            mut xs,
+            raw,
+            picks,
+            0i32,
+            fn(b, i) noalloc {
+                int.truncate(list.word_le::[u32](b, i * 4))
+            },
+        ),
+        U32s(mut xs) => gather_bytes(
+            mut xs,
+            raw,
+            picks,
+            0u32,
+            fn(b, i) noalloc {
+                list.word_le(b, i * 4)
+            },
+        ),
+        F32s(mut xs) => gather_bytes(
+            mut xs,
+            raw,
+            picks,
+            0.0f32,
+            fn(b, i) noalloc {
+                float.from_bits32(list.word_le(b, i * 4))
+            },
+        ),
+        I64s(mut xs) => gather_bytes(
+            mut xs,
+            raw,
+            picks,
+            0i64,
+            fn(b, i) noalloc {
+                signed_of(list.word_le(b, i * 8))
+            },
+        ),
+        U64s(mut xs) => gather_bytes(
+            mut xs,
+            raw,
+            picks,
+            0u64,
+            fn(b, i) noalloc {
+                list.word_le(b, i * 8)
+            },
+        ),
+        F64s(mut xs) => gather_bytes(
+            mut xs,
+            raw,
+            picks,
+            0.0f64,
+            fn(b, i) noalloc {
+                float.from_bits64(list.word_le(b, i * 8))
+            },
+        ),
+        Vars(..) | Coded(..) | Runs(..) => {},
+    }
+}
+
+fn append_selected_strings(mut onto: Data, g: parquet.ColumnGroup, c: u64, picks: List[u32]) {
+    if let Vars(mut offsets, mut chars) = onto {
         let mut total = 0u64
         for row in picks {
             total += parquet.col_var_len(g, c, int.widen(row))
@@ -215,6 +296,16 @@ fn append_selected_strings(mut onto: Body, g: parquet.ColumnGroup, c: u64, picks
             list.append(mut chars, parquet.col_var_bytes(g, c, int.widen(row)))
             list.push(mut offsets, list.len(chars))
         }
+    }
+}
+
+/// Appends the `picks` of a column stored without a dictionary straight from the group. Null and
+/// empty strings both add no bytes, and only the validity mask tells them apart.
+fn append_selected(mut onto: Body, g: parquet.ColumnGroup, c: u64, picks: List[u32]) {
+    if parquet.col_layout(g, c) == VarLayout {
+        append_selected_strings(mut onto.data, g, c, picks)
+    } else {
+        append_selected_words(mut onto.data, parquet.col_raw_bytes(g, c), picks)
     }
     let valid = parquet.col_valid(g, c)
     let len = list.len(picks)
@@ -754,27 +845,19 @@ fn append_group(
             append_part(mut into.cols[i], take part, rows)
             continue
         }
-        if !all && parquet.col_layout(g, c) == VarLayout {
+        if !all {
             make_plain(mut into.cols[i], t, kept)
-            append_selected_strings(mut into.cols[i][0], g, c, picks)
+            append_selected(mut into.cols[i][0], g, c, picks)
             continue
         }
-        if all {
-            make_plain(mut into.cols[i], t, rows)
-            let mut res = into.reserved[i]
-            if i < list.len(hints) {
-                append_group_plain(mut into.cols[i][0], g, c, rows, hints[i], mut res)
-            } else {
-                append_group_plain(mut into.cols[i][0], g, c, rows, no_hint(), mut res)
-            }
-            into.reserved[i] = res
-            continue
+        make_plain(mut into.cols[i], t, rows)
+        let mut res = into.reserved[i]
+        if i < list.len(hints) {
+            append_group_plain(mut into.cols[i][0], g, c, rows, hints[i], mut res)
+        } else {
+            append_group_plain(mut into.cols[i][0], g, c, rows, no_hint(), mut res)
         }
-        let n = parquet.group_rows(g)
-        let mut b = full_body(t, 0, empty_data(t, n))
-        let mut res = true
-        append_group_plain(mut b, g, c, n, no_hint(), mut res)
-        append_part(mut into.cols[i], gather_dense(b, picks), rows)
+        into.reserved[i] = res
     }
     Ok(())
 }
