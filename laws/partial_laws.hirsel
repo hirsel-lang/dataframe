@@ -136,7 +136,14 @@ fn check_split(c: SplitCase) -> Result[(), String] {
     let a = split_frame(list.slice(rows, 0, c.first), c, 0)
     let b = split_frame(list.slice(rows, c.first, c.second), c, 1)
     let d = split_frame(list.slice(rows, c.second, list.len(rows)), c, 2)
-    let joined = result.unwrap(frame_concat(result.unwrap(frame_concat(a, b)), d))
+    let same = result
+        .unwrap(frame_concat([
+        frame_batch(a),
+        frame_batch(split_frame(list.slice(rows, c.first, c.second), c, 0)),
+        frame_batch(split_frame(list.slice(rows, c.second, list.len(rows)), c, 0)),
+    ]))
+    holds(same, all_names(), visible)?
+    let joined = result.unwrap(frame_concat([frame_batch(a), frame_batch(b), frame_batch(d)]))
     holds(joined, all_names(), visible)?
     let mut keys: List[String] = list.new()
     for k in c.keys {

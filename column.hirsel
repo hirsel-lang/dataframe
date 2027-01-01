@@ -170,6 +170,19 @@ pub fn col_dict(
             codes[i] = NONE
         }
     }
+    let entries = if entries.nulls.nulls == 0 {
+        take entries
+    } else {
+        // No code names a null entry any more, so its value does not matter.
+        let size = entries.len
+        shared
+            .new(Body(
+            dtype: entries.dtype,
+            len: size,
+            nulls: mask_all_valid(size),
+            data: clone(entries.data),
+        ))
+    }
     Ok(column(take name, coded(codes, take entries)))
 }
 

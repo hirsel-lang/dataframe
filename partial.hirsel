@@ -80,27 +80,6 @@ fn concat_columns(a: Column, b: Column) -> Result[Column, Fault] {
     Ok(Column(name: clone(a.name), body: concat_bodies(a.body, b.body)?))
 }
 
-/// Append two frames' visible rows, preserving their order. Column names, order and
-/// types must agree. The two sides can use different encodings and dictionaries.
-pub fn frame_concat(a: Frame, b: Frame) -> Result[Frame, Fault] {
-    settle(isolate(
-        fn() -> Result[Frame, Fault] {
-            if list.len(a.cols) != list.len(b.cols) {
-                return Error(LengthMismatch(list.len(a.cols), list.len(b.cols)))
-            }
-            let left = live_rows(a)
-            let right = live_rows(b)
-            let mut cols: List[Column] = list.with_capacity(list.len(a.cols))
-            for i in 0u64 .. list.len(a.cols) {
-                let x = gather_column(a.cols[i], left)
-                let y = gather_column(b.cols[i], right)
-                list.push(mut cols, concat_columns(x, y)?)
-            }
-            frame_new(take cols)
-        },
-    ))
-}
-
 fn pair_firsts(take groups: List[u32], take values: List[u32], count: u64) -> List[u32] {
     let rows = All(list.len(values))
     let pairs = Pairs(take groups, take values, count)
