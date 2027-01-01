@@ -459,7 +459,14 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
                     let shape = row_shape(batch.layout, !list.is_empty(owners))
                     let spilling = lane_sorter(config)
                     let room = config.memory_bytes - spilling.memory_bytes
-                    let table = open_groups(shape, room, first, stop - first) ?=> |e| Reduce(take e)
+                    let table = open_groups(
+                        shape,
+                        room,
+                        text_share(shape, room),
+                        first,
+                        stop - first,
+                    )
+                        ?=> |e| Reduce(take e)
                     opened = Some((
                         clone(batch.layout),
                         take shape,
@@ -488,7 +495,8 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
     }
     if !list.is_empty(owners) {
         let keyed = row_shape(layout, false)
-        let groups = open_groups(keyed, LOCAL_BYTES, 0, PARTITIONS) ?=> |e| Reduce(take e)
+        let groups = open_groups(keyed, LOCAL_BYTES, text_share(keyed, LOCAL_BYTES), 0, PARTITIONS)
+            ?=> |e| Reduce(take e)
         let out = Emitter(
             layout: take layout,
             owners: take owners,

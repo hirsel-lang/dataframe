@@ -112,11 +112,22 @@ fn run_fields(
     Ok(links(take fields))
 }
 
-/// The words of each string of a dictionary, and its hash.
+/// The words of each string of a dictionary, with its place for its second word
+/// if it is long, and its hash.
 type TextEntries {
     first: List[u64],
     second: List[u64],
     hash: List[u64],
+}
+
+/// The words of a string that stays where it is.
+fn placed_text(chars: List[u8], start: u64, end: u64) -> (u64, u64) noalloc {
+    let (first, short) = text_words(chars, start, end)
+    if end - start > TEXT_INLINE {
+        (first, start)
+    } else {
+        (first, short)
+    }
 }
 
 fn text_entries(b: Body) -> TextEntries {
@@ -124,30 +135,24 @@ fn text_entries(b: Body) -> TextEntries {
         fail("text_entries: not a plain string column")
     }
     let mut out = TextEntries(
-        first: list.with_capacity(b.len),
-        second: list.with_capacity(b.len),
-        hash: list.with_capacity(b.len),
+        first: list.filled(b.len, 0u64),
+        second: list.filled(b.len, 0u64),
+        hash: list.filled(b.len, 0u64),
     )
     for i in 0u64 .. b.len {
-        let (first, short) = text_words(chars, offsets[i], offsets[i + 1])
-        let second = if text_length(first) > TEXT_INLINE {
-            offsets[i]
-        } else {
-            short
-        }
-        list.push(mut out.first, first)
-        list.push(mut out.second, second)
-        list.push(mut out.hash, text_hash(first, second, chars))
+        let (first, second) = placed_text(chars, offsets[i], offsets[i + 1])
+        out.first[i] = first
+        out.second[i] = second
+        out.hash[i] = text_hash(first, second, chars)
     }
     take out
 }
 
-/// One key column, ready to fill rows.
+/// The values behind a key column, and their words if they are strings that
+/// several rows may share.
 type KeySource {
     plain: Shared[Body],
     entries: Option[TextEntries],
-    words: List[u64],
-    known: List[u64],
 }
 
 fn key_source(b: Shared[Body], rows: u64) -> KeySource {
@@ -167,7 +172,7 @@ fn key_source(b: Shared[Body], rows: u64) -> KeySource {
     } else {
         None
     }
-    KeySource(plain: take plain, entries: take entries, words: [], known: [])
+    KeySource(plain: take plain, entries: take entries)
 }
 
 fn put_all(mut out: List[u64], at: u64, width: u64, word: u64, n: u64) noalloc {
@@ -182,45 +187,55 @@ fn put_column(mut out: List[u64], at: u64, width: u64, words: List[u64], n: u64)
     }
 }
 
-fn put_weights(
-    mut out: List[u64],
-    at: u64,
-    width: u64,
-    weights: List[i64],
-    lo: u64,
-    hi: u64,
-) noalloc {
-    for i in 0u64 .. hi - lo {
-        out[at + i * width] = bits_of(weights[lo + i])
-    }
-}
-
 fn fill_words(
     s: Shape,
     f: u64,
     b: Body,
-    mut source: KeySource,
     rows: Rows,
     lo: u64,
     hi: u64,
-    mut out: RowSet,
+    mut words: List[u64],
+    mut known: List[u64],
+    mut out: List[u64],
+    at: u64,
     mut hashes: List[u64],
 ) {
     let n = hi - lo
-    let first = lo * s.width
-    load(b, rows, lo, hi, mut source.words, mut source.known)
-    order_words(family(b.dtype), mut source.words)
-    if !all_known(source.known, n) {
+    load(b, rows, lo, hi, mut words, mut known)
+    order_words(family(b.dtype), mut words)
+    if !all_known(known, n) {
         for i in 0u64 .. n {
-            if !is_known(source.known, i) {
-                source.words[i] = NULL_WORD
-                mark_missing(s, f, mut out.words, first + i * s.width)
+            if !is_known(known, i) {
+                words[i] = NULL_WORD
+                mark_missing(s, f, mut out, at + i * s.width)
             }
         }
     }
-    put_column(mut out.words, first + s.keys[f].at, s.width, source.words, n)
+    put_column(mut out, at + s.keys[f].at, s.width, words, n)
     if s.hashed {
-        mix_column(source.words, 0, 1, n, mut hashes)
+        mix_column(words, 0, 1, n, mut hashes)
+    }
+}
+
+fn put_entries(
+    inner: List[u32],
+    nulls: NullMask,
+    entries: TextEntries,
+    mut out: List[u64],
+    at: u64,
+    width: u64,
+    mut hashes: List[u64],
+) noalloc {
+    for i in 0u64 .. list.len(inner) {
+        if inner[i] == NONE {
+            continue
+        }
+        let row: u64 = int.widen(inner[i])
+        if nulls.nulls == 0 || mask_is_valid(nulls, row) {
+            out[at + i * width] = entries.first[row]
+            out[at + i * width + 1] = entries.second[row]
+            hashes[i] = mix_pair(entries.hash[row], hashes[i])
+        }
     }
 }
 
@@ -232,7 +247,8 @@ fn fill_text(
     rows: Rows,
     lo: u64,
     hi: u64,
-    mut out: RowSet,
+    mut out: List[u64],
+    at: u64,
     mut hashes: List[u64],
 ) {
     let key = s.keys[f]
@@ -242,146 +258,272 @@ fn fill_text(
     let inner = match b.data {
         Coded(..) | Runs(..) => inner_rows(b, rows, lo, hi),
         Flags(..) | I32s(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..) => {
-            let mut at: List[u32] = list.with_capacity(hi - lo)
+            let mut plain: List[u32] = list.filled(hi - lo, 0u32)
             for i in lo .. hi {
-                list.push(mut at, int.narrow(row_at(rows, i)))
+                plain[i - lo] = int.narrow(row_at(rows, i))
             }
-            take at
+            take plain
         },
+    }
+    let nulls = view source.plain.nulls
+    for i in 0u64 .. hi - lo {
+        if inner[i] == NONE || !mask_is_valid(nulls, int.widen(inner[i])) {
+            mark_missing(s, f, mut out, at + i * s.width)
+            out[at + i * s.width + key.at + 1] = 1
+            hashes[i] = mix_pair(mix_pair(0, 1), hashes[i])
+        }
+    }
+    if let Some(entries) = source.entries {
+        put_entries(inner, nulls, entries, mut out, at + key.at, s.width, mut hashes)
+        return
     }
     for i in 0u64 .. hi - lo {
         let row: u64 = int.widen(inner[i])
-        let at = (lo + i) * s.width
-        if inner[i] == NONE || !mask_is_valid(source.plain.nulls, row) {
-            mark_missing(s, f, mut out.words, at)
-            out.words[at + key.at + 1] = 1
-            hashes[i] = mix_pair(mix_pair(0, 1), hashes[i])
-            continue
+        if inner[i] != NONE && mask_is_valid(nulls, row) {
+            let (first, second) = placed_text(chars, offsets[row], offsets[row + 1])
+            out[at + i * s.width + key.at] = first
+            out[at + i * s.width + key.at + 1] = second
+            hashes[i] = mix_pair(text_hash(first, second, chars), hashes[i])
         }
-        let start = offsets[row]
-        let (first, second, hash) = if let Some(known) = source.entries {
-            (known.first[row], known.second[row], known.hash[row])
-        } else {
-            let (first, short) = text_words(chars, start, offsets[row + 1])
-            let second = if text_length(first) > TEXT_INLINE {
-                start
-            } else {
-                short
-            }
-            (first, second, text_hash(first, second, chars))
-        }
-        let n = text_length(first)
-        out.words[at + key.at] = first
-        out.words[at + key.at + 1] = if n > TEXT_INLINE {
-            list.len(out.chars)
-        } else {
-            second
-        }
-        if n > TEXT_INLINE {
-            list.append(mut out.chars, list.slice(chars, start, start + n))
-        }
-        hashes[i] = mix_pair(hash, hashes[i])
     }
 }
 
-/// The sums of single rows.
+/// The sums of single rows from word `at`.
 fn put_values(
     s: Shape,
     j: u64,
     words: List[u64],
     known: List[u64],
     mut out: List[u64],
-    lo: u64,
+    at: u64,
 ) noalloc {
     let sum = s.sums[j]
     let mark = s.marks + j / SUM_MARKS
+    let seen = 1u64 << (j % SUM_MARKS * 2)
     for i in 0u64 .. list.len(words) {
         if is_known(known, i) {
-            let at = (lo + i) * s.width
-            out[at + sum.at] = words[i]
+            let row = at + i * s.width
+            out[row + sum.at] = words[i]
             if sum.wide {
-                out[at + sum.at + 1] = bits_of(signed_of(words[i]) >> 63)
+                out[row + sum.at + 1] = bits_of(signed_of(words[i]) >> 63)
             }
-            out[at + mark] = out[at + mark] | 1 << (j % SUM_MARKS * 2)
+            out[row + mark] = out[row + mark] | seen
         }
     }
 }
 
-/// The sums of groups of rows. Those of 32-bit values fit one word.
-fn put_totals(s: Shape, j: u64, totals: List[Total], mut out: List[u64], lo: u64, hi: u64) noalloc {
-    let sum = s.sums[j]
-    let mark = s.marks + j / SUM_MARKS
-    for i in lo .. hi {
-        let total = totals[i]
-        if total.seen != 0 {
-            let at = i * s.width
-            out[at + sum.at] = total.low
-            if sum.wide {
-                out[at + sum.at + 1] = bits_of(total.high)
+// A worker first groups rows in a table that fits its cache, which removes the
+// repeats of clustered keys before they travel. If a trial removes fewer than one
+// row in eight, the worker sends the next rows as they are and then tries again.
+const NEAR_BYTES: u64 = 393216
+
+const NEAR_TRIAL: u64 = 4096
+
+const NEAR_SKIP: u64 = 65536
+
+type NearGroups {
+    table: GroupTable,
+    places: List[u64],
+    seen: u64,
+    skip: u64,
+}
+
+/// The distinct column is in the key, so the lanes can still recognize a value
+/// that appears in several batches.
+fn open_near(s: Shape) -> NearGroups {
+    let mut places: List[u64] = list.filled(s.head, 0u64)
+    for key in s.keys {
+        if key.text {
+            places[key.at + 1] = int.U64_MAX
+        }
+    }
+    // Wide rows take more, so that one block always fits.
+    let memory = order.max(NEAR_BYTES, NEAR_TRIAL * (s.width * 8 + 32))
+    NearGroups(
+        table: result.unwrap(open_groups(s, memory, 0, 0, PARTITIONS)),
+        places: take places,
+        seen: 0,
+        skip: 0,
+    )
+}
+
+/// Gives the long strings of `n` rows from word `at` to those rows.
+fn take_texts(s: Shape, sources: List[KeySource], mut out: RowSet, at: u64, n: u64) {
+    for f in 0u64 .. list.len(s.keys) {
+        let key = s.keys[f]
+        if !key.text {
+            continue
+        }
+        let Vars(_, chars) = view sources[f].plain.data else {
+            fail("take_texts: not a string column")
+        }
+        for i in 0u64 .. n {
+            let row = at + i * s.width + key.at
+            let size = text_length(out.words[row])
+            if size > TEXT_INLINE {
+                let start = out.words[row + 1]
+                out.words[row + 1] = list.len(out.chars)
+                list.append(mut out.chars, list.slice(chars, start, start + size))
             }
-            out[at + mark] = out[at + mark] | 1 << (j % SUM_MARKS * 2)
         }
     }
 }
 
-type LocalGroups {
-    reps: List[u32],
-    weights: List[i64],
-    sums: List[List[Total]],
+fn flush_near(s: Shape, mut near: NearGroups, sources: List[KeySource], mut out: RowSet) {
+    let at = list.len(out.words)
+    list.append(mut out.words, near.table.rows.words)
+    take_texts(s, sources, mut out, at, near.table.groups)
+    clear_groups(mut near.table)
+    near.seen = 0
 }
 
-/// Sample adjacent pairs across the batch so a stride longer than most
-/// runs does not hide clustered repeats.
-/// Include the distinct column in the key so the global reducer can
-/// still recognize a value that appears in several earlier batches.
-fn local_groups(
-    f: Frame,
-    rows: Rows,
-    columns: List[u64],
-    extra: Option[u64],
-    measures: List[u64],
-) -> Option[LocalGroups] {
-    let n = row_total(rows)
-    if n < 1024 || list.is_empty(columns) {
-        return None
+/// Empties the table if the next `n` rows may not fit or it removes too little.
+fn make_room(
+    s: Shape,
+    mut near: NearGroups,
+    sources: List[KeySource],
+    mut out: RowSet,
+    left: u64,
+    n: u64,
+) {
+    let groups = near.table.groups
+    let idle = near.seen >= NEAR_TRIAL && groups * 8 > near.seen * 7
+    if idle || groups + n > near.table.max_groups {
+        flush_near(s, mut near, sources, mut out)
     }
-    let mut keys: List[Column] = []
-    for i in columns {
-        list.push(mut keys, share_column(f.cols[i]))
+    if idle {
+        near.skip = NEAR_SKIP
+        list.reserve(mut out.words, order.min(left, NEAR_SKIP) * s.width)
     }
-    if let Some(i) = extra {
-        list.push(mut keys, share_column(f.cols[i]))
+}
+
+/// Whether two rows that agree but for the places of strings are equal.
+fn same_texts(
+    s: Shape,
+    sources: List[KeySource],
+    a: List[u64],
+    at: u64,
+    b: List[u64],
+    bt: u64,
+) -> bool noalloc {
+    for f in 0u64 .. list.len(s.keys) {
+        let key = s.keys[f]
+        if !key.text {
+            continue
+        }
+        let x = a[at + key.at + 1]
+        let y = b[bt + key.at + 1]
+        if x == y {
+            continue
+        }
+        let n = text_length(a[at + key.at])
+        let Vars(_, chars) = view sources[f].plain.data else {
+            return false
+        }
+        if n <= TEXT_INLINE || !spans_equal(chars, x, x + n, chars, y, y + n) {
+            return false
+        }
     }
-    let pairs = order.min(n / 2, 1024)
-    let sample = 2 * pairs
-    let mut indices: List[u32] = list.with_capacity(sample)
-    for i in 0u64 .. pairs {
-        let at = i * n / pairs
-        list.push(mut indices, int.narrow(row_at(rows, at)))
-        list.push(mut indices, int.narrow(row_at(rows, at + 1)))
+    true
+}
+
+/// `find_groups` for rows with strings that stay in their columns.
+fn find_near_texts(
+    s: Shape,
+    mut t: GroupTable,
+    sources: List[KeySource],
+    places: List[u64],
+    input: List[u64],
+    first: u64,
+    n: u64,
+    end: u64,
+) -> u64 noalloc {
+    let mask = list.len(t.index) - 1
+    let mut next = end
+    for i in 0u64 .. n {
+        let row = first + i * s.width
+        let hash = t.hashes[i]
+        let (start, _) = int.mul_wide(int.wrapping_sub(hash, t.base), t.scale)
+        let mut at = start
+        let mut place = next
+        while true {
+            let slot = t.index[at]
+            if slot == 0 {
+                t.index[at] = hash << 40 | (next + 1)
+                for j in 0u64 .. s.head {
+                    t.rows.words[next + j] = input[row + j]
+                }
+                t.rows.words[next + s.head] = input[row + s.head] & ~COUNT_MASK
+                next += s.width
+                break
+            }
+            if (slot ^ hash << 40) >> 40 == 0 {
+                let group = (slot & SLOT_PLACE) - 1
+                let mut apart = (t.rows.words[group + s.head] ^ input[row + s.head]) >> COUNT_BITS
+                let mut moved = 0u64
+                for j in 0u64 .. s.head {
+                    let change = t.rows.words[group + j] ^ input[row + j]
+                    apart |= change & ~places[j]
+                    moved |= change & places[j]
+                }
+                if apart == 0
+                    && (moved == 0 || same_texts(s, sources, t.rows.words, group, input, row)) {
+                    place = group
+                    break
+                }
+            }
+            at = (at + 1) & mask
+        }
+        t.places[i] = place
     }
-    let seen = group_rows(keys, Listed(take indices)).count
-    if list.len(columns) >= 3
-        && option.is_none(extra)
-        && list.is_empty(measures)
-        && seen * 8 > sample * 7 {
-        return None
+    next
+}
+
+/// Groups the last `n` rows of `out`, which start at word `at`, or leaves them
+/// there.
+fn near_rows(
+    s: Shape,
+    mut near: NearGroups,
+    sources: List[KeySource],
+    mut out: RowSet,
+    at: u64,
+    n: u64,
+) {
+    if near.skip > 0 {
+        near.skip = int.saturating_sub(near.skip, n)
+        take_texts(s, sources, mut out, at, n)
+        return
     }
-    if seen * 64 > sample * 63 {
-        return None
+    near.seen += n
+    let mut lo = 0u64
+    while lo < n {
+        let count = order.min(n - lo, PROBE)
+        let first = at + lo * s.width
+        let end = result.unwrap(seek_rows(s, mut near.table, out.words, first, count))
+        let next = if s.hashed {
+            find_near_texts(s, mut near.table, sources, near.places, out.words, first, count, end)
+        } else {
+            find_groups(
+                mut near.table.index,
+                mut near.table.rows.words,
+                near.table.base,
+                near.table.scale,
+                out.words,
+                first,
+                count,
+                s.width,
+                s.head,
+                near.table.hashes,
+                mut near.table.places,
+                end,
+            )
+        }
+        list.truncate(mut near.table.rows.words, next)
+        near.table.groups = next / s.width
+        add_rows(s, mut near.table.rows.words, near.table.places, out.words, first, count)
+        lo += count
     }
-    let mut found = group_rows(keys, rows)
-    if found.count * 8 > n * 7 {
-        return None
-    }
-    let mut weights = list.filled(found.count, 0i64)
-    count_groups(found.ids, mut weights)
-    let mut sums: List[List[Total]] = []
-    for i in measures {
-        list.push(mut sums, totals(f.cols[i].body, rows, found))
-    }
-    let Groups(firsts: take reps, ..) = take found
-    Some(LocalGroups(reps: take reps, weights: take weights, sums: take sums))
+    list.truncate(mut out.words, at)
 }
 
 /// Group only visible rows. Each result owns its buffers and can be prepared on
@@ -407,18 +549,7 @@ pub fn frequency_batch(
                 Some(i) => Some(run_field(f.cols[i])),
             }
             let rows = live_rows(f)
-            let local = local_groups(f, rows, columns, extra, measures)
-            let picked = match local {
-                None => take rows,
-                Some(chunk) => {
-                    let mut reps: List[u32] = list.with_capacity(list.len(chunk.reps))
-                    for at in chunk.reps {
-                        list.push(mut reps, int.narrow(row_at(rows, int.widen(at))))
-                    }
-                    Listed(take reps)
-                },
-            }
-            let n = row_total(picked)
+            let n = row_total(rows)
             let layout = RunLayout(keys: take fields, distinct: take suffix, sums: take totals)
             let s = row_shape(layout, true)
             if let Some(i) = extra {
@@ -429,46 +560,51 @@ pub fn frequency_batch(
                 list.push(mut sources, key_source(f.cols[i].body, n))
             }
             let mut out = new_rows()
-            list.fill(mut out.words, n * s.width, 0u64)
+            let mut near = open_near(s)
             let mut hashes: List[u64] = list.filled(BLOCK, 0u64)
             let mut words: List[u64] = list.with_capacity(BLOCK)
             let mut known: List[u64] = list.with_capacity(BLOCK / 64)
             let mut lo = 0u64
             while lo < n {
                 let hi = order.min(lo + BLOCK, n)
-                let first = lo * s.width
-                match local {
-                    None => put_all(mut out.words, first + s.head, s.width, 1, hi - lo),
-                    Some(chunk) => {
-                        put_weights(mut out.words, first + s.head, s.width, chunk.weights, lo, hi)
-                    },
-                }
+                make_room(s, mut near, sources, mut out, n - lo, hi - lo)
+                let at = list.len(out.words)
+                list.fill(mut out.words, (hi - lo) * s.width, 0u64)
+                put_all(mut out.words, at + s.head, s.width, 1, hi - lo)
                 if s.hashed {
                     put_all(mut hashes, 0, 1, 0, hi - lo)
                 }
                 for j in 0u64 .. list.len(columns) {
                     let b = view f.cols[columns[j]].body
                     if s.keys[j].text {
-                        fill_text(s, j, b, sources[j], picked, lo, hi, mut out, mut hashes)
+                        fill_text(s, j, b, sources[j], rows, lo, hi, mut out.words, at, mut hashes)
                     } else {
-                        fill_words(s, j, b, mut sources[j], picked, lo, hi, mut out, mut hashes)
+                        fill_words(
+                            s,
+                            j,
+                            b,
+                            rows,
+                            lo,
+                            hi,
+                            mut words,
+                            mut known,
+                            mut out.words,
+                            at,
+                            mut hashes,
+                        )
                     }
                 }
                 if s.hashed {
-                    put_column(mut out.words, first, s.width, hashes, hi - lo)
+                    put_column(mut out.words, at, s.width, hashes, hi - lo)
                 }
                 for j in 0u64 .. list.len(measures) {
-                    match local {
-                        None => {
-                            let b = view f.cols[measures[j]].body
-                            load(b, picked, lo, hi, mut words, mut known)
-                            put_values(s, j, words, known, mut out.words, lo)
-                        },
-                        Some(chunk) => put_totals(s, j, chunk.sums[j], mut out.words, lo, hi),
-                    }
+                    load(f.cols[measures[j]].body, rows, lo, hi, mut words, mut known)
+                    put_values(s, j, words, known, mut out.words, at)
                 }
+                near_rows(s, mut near, sources, mut out, at, hi - lo)
                 lo = hi
             }
+            flush_near(s, mut near, sources, mut out)
             let found = partition_rows(s, take out)
             Ok(FrequencyBatch(layout: take layout, rows: shared.new(take found)))
         },

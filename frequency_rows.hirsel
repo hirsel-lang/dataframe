@@ -339,6 +339,9 @@ const PROBE: u64 = 256
 
 const FIRST_SLOTS: u64 = 1024
 
+// A table of fewer words than this stays in the cache of its core.
+const FAR_WORDS: u64 = 65536
+
 const SLOT_PLACE: u64 = (1 << 40) - 1
 
 /// Groups in the order they arrived, and a hash index of them. A slot is 0 or
@@ -362,25 +365,30 @@ fn slot_scale(slots: u64, partitions: u64) -> u64 noalloc {
     slots * PARTITIONS / partitions
 }
 
-/// Shares `memory` between rows, their index and their long strings.
-fn open_groups(
-    s: Shape,
-    memory: u64,
-    first: u64,
-    partitions: u64,
-) -> Result[GroupTable, spill.Fault] {
-    let max_chars = if s.hashed {
+/// Half of a table's memory is for long strings, if a key is a string.
+fn text_share(s: Shape, memory: u64) -> u64 noalloc {
+    if s.hashed {
         memory / 2
     } else {
         0
     }
+}
+
+/// Shares `memory` between rows, their index and `max_chars` of long strings.
+fn open_groups(
+    s: Shape,
+    memory: u64,
+    max_chars: u64,
+    first: u64,
+    partitions: u64,
+) -> Result[GroupTable, spill.Fault] {
     let room = memory - max_chars
     let mut max_slots = 16u64
     let mut max_groups = 0u64
     let mut slots = 16u64
     // Growing the index holds the old one and one at least twice its size.
     while slots * 12 < room && slots < 1 << 40 {
-        let groups = order.min(slots / 4 * 3, (room - slots * 12) / (s.width * 8))
+        let groups = order.min(slots / 2, (room - slots * 12) / (s.width * 8))
         if groups > max_groups {
             max_groups = groups
             max_slots = slots
@@ -536,8 +544,16 @@ fn find_groups(
             let slot = index[at]
             if slot == 0 {
                 index[at] = hash << 40 | (next + 1)
-                for j in 0u64 .. head {
-                    words[next + j] = input[row + j]
+                if head > 0 {
+                    words[next] = input[row]
+                }
+                if head > 1 {
+                    words[next + 1] = input[row + 1]
+                }
+                if head > 2 {
+                    for j in 2u64 .. head {
+                        words[next + j] = input[row + j]
+                    }
                 }
                 words[next + head] = input[row + head] & ~COUNT_MASK
                 next += width
@@ -546,8 +562,16 @@ fn find_groups(
             if (slot ^ hash << 40) >> 40 == 0 {
                 let group = (slot & SLOT_PLACE) - 1
                 let mut apart = (words[group + head] ^ input[row + head]) >> COUNT_BITS
-                for j in 0u64 .. head {
-                    apart |= words[group + j] ^ input[row + j]
+                if head > 0 {
+                    apart |= words[group] ^ input[row]
+                }
+                if head > 1 {
+                    apart |= words[group + 1] ^ input[row + 1]
+                }
+                if head > 2 {
+                    for j in 2u64 .. head {
+                        apart |= words[group + j] ^ input[row + j]
+                    }
                 }
                 if apart == 0 {
                     place = group
@@ -712,6 +736,28 @@ fn add_rows(
     }
 }
 
+/// Hashes `n` rows from word `first`, makes room for them as zero words and
+/// returns where that room starts.
+fn seek_rows(
+    s: Shape,
+    mut t: GroupTable,
+    input: List[u64],
+    first: u64,
+    n: u64,
+) -> Result[u64, spill.Fault] {
+    while (t.groups + n) * 2 > list.len(t.index) {
+        grow_groups(s, mut t)?
+    }
+    hash_rows(s, input, first, n, mut t.hashes)
+    if list.len(t.rows.words) > FAR_WORDS {
+        prefetch_slots(t.index, t.base, t.scale, t.hashes, n)
+        prefetch_groups(t.index, t.rows.words, t.base, t.scale, t.hashes, n)
+    }
+    let end = list.len(t.rows.words)
+    list.fill(mut t.rows.words, n * s.width, 0u64)
+    Ok(end)
+}
+
 /// Adds rows `from .. to` until the next ones may not fit. Returns the first row
 /// it did not add, which is `from` only if that row alone is too large.
 fn reduce_rows(
@@ -736,16 +782,7 @@ fn reduce_rows(
         if n == 0 || (n < wanted && t.groups > 0) {
             return Ok(lo)
         }
-        while (t.groups + n) * 4 > list.len(t.index) * 3 {
-            grow_groups(s, mut t)?
-        }
-        hash_rows(s, input.words, first, n, mut t.hashes)
-        if t.groups > PROBE {
-            prefetch_slots(t.index, t.base, t.scale, t.hashes, n)
-            prefetch_groups(t.index, t.rows.words, t.base, t.scale, t.hashes, n)
-        }
-        let end = list.len(t.rows.words)
-        list.fill(mut t.rows.words, n * s.width, 0u64)
+        let end = seek_rows(s, mut t, input.words, first, n)?
         let next = if long || !list.is_empty(t.rows.chars) {
             find_text_groups(s, mut t, input, first, n, end)
         } else {
@@ -793,8 +830,14 @@ fn scatter_rows(
         let to = next[p]
         next[p] = to + width
         let row = first + i * width
-        for j in 0u64 .. width {
-            out[to + j] = words[row + j]
+        out[to] = words[row]
+        if width > 1 {
+            out[to + 1] = words[row + 1]
+        }
+        if width > 2 {
+            for j in 2u64 .. width {
+                out[to + j] = words[row + j]
+            }
         }
     }
 }

@@ -172,6 +172,31 @@ fn external_groups_tell_strings_apart_at_every_short_length(
     }
 }
 
+@test
+fn external_groups_hold_a_block_of_rows_with_many_sums(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+    let mut keys: List[i64] = []
+    for i in 0i64 .. 3000 {
+        list.push(mut keys, i)
+    }
+    let mut columns: List[Column] = [result.unwrap(col_i64("k", clone(keys), None))]
+    let mut names: List[String] = []
+    for j in 0u64 .. 60 {
+        list.push(mut names, "s\(j)")
+        list.push(mut columns, result.unwrap(col_i64("s\(j)", clone(keys), None)))
+    }
+    let f = result.unwrap(frame_new(take columns))
+    let mut t = frequency_input(tasks, scratch, 16777216, 2, false)
+    result.unwrap(push_frequencies(mut t, result.unwrap(frequency_batch(f, ["k"], None, names))))
+    let got = result.unwrap(finish_frequencies(take t, 3000, ByKey))
+    assert(got.groups == 3000)
+    for i in 0u64 .. 3000 {
+        assert(got.top[i].rows == 1)
+        for sum in got.top[i].sums {
+            assert(same_cell(sum, Signed(int.narrow(i))))
+        }
+    }
+}
+
 fn number_batch(take numbers: List[i64]) -> FrequencyBatch {
     let f = result.unwrap(frame_new([result.unwrap(col_i64("n", take numbers, None))]))
     result.unwrap(frequency_batch(f, [], Some("n"), ["n"]))

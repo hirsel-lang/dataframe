@@ -72,11 +72,11 @@ the input batches, their grouping scratch and the returned winners. Bound the nu
 in-flight batches as well as their size.
 For high-cardinality streaming joins and sort, see [ordered runs](ORDERED.md).
 
-A batch may combine equal tuples before it leaves its worker. The tuple includes the
-distinct metric, so a user appearing in two batches is counted once per group. The
-sample takes adjacent pairs of visible rows across the batch. This catches clusters
-shorter than the interval between samples. Sampling only decides whether to try
-combining and can never discard rows. `summary.io.rows` counts records entering the
+`frequency_batch` first combines equal tuples in a small table that fits a core's
+cache. The tuple includes the distinct metric, so a user appearing in two batches is
+counted once per group. A full table is added to the batch and starts again, so this
+removes the repeats of clustered keys and never drops a row. If 4,096 rows combine by
+less than one in eight, the next 65,536 pass through as they are. `summary.io.rows` counts records entering the
 first lanes after this reduction. `summary.io.groups` counts distinct tuples including
 the distinct metric when present. Byte and run counters add up both stages and exclude
 filesystem metadata and device write amplification.
