@@ -15,10 +15,17 @@ pub type Frequencies {
     io: FrequencyIo,
 }
 
-pub type FrequencyError = Frame(Fault) | Spill(spill.Fault) | DifferentLayout | NoDistinctColumn
+/// `Stopped` means that a lane failed before all input came. Only
+/// `finish_frequencies` gives the cause.
+pub type FrequencyError =
+    Frame(Fault)
+    | Spill(spill.Fault)
+    | DifferentLayout
+    | NoDistinctColumn
+    | Stopped
 
 /// The lanes share memory_bytes and scratch_bytes. A table with distinct set
-/// accepts only batches with a distinct column, and one without it refuses them.
+/// accepts only frames with a distinct column, and one without it refuses them.
 pub type FrequencyConfig: plain + cross {
     memory_bytes: u64,
     scratch_bytes: u64,
@@ -37,7 +44,7 @@ type RunLayout: shareable + cross {
     sums: Option[Shared[PartLink[RunField]]],
 }
 
-pub opaque type FrequencyBatch: shareable + cross {
+type RowBlock: shareable + cross {
     layout: RunLayout,
     rows: Shared[RunRows],
 }
@@ -49,10 +56,15 @@ type RunRows: shareable + cross {
 }
 
 pub opaque type FrequencyTable {
-    layout: Option[RunLayout],
     distinct: bool,
-    intake: Option[Lanes],
+    intake: Lanes,
     owners: Option[Lanes],
+}
+
+/// Adds rows to one table. Each unit that reads input takes its own.
+pub opaque type FrequencyFeed: cross {
+    distinct: bool,
+    lanes: Client[Delivery],
 }
 
 /// Starts the lanes. Each takes an equal share of the memory and scratch. With
@@ -74,17 +86,16 @@ pub fn frequencies(
         )
     }
     if !distinct {
-        let intake = start_lanes(tasks, scratch, share(4), lanes)?
-        return Ok(FrequencyTable(layout: None, distinct, intake: Some(take intake), owners: None))
+        let intake = start_lanes(tasks, scratch, share(4), lanes, None)?
+        return Ok(FrequencyTable(distinct, intake: take intake, owners: None))
     }
-    let intake = start_lanes(tasks, scratch, share(3), lanes)?
-    let owners = start_lanes(tasks, scratch, share(1), lanes)?
-    for feed in intake.feeds {
-        for owner in owners.feeds {
-            conn.send(feed, Route(conn.client(owner))) ?=> |_| Spill(Poisoned)
-        }
-    }
-    Ok(FrequencyTable(layout: None, distinct, intake: Some(take intake), owners: Some(take owners)))
+    let owners = start_lanes(tasks, scratch, share(1), lanes, None)?
+    let intake = start_lanes(tasks, scratch, share(3), lanes, Some(conn.client(owners.entry)))?
+    Ok(FrequencyTable(distinct, intake: take intake, owners: Some(take owners)))
+}
+
+pub fn frequency_feed(table: FrequencyTable) -> FrequencyFeed {
+    FrequencyFeed(distinct: table.distinct, lanes: conn.client(table.intake.entry))
 }
 
 fn run_field(c: Column) -> RunField {
@@ -377,14 +388,7 @@ fn flush_near(s: Shape, mut near: NearGroups, sources: List[KeySource], mut out:
 }
 
 /// Empties the table if the next `n` rows may not fit or it removes too little.
-fn make_room(
-    s: Shape,
-    mut near: NearGroups,
-    sources: List[KeySource],
-    mut out: RowSet,
-    left: u64,
-    n: u64,
-) {
+fn make_room(s: Shape, mut near: NearGroups, sources: List[KeySource], mut out: RowSet, n: u64) {
     let groups = near.table.groups
     let idle = near.seen >= NEAR_TRIAL && groups * 8 > near.seen * 7
     if idle || groups + n > near.table.room.groups {
@@ -392,7 +396,6 @@ fn make_room(
     }
     if idle {
         near.skip = NEAR_SKIP
-        list.reserve(mut out.words, order.min(left, NEAR_SKIP) * s.width)
     }
 }
 
@@ -525,89 +528,109 @@ fn near_rows(
     list.truncate(mut out.words, at)
 }
 
-/// Group only visible rows. Each result owns its buffers and can be prepared on
-/// a worker.
-pub fn frequency_batch(
+// Blocks this small keep the memory on its way to the lanes apart from the size of a
+// frame.
+const SEND_BYTES: u64 = 1048576
+
+/// Rows for a block, of which `left` at most are still to come.
+fn open_block(s: Shape, left: u64) -> RowSet {
+    let mut out = new_rows()
+    list.reserve(mut out.words, order.min(left * s.width, (SEND_BYTES + 2 * NEAR_BYTES) / 8))
+    take out
+}
+
+fn send_block(
+    feed: FrequencyFeed,
+    layout: RunLayout,
+    s: Shape,
+    take rows: RowSet,
+) -> Result[(), FrequencyError] {
+    let block = RowBlock(layout: clone(layout), rows: shared.new(partition_rows(s, take rows)))
+    conn.send(feed.lanes, Records(take block)) ?=> |_| Stopped
+    Ok(())
+}
+
+/// Adds the visible rows of a frame. The units that decode the input should call this. It
+/// waits while a lane is behind, and memory that the limit of the unit refuses ends the
+/// unit. After an error the table may hold part of the frame, so its counts are of no use.
+pub fn feed_frequencies(
+    feed: FrequencyFeed,
     f: Frame,
     keys: List[String],
     distinct: Option[String],
     sums: List[String],
-) -> Result[FrequencyBatch, Fault] {
-    settle(isolate(
-        fn() -> Result[FrequencyBatch, Fault] {
-            let mut columns: List[u64] = []
-            let mut measures: List[u64] = []
-            let fields = run_fields(f, keys, false, mut columns)?
-            let totals = run_fields(f, sums, true, mut measures)?
-            let extra = match distinct {
-                None => None,
-                Some(name) => Some(column_index(f, name)?),
+) -> Result[(), FrequencyError] {
+    if option.is_some(distinct) != feed.distinct {
+        return Error(DifferentLayout)
+    }
+    let mut columns: List[u64] = []
+    let mut measures: List[u64] = []
+    let fields = run_fields(f, keys, false, mut columns) ?=> |e| Frame(take e)
+    let totals = run_fields(f, sums, true, mut measures) ?=> |e| Frame(take e)
+    let mut suffix: Option[RunField] = None
+    if let Some(name) = distinct {
+        let i = column_index(f, name) ?=> |e| Frame(take e)
+        suffix = Some(run_field(f.cols[i]))
+        list.push(mut columns, i)
+    }
+    let rows = live_rows(f)
+    let n = row_total(rows)
+    let layout = RunLayout(keys: take fields, distinct: take suffix, sums: take totals)
+    let s = row_shape(layout, true)
+    let mut sources: List[KeySource] = []
+    for i in columns {
+        list.push(mut sources, key_source(f.cols[i].body, n))
+    }
+    let mut out = open_block(s, n)
+    let mut near = open_near(s)
+    let mut hashes: List[u64] = list.filled(BLOCK, 0u64)
+    let mut words: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        make_room(s, mut near, sources, mut out, hi - lo)
+        if list.len(out.words) * 8 + list.len(out.chars) >= SEND_BYTES {
+            send_block(feed, layout, s, replace(mut out, open_block(s, n - lo)))?
+        }
+        let at = list.len(out.words)
+        list.fill(mut out.words, (hi - lo) * s.width, 0u64)
+        put_all(mut out.words, at + s.head, s.width, 1, hi - lo)
+        if s.hashed {
+            put_all(mut hashes, 0, 1, 0, hi - lo)
+        }
+        for j in 0u64 .. list.len(columns) {
+            let b = view f.cols[columns[j]].body
+            if s.keys[j].text {
+                fill_text(s, j, b, sources[j], rows, lo, hi, mut out.words, at, mut hashes)
+            } else {
+                fill_words(
+                    s,
+                    j,
+                    b,
+                    rows,
+                    lo,
+                    hi,
+                    mut words,
+                    mut known,
+                    mut out.words,
+                    at,
+                    mut hashes,
+                )
             }
-            let suffix = match extra {
-                None => None,
-                Some(i) => Some(run_field(f.cols[i])),
-            }
-            let rows = live_rows(f)
-            let n = row_total(rows)
-            let layout = RunLayout(keys: take fields, distinct: take suffix, sums: take totals)
-            let s = row_shape(layout, true)
-            if let Some(i) = extra {
-                list.push(mut columns, i)
-            }
-            let mut sources: List[KeySource] = []
-            for i in columns {
-                list.push(mut sources, key_source(f.cols[i].body, n))
-            }
-            let mut out = new_rows()
-            let mut near = open_near(s)
-            let mut hashes: List[u64] = list.filled(BLOCK, 0u64)
-            let mut words: List[u64] = list.with_capacity(BLOCK)
-            let mut known: List[u64] = list.with_capacity(BLOCK / 64)
-            let mut lo = 0u64
-            while lo < n {
-                let hi = order.min(lo + BLOCK, n)
-                make_room(s, mut near, sources, mut out, n - lo, hi - lo)
-                let at = list.len(out.words)
-                list.fill(mut out.words, (hi - lo) * s.width, 0u64)
-                put_all(mut out.words, at + s.head, s.width, 1, hi - lo)
-                if s.hashed {
-                    put_all(mut hashes, 0, 1, 0, hi - lo)
-                }
-                for j in 0u64 .. list.len(columns) {
-                    let b = view f.cols[columns[j]].body
-                    if s.keys[j].text {
-                        fill_text(s, j, b, sources[j], rows, lo, hi, mut out.words, at, mut hashes)
-                    } else {
-                        fill_words(
-                            s,
-                            j,
-                            b,
-                            rows,
-                            lo,
-                            hi,
-                            mut words,
-                            mut known,
-                            mut out.words,
-                            at,
-                            mut hashes,
-                        )
-                    }
-                }
-                if s.hashed {
-                    put_column(mut out.words, at, s.width, hashes, hi - lo)
-                }
-                for j in 0u64 .. list.len(measures) {
-                    load(f.cols[measures[j]].body, rows, lo, hi, mut words, mut known)
-                    put_values(s, j, words, known, mut out.words, at)
-                }
-                near_rows(s, mut near, sources, mut out, at, hi - lo)
-                lo = hi
-            }
-            flush_near(s, mut near, sources, mut out)
-            let found = partition_rows(s, take out)
-            Ok(FrequencyBatch(layout: take layout, rows: shared.new(take found)))
-        },
-    ))
+        }
+        if s.hashed {
+            put_column(mut out.words, at, s.width, hashes, hi - lo)
+        }
+        for j in 0u64 .. list.len(measures) {
+            load(f.cols[measures[j]].body, rows, lo, hi, mut words, mut known)
+            put_values(s, j, words, known, mut out.words, at)
+        }
+        near_rows(s, mut near, sources, mut out, at, hi - lo)
+        lo = hi
+    }
+    flush_near(s, mut near, sources, mut out)
+    send_block(feed, layout, s, take out)
 }
 
 fn same_run_fields(
@@ -634,39 +657,6 @@ fn same_layout(a: RunLayout, b: RunLayout) -> bool {
         (None, Some(_)) | (Some(_), None) => false,
     }
     same_distinct && same_run_fields(a.keys, b.keys) && same_run_fields(a.sums, b.sums)
-}
-
-/// A schema mismatch leaves the table unchanged. Lanes group the batch after
-/// this returns, so their failure is reported by a later push or by
-/// finish_frequencies. It poisons the table.
-pub fn push_frequencies(
-    mut table: FrequencyTable,
-    take batch: FrequencyBatch,
-) -> Result[(), FrequencyError] {
-    if option.is_some(batch.layout.distinct) != table.distinct {
-        return Error(DifferentLayout)
-    }
-    if let Some(schema) = table.layout {
-        if !same_layout(schema, batch.layout) {
-            return Error(DifferentLayout)
-        }
-    } else {
-        table.layout = Some(clone(batch.layout))
-    }
-    let Some(lanes) = view table.intake else {
-        return Error(Spill(Poisoned))
-    }
-    if feed_all(
-        lanes,
-        scoped fn() -> Delivery {
-            Records(clone(batch))
-        },
-    ) {
-        return Ok(())
-    }
-    let lanes = option.unwrap(replace(mut table.intake, None))
-    let _ = join_lanes(take lanes)?
-    Error(Spill(Poisoned))
 }
 
 fn read_key(s: Shape, f: u64, rows: RowSet, at: u64) -> parquet.Cell {
@@ -727,32 +717,27 @@ fn read_winner(s: Shape, rows: RowSet, at: u64) -> Frequency {
     )
 }
 
+fn find_layout(answers: List[LaneAnswer]) -> Option[RunLayout] {
+    for a in answers {
+        if let Some(layout) = view a.layout {
+            return Some(clone(layout))
+        }
+    }
+    None
+}
+
+/// Ends the table. Every feed must have returned, and rows fed after this are lost.
 /// k=0 computes exact cardinality without retaining rows.
 pub fn finish_frequencies(
     take input: FrequencyTable,
     k: u64,
     by: FrequencyOrder,
 ) -> Result[Frequencies, FrequencyError] {
-    let FrequencyTable(
-        layout: take shape,
-        distinct,
-        intake: take intake,
-        owners: take owners,
-    ) = take input
+    let FrequencyTable(distinct, intake: take intake, owners: take owners) = take input
     if by == MostDistinct && !distinct {
         return Error(NoDistinctColumn)
     }
-    let Some(take intake) = take intake else {
-        return Error(Spill(Poisoned))
-    }
-    let finish = scoped fn() -> Delivery {
-        Finish(k, by)
-    }
-    if let Some(lanes) = view owners {
-        let _ = feed_all(lanes, finish)
-    }
-    let _ = feed_all(intake, finish)
-    let mut answers = join_lanes(take intake)?
+    let mut answers = finish_lanes(take intake, k, by)?
     let mut io = no_io()
     for a in answers {
         io.rows += a.io.rows
@@ -760,14 +745,14 @@ pub fn finish_frequencies(
         add_io(mut io, a.io)
     }
     if let Some(take lanes) = take owners {
-        answers = join_lanes(take lanes)?
+        answers = finish_lanes(take lanes, k, by)?
         for a in answers {
             add_io(mut io, a.io)
         }
     }
     let mut groups = 0u64
     let mut top: List[Frequency] = []
-    if let Some(layout) = shape {
+    if let Some(layout) = find_layout(answers) {
         let s = row_shape(layout, false)
         let mut ranked: List[(u64, Entry)] = []
         for i in 0u64 .. list.len(answers) {

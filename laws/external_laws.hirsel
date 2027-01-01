@@ -48,12 +48,11 @@ fn check_frequency_partition(
         [("hits", Count("n")), ("different", CountDistinct(clone(metric))), ("sum", Sum("m"))],
     ))
     let sorted = result.unwrap(frame_sort(expected, sorting))
-    let mut table = frequency_input(t, d, budget, lanes, true)
+    let table = frequency_input(t, d, budget, lanes, true)
     let cuts = [0u64, c.first, c.second, list.len(source)]
     for i in 0u64 .. 3 {
         let f = split_frame(list.slice(source, cuts[i], cuts[i + 1]), c, i)
-        let batch = result.unwrap(frequency_batch(f, keys, Some(clone(metric)), ["m"]))
-        result.unwrap(push_frequencies(mut table, take batch))
+        result.unwrap(feed_frequencies(frequency_feed(table), f, keys, Some(clone(metric)), ["m"]))
     }
     let got = result.unwrap(finish_frequencies(take table, k, by))
     if got.groups != frame_rows(expected) || list.len(got.top) != order.min(got.groups, k) {
@@ -119,10 +118,9 @@ fn external_groups_count_across_lanes_and_preserve_every_key_byte(
         result.unwrap(col_i64("x", [1, 0, 1, 2, -1, 0, 3, 7], None)),
     ]))
     for lanes in [1u64, 3u64] {
-        let mut t = frequency_input(tasks, scratch, 32768, lanes, true)
+        let t = frequency_input(tasks, scratch, 32768, lanes, true)
         for _ in 0u64 .. 129 {
-            let batch = result.unwrap(frequency_batch(f, ["s"], Some("x"), ["x"]))
-            result.unwrap(push_frequencies(mut t, take batch))
+            result.unwrap(feed_frequencies(frequency_feed(t), f, ["s"], Some("x"), ["x"]))
         }
         let got = result.unwrap(finish_frequencies(take t, 9, MostDistinct))
         assert(got.groups == 6)
@@ -209,10 +207,9 @@ fn external_groups_tell_strings_apart_at_every_short_length(
     ]
     let f = result.unwrap(frame_new([text_case(clone(ascending), flags, 0)]))
     for memory in [24576u64, 262144u64] {
-        let mut t = frequency_input(tasks, scratch, memory, 1, false)
+        let t = frequency_input(tasks, scratch, memory, 1, false)
         for _ in 0u64 .. 40 {
-            let batch = result.unwrap(frequency_batch(f, ["s"], None, []))
-            result.unwrap(push_frequencies(mut t, take batch))
+            result.unwrap(feed_frequencies(frequency_feed(t), f, ["s"], None, []))
         }
         let got = result.unwrap(finish_frequencies(take t, 27, ByKey))
         assert(got.groups == 27)
@@ -237,8 +234,8 @@ fn external_groups_hold_a_block_of_rows_with_many_sums(_fixtures: Dir, scratch: 
         list.push(mut columns, result.unwrap(col_i64("s\(j)", clone(keys), None)))
     }
     let f = result.unwrap(frame_new(take columns))
-    let mut t = frequency_input(tasks, scratch, 16777216, 2, false)
-    result.unwrap(push_frequencies(mut t, result.unwrap(frequency_batch(f, ["k"], None, names))))
+    let t = frequency_input(tasks, scratch, 16777216, 2, false)
+    result.unwrap(feed_frequencies(frequency_feed(t), f, ["k"], None, names))
     let got = result.unwrap(finish_frequencies(take t, 3000, ByKey))
     assert(got.groups == 3000)
     for i in 0u64 .. 3000 {
@@ -249,9 +246,9 @@ fn external_groups_hold_a_block_of_rows_with_many_sums(_fixtures: Dir, scratch: 
     }
 }
 
-fn number_batch(take numbers: List[i64]) -> FrequencyBatch {
+fn feed_numbers(t: FrequencyTable, take numbers: List[i64]) -> Result[(), FrequencyError] {
     let f = result.unwrap(frame_new([result.unwrap(col_i64("n", take numbers, None))]))
-    result.unwrap(frequency_batch(f, [], Some("n"), ["n"]))
+    feed_frequencies(frequency_feed(t), f, [], Some("n"), ["n"])
 }
 
 @test
@@ -260,21 +257,23 @@ fn external_totals_cancel_before_narrowing_and_reject_bad_layout(
     scratch: Dir,
     tasks: Tasks,
 ) {
-    let mut t = frequency_input(tasks, scratch, 32768, 2, true)
-    result.unwrap(push_frequencies(mut t, number_batch([int.I64_MAX, int.I64_MAX])))
-    let wrong = result.unwrap(frame_new([result.unwrap(col_i64("m", [1], None))]))
-    let batch = result.unwrap(frequency_batch(wrong, [], Some("m"), ["m"]))
-    let Error(DifferentLayout) = push_frequencies(mut t, take batch) else {
-        fail("accepted a different metric")
-    }
-    result.unwrap(push_frequencies(mut t, number_batch([int.I64_MIN, int.I64_MIN])))
+    let t = frequency_input(tasks, scratch, 32768, 2, true)
+    result.unwrap(feed_numbers(t, [int.I64_MAX, int.I64_MAX]))
+    result.unwrap(feed_numbers(t, [int.I64_MIN, int.I64_MIN]))
     let out = result.unwrap(finish_frequencies(take t, 1, MostRows))
     assert(out.groups == 1 && out.top[0].distinct == 2 && out.top[0].rows == 4)
     assert(same_cell(out.top[0].sums[0], Signed(-2)))
-    let mut bad = frequency_input(tasks, scratch, 32768, 2, true)
-    result.unwrap(push_frequencies(mut bad, number_batch([int.I64_MAX, 1])))
+    let bad = frequency_input(tasks, scratch, 32768, 2, true)
+    result.unwrap(feed_numbers(bad, [int.I64_MAX, 1]))
     let Error(Frame(SumOverflow("n"))) = finish_frequencies(take bad, 0, ByKey) else {
         fail("overflow discarded by limit")
+    }
+    let mixed = frequency_input(tasks, scratch, 32768, 2, true)
+    result.unwrap(feed_numbers(mixed, [1]))
+    let wrong = result.unwrap(frame_new([result.unwrap(col_i64("m", [1], None))]))
+    let _ = feed_frequencies(frequency_feed(mixed), wrong, [], Some("m"), ["m"])
+    let Error(DifferentLayout) = finish_frequencies(take mixed, 1, MostRows) else {
+        fail("accepted a different metric")
     }
 }
 
@@ -285,23 +284,23 @@ fn external_groups_refuse_spill_failure_without_partial_result(
     tasks: Tasks,
 ) {
     let config = FrequencyConfig(memory_bytes: 262144, scratch_bytes: 0, lanes: 2, distinct: true)
-    let mut t = result.unwrap(frequencies(tasks, scratch, config))
+    let t = result.unwrap(frequencies(tasks, scratch, config))
     let mut ids: List[i64] = []
     for i in 0i64 .. 4096 {
         list.push(mut ids, i)
     }
-    let mut pushed: Result[(), FrequencyError] = Ok(())
+    let mut fed: Result[(), FrequencyError] = Ok(())
     for _ in 0u64 .. 8 {
-        pushed = push_frequencies(mut t, number_batch(clone(ids)))
-        if result.is_err(pushed) {
+        fed = feed_numbers(t, clone(ids))
+        if result.is_err(fed) {
             break
         }
     }
-    let Error(Spill(ScratchLimit)) = pushed else {
-        fail("ignored scratch bound")
+    let (Ok(()) | Error(Stopped)) = fed else {
+        fail("gave a cause before the end")
     }
-    let Error(Spill(Poisoned)) = finish_frequencies(take t, 1, ByKey) else {
-        fail("accepted damaged stream")
+    let Error(Spill(ScratchLimit)) = finish_frequencies(take t, 1, ByKey) else {
+        fail("ignored scratch bound")
     }
 }
 
@@ -362,15 +361,21 @@ fn external_groups_combine_weighted_and_individual_records(
     let f = repeated_rows(8192)
     let short = repeated_rows(127)
     for lanes in [1u64, 3u64] {
-        let mut table = frequency_input(tasks, scratch, 32768, lanes, true)
+        let table = frequency_input(tasks, scratch, 32768, lanes, true)
         for i in 0u64 .. 3 {
             let frame = if i == 1 {
                 view short
             } else {
                 view f
             }
-            let batch = result.unwrap(frequency_batch(frame, ["k"], Some("u"), ["v", "u"]))
-            result.unwrap(push_frequencies(mut table, take batch))
+            result
+                .unwrap(feed_frequencies(
+                frequency_feed(table),
+                frame,
+                ["k"],
+                Some("u"),
+                ["v", "u"],
+            ))
         }
         let got = result.unwrap(finish_frequencies(take table, 5, ByKey))
         assert(got.groups == 5 && list.len(got.top) == 5)
@@ -445,9 +450,8 @@ fn external_groups_high_cardinality_tuples_match_resident(
     let expected = result.unwrap(frame_sort(grouped, order))
     // Blocks of the larger budget all stay in memory.
     for (budget, lanes) in [(32768u64, 1u64), (32768u64, 3u64), (1048576u64, 4u64)] {
-        let mut table = frequency_input(tasks, scratch, budget, lanes, false)
-        let batch = result.unwrap(frequency_batch(f, ["a", "s", "c"], None, ["c"]))
-        result.unwrap(push_frequencies(mut table, take batch))
+        let table = frequency_input(tasks, scratch, budget, lanes, false)
+        result.unwrap(feed_frequencies(frequency_feed(table), f, ["a", "s", "c"], None, ["c"]))
         let got = result.unwrap(finish_frequencies(take table, 3300, MostRows))
         assert(got.groups == 5003 && list.len(got.top) == 3300)
         assert((got.io.blocks > 0) == (budget == 32768))
@@ -494,13 +498,12 @@ fn external_groups_combine_clustered_visible_tuples_across_runs(
     let selected = result.unwrap(frame_filter(f, Eq(box.new(Col("live")), box.new(LitI64(1)))))
     let single = result.unwrap(frame_take(selected, [0, 4, 8, 12]))
     for budget in [24576u64, 1048576u64] {
-        let mut table = frequency_input(tasks, scratch, budget, 2, true)
+        let table = frequency_input(tasks, scratch, budget, 2, true)
         for _ in 0u64 .. 2 {
-            let batch = result.unwrap(frequency_batch(selected, ["k"], Some("u"), ["v"]))
-            result.unwrap(push_frequencies(mut table, take batch))
+            result
+                .unwrap(feed_frequencies(frequency_feed(table), selected, ["k"], Some("u"), ["v"]))
         }
-        let batch = result.unwrap(frequency_batch(single, ["k"], Some("u"), ["v"]))
-        result.unwrap(push_frequencies(mut table, take batch))
+        result.unwrap(feed_frequencies(frequency_feed(table), single, ["k"], Some("u"), ["v"]))
         let answer = result.unwrap(finish_frequencies(take table, 4, MostDistinct))
         assert(answer.groups == 4 && list.len(answer.top) == 4)
         assert(answer.io.rows == 4102 && answer.io.groups == 2049)

@@ -15,26 +15,27 @@ type Ranking {
 
 type LaneAnswer: cross {
     io: FrequencyIo,
+    layout: Option[RunLayout],
     groups: u64,
     rows: RowSet,
     entries: List[Entry],
 }
 
-type LaneFault: cross = Reduce(spill.Fault) | Sum(String) | Abandoned
+type LaneFault: cross = Reduce(spill.Fault) | Sum(String) | Layout | Abandoned
 
-type Delivery: cross =
-    Route(Client[Delivery])
-    | Records(FrequencyBatch)
-    | Finish(u64, FrequencyOrder)
+type Delivery: cross = Records(RowBlock) | Finish(u64, FrequencyOrder)
 
-/// A lane that receives routes groups by key and distinct value together, then
-/// sends one record per pair to the lane that owns the key alone. That spreads
-/// the distinct values of a single huge key over every such lane.
+/// Every lane passes each delivery on to the next before it takes its own rows out. One
+/// with owners groups by key and distinct value together, then sends one record per pair to
+/// the lane that owns the key alone. That spreads the distinct values of a single huge key
+/// over every such lane.
 type LaneJob: cross {
     scratch: Dir,
     budget: LaneBudget,
     lane: u64,
     lanes: u64,
+    next: Option[Client[Delivery]],
+    owners: Option[Client[Delivery]],
     ready: Client[Client[Delivery]],
 }
 
@@ -419,7 +420,7 @@ const LOCAL_BYTES: u64 = 2097152
 /// those.
 type Emitter {
     layout: RunLayout,
-    owners: List[Client[Delivery]],
+    owners: Client[Delivery],
     shape: Shape,
     table: GroupTable,
     block: RowSet,
@@ -427,10 +428,8 @@ type Emitter {
 
 fn send_rows(out: Emitter, take rows: RowSet) -> Result[(), LaneFault] {
     let rows = shared.new(partition_rows(out.shape, take rows))
-    for owner in out.owners {
-        let batch = FrequencyBatch(layout: clone(out.layout), rows: clone(rows))
-        conn.send(owner, Records(take batch)) ?=> |_| Abandoned
-    }
+    conn.send(out.owners, Records(RowBlock(layout: clone(out.layout), rows: take rows)))
+        ?=> |_| Abandoned
     Ok(())
 }
 
@@ -564,29 +563,48 @@ fn emit_pairs(
 }
 
 fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
-    let LaneJob(scratch, budget, lane, lanes, ready) = take job
-    let (take tx, take rx) = conn.new::[Delivery](2, bytes 65536) ?=> |c| Reduce(Allocation(c))
+    let LaneJob(
+        scratch,
+        budget,
+        lane,
+        lanes,
+        next: take next,
+        owners: take owners,
+        ready,
+    ) = take job
+    let (
+        take tx,
+        take rx,
+    ) = conn.new::[Delivery](LANE_INBOX, bytes 65536) ?=> |c| Reduce(Allocation(c))
     conn.send(ready, take tx) ?=> |_| Abandoned
     drop(take ready)
     let first = lane * PARTITIONS / lanes
     let stop = (lane + 1) * PARTITIONS / lanes
-    let mut owners: List[Client[Delivery]] = []
     let mut opened: Option[(RunLayout, Shape, LaneTable)] = None
     let mut goal: Option[(u64, FrequencyOrder)] = None
     while let Ok(take message) = conn.receive(rx) forever {
         match take message {
-            Route(take owner) => list.push(mut owners, take owner),
             Finish(k, by) => {
+                if let Some(lane) = view next {
+                    conn.send(lane, Finish(k, by)) ?=> |_| Abandoned
+                }
                 goal = Some((k, by))
+                break
             },
             Records(take batch) => {
+                if let Some(lane) = view next {
+                    conn.send(lane, Records(clone(batch))) ?=> |_| Abandoned
+                }
                 if option.is_none(opened) {
-                    let shape = row_shape(batch.layout, !list.is_empty(owners))
+                    let shape = row_shape(batch.layout, option.is_some(owners))
                     let range = partition_range(first, stop)
                     let table = open_lane(shape, scratch, budget, range) ?=> |e| Reduce(take e)
                     opened = Some((clone(batch.layout), take shape, take table))
                 }
-                if let Some((_, shape, mut l)) = opened {
+                if let Some((layout, shape, mut l)) = opened {
+                    if !same_layout(layout, batch.layout) {
+                        return Error(Layout)
+                    }
                     let bounds = view batch.rows.bounds
                     l.io.rows += bounds[stop] - bounds[first]
                     feed_lane(shape, mut l, batch.rows.set, bounds[first], bounds[stop])
@@ -599,10 +617,10 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
         return Error(Abandoned)
     }
     let Some((take layout, take shape, take table)) = take opened else {
-        return Ok(LaneAnswer(io: no_io(), groups: 0, rows: new_rows(), entries: []))
+        return Ok(LaneAnswer(io: no_io(), layout: None, groups: 0, rows: new_rows(), entries: []))
     }
     let mut l = take table
-    if !list.is_empty(owners) {
+    if let Some(take owners) = take owners {
         let keyed = row_shape(layout, false)
         let all = partition_range(0, PARTITIONS)
         let groups = open_groups(keyed, lane_room(keyed, LOCAL_BYTES), all) ?=> |e| Reduce(take e)
@@ -623,7 +641,7 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
             },
         )?
         send_groups(mut out)?
-        return Ok(LaneAnswer(io: l.io, groups: 0, rows: new_rows(), entries: []))
+        return Ok(LaneAnswer(io: l.io, layout: None, groups: 0, rows: new_rows(), entries: []))
     }
     let mut best = Ranking(k: k, by: by, groups: 0, rows: new_rows(), entries: [], floor: None)
     drain_lane(
@@ -637,14 +655,22 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
     )?
     prune(shape, mut best)
     let Ranking(groups, rows: take rows, entries: take entries, ..) = take best
-    Ok(LaneAnswer(io: l.io, groups: groups, rows: take rows, entries: take entries))
+    Ok(LaneAnswer(
+        io: l.io,
+        layout: Some(take layout),
+        groups: groups,
+        rows: take rows,
+        entries: take entries,
+    ))
 }
 
 // A lane needs room beside its table for its inbox, outgoing pairs and winners.
 const LANE_SLACK_BYTES: u64 = 33554432
 
+const LANE_INBOX: u64 = 2
+
 type Lanes {
-    feeds: List[Client[Delivery]],
+    entry: Client[Delivery],
     tasks: List[Task[Result[LaneAnswer, LaneFault]]],
 }
 
@@ -653,12 +679,14 @@ fn start_lanes(
     scratch: Dir,
     budget: LaneBudget,
     lanes: u64,
+    owners: Option[Client[Delivery]],
 ) -> Result[Lanes, FrequencyError] {
     if budget.memory_bytes < MIN_LANE_BYTES {
         return Error(Spill(InvalidConfig))
     }
-    let mut out = Lanes(feeds: [], tasks: [])
-    for lane in 0u64 .. lanes {
+    let mut next: Option[Client[Delivery]] = None
+    let mut tasks: List[Task[Result[LaneAnswer, LaneFault]]] = []
+    for i in 0u64 .. lanes {
         let (
             take tx,
             take rx,
@@ -666,31 +694,40 @@ fn start_lanes(
         let job = LaneJob(
             scratch: clone(scratch),
             budget: budget,
-            lane: lane,
+            lane: lanes - 1 - i,
             lanes: lanes,
+            next: replace(mut next, None),
+            owners: match owners {
+                Some(lane) => Some(conn.client(lane)),
+                None => None,
+            },
             ready: take tx,
         )
         let limit = budget.memory_bytes + LANE_SLACK_BYTES
         match task.try_spawn_unit(t, bytes limit, take job, run_lane) {
-            Ok(take h) => list.push(mut out.tasks, take h),
+            Ok(take h) => list.push(mut tasks, take h),
             Error((cap, _)) => return Error(Frame(Capacity(cap))),
         }
         match conn.receive(rx) {
-            Ok(take feed) => list.push(mut out.feeds, take feed),
+            Ok(take lane) => {
+                next = Some(take lane)
+            },
             Error(_) => {
-                let _ = join_lanes(take out)?
-                return Error(Spill(Poisoned))
+                let _ = join_lanes(take tasks)?
+                return Error(Stopped)
             },
         }
     }
-    Ok(take out)
+    let Some(take entry) = take next else {
+        return Error(Spill(InvalidConfig))
+    }
+    Ok(Lanes(entry: take entry, tasks: take tasks))
 }
 
-/// Closing the feeds lets every lane end. A lane that only lost its peer
-/// yields to the lane that failed first.
-fn join_lanes(take lanes: Lanes) -> Result[List[LaneAnswer], FrequencyError] {
-    let Lanes(feeds: take feeds, tasks: take tasks) = take lanes
-    drop(take feeds)
+/// A lane that only lost its peer yields to the lane that failed first.
+fn join_lanes(
+    take tasks: List[Task[Result[LaneAnswer, LaneFault]]],
+) -> Result[List[LaneAnswer], FrequencyError] {
     let mut out: List[LaneAnswer] = []
     let mut failed: Option[FrequencyError] = None
     for take h in take tasks {
@@ -701,6 +738,7 @@ fn join_lanes(take lanes: Lanes) -> Result[List[LaneAnswer], FrequencyError] {
             },
             Ok(Error(Reduce(take e))) => Spill(take e),
             Ok(Error(Sum(take name))) => Frame(SumOverflow(take name)),
+            Ok(Error(Layout)) => DifferentLayout,
             Ok(Error(Abandoned)) => continue,
             Error(Failed(take causes))
                 | Error(Cancelled(take causes)) => Frame(refused(take causes)),
@@ -715,11 +753,14 @@ fn join_lanes(take lanes: Lanes) -> Result[List[LaneAnswer], FrequencyError] {
     }
 }
 
-fn feed_all(lanes: Lanes, message: scoped fn() -> Delivery) -> bool {
-    for feed in lanes.feeds {
-        if result.is_err(conn.send(feed, message())) {
-            return false
-        }
-    }
-    true
+/// A lane that has failed no longer takes the message.
+fn finish_lanes(
+    take lanes: Lanes,
+    k: u64,
+    by: FrequencyOrder,
+) -> Result[List[LaneAnswer], FrequencyError] {
+    let Lanes(entry, tasks: take tasks) = take lanes
+    let _ = conn.send(entry, Finish(k, by))
+    drop(take entry)
+    join_lanes(take tasks)
 }

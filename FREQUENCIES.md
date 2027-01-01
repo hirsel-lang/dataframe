@@ -1,20 +1,20 @@
 # Exact frequencies in bounded parallel lanes
 
 Use this when retaining every group or every distinct pair would dominate memory.
-Pass a frame of visible rows to `frequency_batch` and give each result to one
-`FrequencyTable`. This example ranks regions by distinct user count and also
+Open a `FrequencyTable`, and pass each frame of visible rows to `feed_frequencies` with
+one of its feeds. This example ranks regions by distinct user count and also
 returns the number of events and total width in each region.
 
 ```hirsel
 let config = dataframe.FrequencyConfig(
     memory_bytes: 268435456, scratch_bytes: 1073741824, lanes: 4, distinct: true,
 )
-let mut t = result.unwrap(dataframe.frequencies(tasks, scratch, config))
+let t = result.unwrap(dataframe.frequencies(tasks, scratch, config))
+let feed = dataframe.frequency_feed(t)
 for part in frames {
-    let batch = result.unwrap(dataframe.frequency_batch(
-        part, ["RegionID"], Some("UserID"), ["ResolutionWidth"],
+    result.unwrap(dataframe.feed_frequencies(
+        feed, part, ["RegionID"], Some("UserID"), ["ResolutionWidth"],
     ))
-    result.unwrap(dataframe.push_frequencies(mut t, take batch))
 }
 let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinct))
 ```
@@ -26,30 +26,32 @@ let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinc
   `MostDistinct` rank descending. `ByKey` and ties use the ascending typed
   key tuple, with nulls last. Tuple boundaries, zero bytes and empty values
   are significant. The keys follow frame ordering for NaN and signed zero.
-- A distinct metric counts different non-null values per key across **all** batches.
+- A distinct metric counts different non-null values per key across **all** frames.
   Without one, the count is zero. Set `distinct` in the configuration to match the
-  batches. Ranking by distinct values without it returns `NoDistinctColumn`.
+  frames. Ranking by distinct values without it returns `NoDistinctColumn`.
 - Sums accept I32, U32 and I64, skip nulls and return a signed I64 cell or
   `Missing` if the group had no valid input. A wider internal total allows cancellation
   before the final range check. Errors include the name of the overflowing column.
-- Every batch must have the same ordered names and types for keys, distinct metric
-  and summed fields. Encodings and other columns may differ. A layout mismatch leaves
-  the table usable. Finishing consumes it.
-- Lanes group a batch after `push_frequencies` returns. A failure, such as a full
-  scratch budget, is reported by a later push or by `finish_frequencies`, which
-  never returns a partial result.
+- Every frame must have the same ordered names and types for keys, distinct metric
+  and summed fields. Encodings and other columns may differ.
+- Lanes group rows after `feed_frequencies` returns. Once one has failed, for example
+  because frames disagree or the scratch budget is full, feeding returns `Stopped`.
+  `finish_frequencies` gives the cause and never returns a partial result.
+- A feed may move to another unit. Give each unit that decodes input its own, as the
+  `context` of a Parquet scan can, and finish once they have all returned. Then a
+  decoded frame never waits for the unit that reads the answer.
 
 ## Lanes
 
-`frequency_batch` writes each group as one fixed-width row of 64-bit words: its keys,
+`feed_frequencies` writes each group as one fixed-width row of 64-bit words: its keys,
 its row count, then its sums. A number is one word whose unsigned order is that of its
 values. A string is two, its length and first four bytes, then its other bytes or, past
 12 bytes, where they are in a buffer beside the rows. Rows are written, hashed and split
-by the top hash bits a column at a time. Run it on the workers that decode the input.
-`frequencies` starts `lanes` worker units that each own a range of hashes. A push hands
-every lane the same immutable batch, and each lane folds only its own records. No key
+by the top hash bits a column at a time, and leave in blocks of about 1 MiB.
+`frequencies` starts `lanes` worker units that each own a range of hashes. Each lane
+passes an immutable block on to the next, then folds only its own records. No key
 reaches two lanes, so their groups add up and their winners merge without comparing
-groups again. Pushing waits while a lane is two batches behind.
+groups again. Two blocks may wait before each lane, and feeding waits beyond that.
 
 A distinct metric needs two stages. The first lanes group by key and distinct value
 together, which also spreads the values of one very frequent key. They then send one
@@ -79,13 +81,12 @@ memory, up to 16 MiB, is for blocks under way. Half of that and of a table is fo
 strings past 12 bytes, if a key is a string.
 The lanes divide `memory_bytes` and `scratch_bytes` evenly. Each
 also reserves 32 MiB for messages, outgoing pairs and its winners. The budgets exclude
-the input batches, their grouping scratch and the returned winners. Bound the number of
-in-flight batches as well as their size.
+the input frames, blocks on their way and the returned winners.
 For high-cardinality streaming joins and sort, see [ordered runs](ORDERED.md).
 
-`frequency_batch` first combines equal tuples in a small table that fits a core's
-cache. The tuple includes the distinct metric, so a user appearing in two batches is
-counted once per group. A full table is added to the batch and starts again, so this
+`feed_frequencies` first combines equal tuples in a small table that fits a core's
+cache. The tuple includes the distinct metric, so a user appearing in two frames is
+counted once per group. A full table is added to the block and starts again, so this
 removes the repeats of clustered keys and never drops a row. If 4,096 rows combine by
 less than one in eight, the next 65,536 pass through as they are. `summary.io.rows` counts records entering the
 first lanes after this reduction. `summary.io.groups` counts distinct tuples including

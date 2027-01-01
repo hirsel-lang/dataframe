@@ -8,27 +8,22 @@ fn frequency_once(
     distinct: Option[String],
     sums: List[String],
     clock: Clock,
-) -> Result[(dataframe.Frequencies, u64, u64, u64), String] {
+) -> Result[(dataframe.Frequencies, u64, u64), String] {
     let config = dataframe.FrequencyConfig(
         memory_bytes: budget,
         scratch_bytes: 64u64 << 30,
         lanes: lanes,
         distinct: option.is_some(distinct),
     )
-    let mut groups = dataframe.frequencies(tasks, root, config) ?=> |_| "workspace refused"
-    let mut prepare = 0u64
-    let mut push = 0u64
-    for batch in parts {
-        let start = host.mono_ns(clock)
-        let piece = dataframe.frequency_batch(batch, keys, distinct, sums) ?=> |_| "bad input"
-        let ready = host.mono_ns(clock)
-        dataframe.push_frequencies(mut groups, take piece) ?=> |_| "cannot enqueue run"
-        prepare += ready - start
-        push += host.mono_ns(clock) - ready
+    let groups = dataframe.frequencies(tasks, root, config) ?=> |_| "workspace refused"
+    let feed = dataframe.frequency_feed(groups)
+    let begun = host.mono_ns(clock)
+    for f in parts {
+        dataframe.feed_frequencies(feed, f, keys, distinct, sums) ?=> |_| "cannot add rows"
     }
     let start = host.mono_ns(clock)
     let result = dataframe.finish_frequencies(take groups, 10, MostRows) ?=> |_| "cannot merge runs"
-    Ok((take result, prepare, push, host.mono_ns(clock) - start))
+    Ok((take result, start - begun, host.mono_ns(clock) - start))
 }
 
 fn frequency_output(f: dataframe.Frequencies) -> String {
@@ -126,8 +121,7 @@ pub fn frequency_bench(
         let start = host.mono_ns(clock)
         let (
             take result,
-            prepare,
-            push,
+            feed,
             finish,
         ) = frequency_once(tasks, lanes, root, batches, budget, keys, distinct, sums, clock)?
         let ns = host.mono_ns(clock) - start
@@ -140,7 +134,7 @@ pub fn frequency_bench(
         if repeats > 0 {
             let io = result.io
             stdout.write(
-                out, "query \(ns) blocks \(io.blocks) splits \(io.splits) write \(io.bytes_written) read \(io.bytes_read) peak \(io.peak_scratch_bytes) prepare \(prepare) push \(push) finish \(finish) visible \(visible) records \(io.rows) tuples \(io.groups) digest \(digest)\n",
+                out, "query \(ns) blocks \(io.blocks) splits \(io.splits) write \(io.bytes_written) read \(io.bytes_read) peak \(io.peak_scratch_bytes) feed \(feed) finish \(finish) visible \(visible) records \(io.rows) tuples \(io.groups) digest \(digest)\n",
             )
                 ?=> |_| "write"
         }
