@@ -72,6 +72,8 @@ A Parquet `DATE` arrives as `I32` days since 1970-01-01, and a `DECIMAL` stored 
 arrives as that integer, so 12.34 with two fraction digits is 1234. `parquet.group_fields`
 gives each column's unit. Written frames do not carry units.
 
+A Parquet `FLOAT16` column arrives as `F32`, which holds every half-precision value exactly.
+
 `write_parquet(f, mut w)` appends row groups of at most 1048576 rows to a `parquet.Writer` that
 was opened with `parquet_columns(f)`. After an error the writer may hold some of the groups.
 

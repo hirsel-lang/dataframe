@@ -17,7 +17,7 @@ fn type_of_kind(k: parquet.Kind) -> DType noalloc {
         } else {
             U64
         },
-        Float => F32,
+        Float16 | Float => F32,
         Double => F64,
         Text => Text,
         Blob => Bytes,
