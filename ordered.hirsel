@@ -110,10 +110,11 @@ fn bind_projection(
     settle(isolate(
         fn() -> Result[(List[u64], List[DType]), Fault] {
             let mut indices: List[u64] = []
-            let fields = parts(run_fields(f, source.names, KeyUse, mut indices)?)
             let mut types: List[DType] = []
-            for i in 0u64 .. list.len(fields) {
-                let t = fields[i].head.dtype
+            for i in 0u64 .. list.len(source.names) {
+                let c = column_index(f, source.names[i])?
+                let t = f.cols[c].body.dtype
+                list.push(mut indices, c)
                 if !list.is_empty(source.types) && source.types[i] != t {
                     return Error(TypeMismatch(source.types[i], t))
                 }
@@ -243,11 +244,7 @@ pub fn push_order(mut input: OrderedRows, f: Frame) -> Result[(), RunFault] {
     stream_rows(mut input.sorter, mut input.record, mut input.source, [], false, f, spill.push)
 }
 
-pub fn push_join(
-    mut input: OrderedJoin,
-    side: JoinInputSide,
-    f: Frame,
-) -> Result[(), RunFault] {
+pub fn push_join(mut input: OrderedJoin, side: JoinInputSide, f: Frame) -> Result[(), RunFault] {
     match side {
         LeftInput => stream_rows(
             mut input.joiner,
@@ -357,12 +354,7 @@ pub fn drain_join[A, E](
     drain_result(spill.drain_join(
         take joiner,
         mut state,
-        scoped fn(
-            mut acc: A,
-            _key: Bytes,
-            a: Bytes,
-            b: Bytes,
-        ) -> Result[(), spill.DrainError[E]] {
+        scoped fn(mut acc: A, _key: Bytes, a: Bytes, b: Bytes) -> Result[(), spill.DrainError[E]] {
             projected_row(mut left, l, a) ?=> |e| Sort(take e)
             projected_row(mut right, r, b) ?=> |e| Sort(take e)
             visit(mut acc, left, right) ?=> |e| Visit(take e)

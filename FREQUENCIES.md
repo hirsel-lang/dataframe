@@ -24,12 +24,25 @@ counts the selected rows by key and their distinct non-null IDs. Use `None`
 to count rows alone or pass several column names for a composite key. The
 result is the same as feeding the selected frame with no sums or minima.
 
-For sums or computed keys, call
-`feed_parquet_frequencies(feed, g, keys, distinct, sums, columns)`. Read the inputs
-of a computed key with `parquet_column(g, name)`. Each additional column needs a
-fresh name and one value per surviving row in scan order.
+For sums, least strings or computed columns, call
+`feed_parquet_frequencies(feed, g, keys, distinct, sums, mins, columns)`. It groups the
+rows where the page holds them and copies only the strings that leave in a block. Each
+computed column needs a fresh name:
 
-A single numeric, text or binary key without sums uses a histogram when the dictionary fits
+- `Part(name, field, part)` is the bytes that `part` picks from each string of `field`, as a
+  start and an end. The host of an address costs no copy of it.
+- `Size(name, field)` is the number of bytes of each string of `field`, as `U32`.
+- `Computed(column)` has one value per surviving row in scan order. Read its inputs with
+  `parquet_column(g, name)`.
+
+```hirsel
+dataframe.feed_parquet_frequencies(
+    feed, g, ["Host"], None, ["Bytes"], ["Referer"],
+    [Part("Host", "Referer", host_of), Size("Bytes", "Referer")],
+)?
+```
+
+A single stored key without sums uses a histogram when the dictionary fits
 in 1 MiB of counters and has at most as many entries as selected rows.
 Only observed values leave the page. A null count comes from the remaining
 selected rows. Dictionary IDs are local to the page and never reach a lane.
@@ -37,10 +50,10 @@ selected rows. Dictionary IDs are local to the page and never reach a lane.
 For one or two numeric fields, including the distinct field, the worker
 combines adjacent equal tuples within each block of 1,024 selected rows.
 It adds up to 32 I32 or U32 sums over the same runs, skipping missing values.
-One string or binary key may accompany up to two numeric fields without sums.
+One stored string or binary key may accompany up to two numeric fields without sums.
 The worker checks the full tuple on a hash match and copies long strings into
-the outgoing block. Other layouts use the frame feed. All paths send the same
-typed values, so lanes can combine groups across encodings and row groups.
+the outgoing block. Other layouts use the small table described below. All paths send
+the same typed values, so lanes can combine groups across encodings and row groups.
 
 - `summary.groups` counts all observed keys, including a null key.
   With no key columns, any nonempty input forms one group. An empty stream has zero groups.
@@ -57,7 +70,7 @@ typed values, so lanes can combine groups across encodings and row groups.
   before the final range check. Errors include the name of the overflowing column.
 - The last argument names string columns whose least value, by bytes, each group keeps.
   `mins` holds them, or `Missing` for a group of nulls.
-- Every frame must have the same ordered names and types for keys, distinct metric,
+- Every frame or page must have the same ordered names and types for keys, distinct metric,
   summed fields and least strings. Encodings and other columns may differ.
 - Lanes group rows after `feed_frequencies` returns. Once one has failed, for example
   because frames disagree or the scratch budget is full, feeding returns `Stopped`.

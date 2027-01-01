@@ -94,33 +94,21 @@ pub fn frequency_feed(table: FrequencyTable) -> FrequencyFeed {
     FrequencyFeed(distinct: table.distinct, lanes: conn.client(table.intake.entry))
 }
 
-fn run_field(c: Column) -> RunField {
-    RunField(name: clone(c.name), dtype: c.body.dtype)
-}
+/// A column computed from the fields of a Parquet group. `Computed` has a value per
+/// surviving row. `Part(name, field, part)` has the bytes `part` picks out of each string
+/// of `field`, and `Size(name, field)` their number.
+pub type PageColumn =
+    Computed(Column)
+    | Part(String, String, fn(Bytes) -> (u64, u64))
+    | Size(String, String)
 
-type FieldUse: plain + key = KeyUse | SumUse | MinUse
+/// Rows to group, which stay in the columns of a frame or of a Parquet group. A group lists
+/// its surviving rows if it has others. Its computed columns follow its own.
+scoped type RowInput =
+    FrameRows(View[Frame], View[Rows])
+    | PageRows(View[parquet.ColumnGroup], View[List[u32]], View[List[PageColumn]])
 
-fn run_fields(
-    f: Frame,
-    names: List[String],
-    role: FieldUse,
-    mut columns: List[u64],
-) -> Result[Option[Shared[PartLink[RunField]]], Fault] {
-    let mut fields: List[RunField] = list.new()
-    for name in names {
-        let i = column_index(f, name)?
-        let dtype = f.cols[i].body.dtype
-        if role == SumUse && dtype != I32 && dtype != I64 && dtype != U32 {
-            return Error(TypeMismatch(I64, dtype))
-        }
-        if role == MinUse && family(dtype) != Chars {
-            return Error(TypeMismatch(Bytes, dtype))
-        }
-        list.push(mut fields, run_field(f.cols[i]))
-        list.push(mut columns, i)
-    }
-    Ok(links(take fields))
-}
+type FieldReads = Whole | Span(fn(Bytes) -> (u64, u64)) | Width
 
 /// The words of each string of a dictionary, with its place for its second word
 /// if it is long, and its hash.
@@ -128,6 +116,137 @@ type TextEntries {
     first: List[u64],
     second: List[u64],
     hash: List[u64],
+}
+
+type RowField {
+    name: String,
+    dtype: DType,
+    column: u64,
+    reads: FieldReads,
+    entries: Option[TextEntries],
+}
+
+fn page_column(computed: List[PageColumn], j: u64) -> View[Body] in computed {
+    match computed[j] {
+        Computed(c) => view c.body,
+        Part(..) | Size(..) => fail("page_column: reads another column"),
+    }
+}
+
+fn plain_body(b: Body) -> View[Body] in b {
+    match b.data {
+        Coded(_, inner) | Runs(_, inner) => view inner,
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => view b,
+    }
+}
+
+fn body_chars(b: Body) -> View[List[u8]] in b {
+    match plain_body(b).data {
+        Vars(_, chars) => view chars,
+        Coded(..)
+            | Runs(..)
+            | Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..) => fail("body_chars: not a string column"),
+    }
+}
+
+fn body_offsets(b: Body) -> View[List[u64]] in b {
+    match plain_body(b).data {
+        Vars(offsets, _) => view offsets,
+        Coded(..)
+            | Runs(..)
+            | Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..) => fail("body_offsets: not a string column"),
+    }
+}
+
+/// The bytes that hold the strings of column `c`.
+fn text_chars(input: RowInput, c: u64) -> View[List[u8]] in input {
+    match input {
+        FrameRows(f, _) => body_chars(f.cols[c].body),
+        PageRows(g, _, computed) => {
+            let size = parquet.group_column_count(g)
+            if c < size {
+                parquet.col_raw_bytes(g, c)
+            } else {
+                body_chars(page_column(computed, c - size))
+            }
+        },
+    }
+}
+
+/// Entry i of column `c` ends at offset i + 1 and starts at offset i, past `text_lead`.
+fn text_offsets(input: RowInput, c: u64) -> View[List[u64]] in input {
+    match input {
+        FrameRows(f, _) => body_offsets(f.cols[c].body),
+        PageRows(g, _, computed) => {
+            let size = parquet.group_column_count(g)
+            if c < size {
+                parquet.col_var_offsets(g, c)
+            } else {
+                body_offsets(page_column(computed, c - size))
+            }
+        },
+    }
+}
+
+fn text_lead(input: RowInput, c: u64) -> u64 {
+    match input {
+        FrameRows(..) => 0,
+        PageRows(g, _, _) => if c < parquet.group_column_count(g) {
+            4
+        } else {
+            0
+        },
+    }
+}
+
+fn shared_entries(b: Body) -> Option[u64] {
+    match b.data {
+        Coded(_, inner) | Runs(_, inner) => Some(inner.len),
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => None,
+    }
+}
+
+/// How many entries column `c` has if several rows may share one.
+fn entry_count(input: RowInput, c: u64) -> Option[u64] {
+    match input {
+        FrameRows(f, _) => shared_entries(f.cols[c].body),
+        PageRows(g, _, computed) => {
+            let size = parquet.group_column_count(g)
+            if c >= size {
+                shared_entries(page_column(computed, c - size))
+            } else if is_dict(g, c) {
+                Some(parquet.col_dict_entry_count(g, c))
+            } else {
+                None
+            }
+        },
+    }
 }
 
 /// The words of a string that stays where it is.
@@ -140,49 +259,155 @@ fn placed_text(chars: List[u8], start: u64, end: u64) -> (u64, u64) noalloc {
     }
 }
 
-fn text_entries(b: Body) -> TextEntries {
-    let Vars(offsets, chars) = view b.data else {
-        fail("text_entries: not a plain string column")
+fn field_text(chars: List[u8], start: u64, end: u64, reads: FieldReads) -> (u64, u64) {
+    match reads {
+        Whole | Width => placed_text(chars, start, end),
+        Span(part) => {
+            let (from, to) = part(list.slice(chars, start, end))
+            if from > to || to > end - start {
+                fail("a part of a string is outside it")
+            }
+            placed_text(chars, start + from, start + to)
+        },
     }
+}
+
+fn text_entries(input: RowInput, field: RowField, rows: u64) -> Option[TextEntries] {
+    let count = entry_count(input, field.column)?
+    if count > rows {
+        return None
+    }
+    let chars = text_chars(input, field.column)
+    let offsets = text_offsets(input, field.column)
+    let lead = text_lead(input, field.column)
     let mut out = TextEntries(
-        first: list.filled(b.len, 0u64),
-        second: list.filled(b.len, 0u64),
-        hash: list.filled(b.len, 0u64),
+        first: list.filled(count, 0u64),
+        second: list.filled(count, 0u64),
+        hash: list.filled(count, 0u64),
     )
-    for i in 0u64 .. b.len {
-        let (first, second) = placed_text(chars, offsets[i], offsets[i + 1])
+    for i in 0u64 .. count {
+        let (first, second) = field_text(chars, offsets[i] + lead, offsets[i + 1], field.reads)
         out.first[i] = first
         out.second[i] = second
         out.hash[i] = text_hash(first, second, chars)
     }
-    take out
+    Some(take out)
 }
 
-/// The values behind a key column, and their words if they are strings that
-/// several rows may share.
-type KeySource {
-    plain: Shared[Body],
-    entries: Option[TextEntries],
+fn find_field(input: RowInput, name: String) -> Result[RowField, Fault] {
+    let whole = scoped fn(column: u64, dtype: DType) -> RowField {
+        RowField(name: clone(name), dtype, column, reads: Whole, entries: None)
+    }
+    match input {
+        FrameRows(f, _) => {
+            let c = column_index(f, name)?
+            Ok(whole(c, f.cols[c].body.dtype))
+        },
+        PageRows(g, _, computed) => {
+            let fields = parquet.group_fields(g)
+            for c in 0u64 .. list.len(fields) {
+                if fields[c].name == name {
+                    let Some(kind) = fields[c].kind else {
+                        return Error(Parquet(Unsupported(clone(name))))
+                    }
+                    return Ok(whole(c, type_of_kind(kind)))
+                }
+            }
+            for j in 0u64 .. list.len(computed) {
+                match computed[j] {
+                    Computed(c) => if c.name == name {
+                        return Ok(whole(list.len(fields) + j, c.body.dtype))
+                    },
+                    Part(own, from, part) => if own == name {
+                        let mut field = find_text(input, from)?
+                        field.name = clone(name)
+                        field.dtype = Bytes
+                        field.reads = Span(part)
+                        return Ok(take field)
+                    },
+                    Size(own, from) => if own == name {
+                        let mut field = find_text(input, from)?
+                        field.name = clone(name)
+                        field.dtype = U32
+                        field.reads = Width
+                        return Ok(take field)
+                    },
+                }
+            }
+            Error(BadColumn(clone(name)))
+        },
+    }
 }
 
-fn key_source(b: Shared[Body], rows: u64) -> KeySource {
-    let (take plain, inside) = match b.data {
-        Coded(_, inner) | Runs(_, inner) => (shared.share(inner), true),
-        Flags(..)
-            | I32s(..)
-            | I64s(..)
-            | U32s(..)
-            | U64s(..)
-            | F32s(..)
-            | F64s(..)
-            | Vars(..) => (shared.share(b), false),
+/// A stored string column of a Parquet group.
+fn find_text(input: RowInput, name: String) -> Result[RowField, Fault] {
+    let PageRows(g, _, _) = input else {
+        return Error(BadColumn(clone(name)))
     }
-    let entries = if family(b.dtype) == Chars && inside && plain.len <= rows {
-        Some(text_entries(plain))
-    } else {
-        None
+    let every: List[u32] = []
+    let none: List[PageColumn] = []
+    let field = find_field(PageRows(view g, view every, view none), name)?
+    if family(field.dtype) != Chars {
+        return Error(TypeMismatch(Text, field.dtype))
     }
-    KeySource(plain: take plain, entries: take entries)
+    Ok(take field)
+}
+
+/// What a feed reads for each part of a row. `cells` has the keys, then the distinct field,
+/// then the least strings.
+type RowFields {
+    cells: List[RowField],
+    sums: List[RowField],
+}
+
+type FieldUse: plain + key = KeyUse | SumUse | MinUse
+
+fn run_fields(
+    input: RowInput,
+    names: List[String],
+    role: FieldUse,
+    mut fields: List[RowField],
+) -> Result[Option[Shared[PartLink[RunField]]], Fault] {
+    let mut out: List[RunField] = list.new()
+    for name in names {
+        let field = find_field(input, name)?
+        let dtype = field.dtype
+        if role == SumUse && dtype != I32 && dtype != I64 && dtype != U32 {
+            return Error(TypeMismatch(I64, dtype))
+        }
+        if role == MinUse && family(dtype) != Chars {
+            return Error(TypeMismatch(Bytes, dtype))
+        }
+        list.push(mut out, RunField(name: clone(name), dtype))
+        list.push(mut fields, take field)
+    }
+    Ok(links(take out))
+}
+
+fn run_layout(
+    input: RowInput,
+    keys: List[String],
+    distinct: Option[String],
+    sums: List[String],
+    mins: List[String],
+) -> Result[(RunLayout, RowFields), Fault] {
+    let mut fields = RowFields(cells: [], sums: [])
+    let key_fields = run_fields(input, keys, KeyUse, mut fields.cells)?
+    let mut suffix: Option[RunField] = None
+    if let Some(name) = distinct {
+        let field = find_field(input, name)?
+        suffix = Some(RunField(name: clone(name), dtype: field.dtype))
+        list.push(mut fields.cells, take field)
+    }
+    let totals = run_fields(input, sums, SumUse, mut fields.sums)?
+    let least = run_fields(input, mins, MinUse, mut fields.cells)?
+    let layout = RunLayout(
+        keys: take key_fields,
+        distinct: take suffix,
+        sums: take totals,
+        mins: take least,
+    )
+    Ok((take layout, take fields))
 }
 
 fn put_all(mut out: List[u64], at: u64, width: u64, word: u64, n: u64) noalloc {
@@ -197,28 +422,194 @@ fn put_column(mut out: List[u64], at: u64, width: u64, words: List[u64], n: u64)
     }
 }
 
-fn fill_words(
-    s: Shape,
-    f: u64,
+/// Room for what a block of rows reads on the way.
+type LoadRoom {
+    known: List[u64],
+    places: List[u32],
+}
+
+fn open_room() -> LoadRoom {
+    LoadRoom(known: list.with_capacity(BLOCK / 64), places: list.with_capacity(BLOCK))
+}
+
+fn page_entries(
+    ids: List[u32],
+    valid: Bytes,
+    picks: List[u32],
+    lo: u64,
+    n: u64,
+    mut places: List[u32],
+) noalloc {
+    if list.is_empty(picks) {
+        if !list.is_empty(ids) {
+            list.copy_from_slice(mut places, 0, list.slice(ids, lo, lo + n))
+            return
+        }
+        for i in 0u64 .. n {
+            places[i] = int.narrow(lo + i)
+        }
+    } else {
+        list.copy_from_slice(mut places, 0, list.slice(picks, lo, lo + n))
+        if !list.is_empty(ids) {
+            for i in 0u64 .. n {
+                places[i] = ids[int.widen(places[i])]
+            }
+            return
+        }
+    }
+    if !list.is_empty(valid) {
+        for i in 0u64 .. n {
+            if valid[int.widen(places[i])] == 0 {
+                places[i] = NONE
+            }
+        }
+    }
+}
+
+fn body_entries(b: Body, rows: Rows, lo: u64, hi: u64, mut places: List[u32]) {
+    match b.data {
+        Coded(..) | Runs(..) => {
+            places = inner_rows(b, rows, lo, hi)
+        },
+        Flags(..)
+            | I32s(..)
+            | I64s(..)
+            | U32s(..)
+            | U64s(..)
+            | F32s(..)
+            | F64s(..)
+            | Vars(..) => for i in 0u64 .. hi - lo {
+            places[i] = int.narrow(row_at(rows, lo + i))
+        },
+    }
+    let nulls = view plain_body(b).nulls
+    if nulls.nulls == 0 {
+        return
+    }
+    for i in 0u64 .. hi - lo {
+        if places[i] != NONE && !mask_is_valid(nulls, int.widen(places[i])) {
+            places[i] = NONE
+        }
+    }
+}
+
+/// The entry of each string of rows `lo .. hi` of column `c`, or NONE.
+fn load_entries(input: RowInput, c: u64, lo: u64, hi: u64, mut places: List[u32]) {
+    list.clear(mut places)
+    list.fill(mut places, hi - lo, NONE)
+    match input {
+        FrameRows(f, rows) => body_entries(f.cols[c].body, rows, lo, hi, mut places),
+        PageRows(g, picks, computed) => {
+            let size = parquet.group_column_count(g)
+            if c < size {
+                page_entries(
+                    parquet.col_dict_ids(g, c),
+                    parquet.col_valid(g, c),
+                    picks,
+                    lo,
+                    hi - lo,
+                    mut places,
+                )
+            } else {
+                body_entries(page_column(computed, c - size), All(hi), lo, hi, mut places)
+            }
+        },
+    }
+}
+
+fn load_body(
     b: Body,
     rows: Rows,
     lo: u64,
     hi: u64,
     mut words: List[u64],
     mut known: List[u64],
+    mut marks: List[u64],
+    bit: u64,
+) {
+    load(b, rows, lo, hi, mut words, mut known)
+    order_words(family(b.dtype), mut words)
+    if all_known(known, hi - lo) {
+        return
+    }
+    for i in 0u64 .. hi - lo {
+        if !is_known(known, i) {
+            words[i] = NULL_WORD
+            marks[i] |= bit
+        }
+    }
+}
+
+fn load_widths(
+    offsets: List[u64],
+    lead: u64,
+    places: List[u32],
+    mut words: List[u64],
+    mut marks: List[u64],
+    bit: u64,
+) noalloc {
+    for i in 0u64 .. list.len(places) {
+        if places[i] == NONE {
+            words[i] = NULL_WORD
+            marks[i] |= bit
+        } else {
+            let entry: u64 = int.widen(places[i])
+            words[i] = (offsets[entry + 1] - offsets[entry] - lead) ^ SIGN
+        }
+    }
+}
+
+/// Words of rows `lo .. hi` whose unsigned order is that of their numbers. Sets `bit` in the
+/// mark of each missing one.
+fn load_numbers(
+    input: RowInput,
+    field: RowField,
+    lo: u64,
+    hi: u64,
+    mut room: LoadRoom,
+    mut words: List[u64],
+    mut marks: List[u64],
+    bit: u64,
+) {
+    let c = field.column
+    list.clear(mut words)
+    list.fill(mut words, hi - lo, 0u64)
+    if let Width = field.reads {
+        load_entries(input, c, lo, hi, mut room.places)
+        let offsets = text_offsets(input, c)
+        load_widths(offsets, text_lead(input, c), room.places, mut words, mut marks, bit)
+        return
+    }
+    match input {
+        FrameRows(
+            f,
+            rows,
+        ) => load_body(f.cols[c].body, rows, lo, hi, mut words, mut room.known, mut marks, bit),
+        PageRows(g, picks, computed) => {
+            let size = parquet.group_column_count(g)
+            if c < size {
+                page_words(g, c, field.dtype, picks, lo, hi - lo, mut words, mut marks, bit)
+            } else {
+                let b = page_column(computed, c - size)
+                load_body(b, All(hi), lo, hi, mut words, mut room.known, mut marks, bit)
+            }
+        },
+    }
+}
+
+fn fill_words(
+    s: Shape,
+    f: u64,
+    words: List[u64],
+    marks: List[u64],
+    n: u64,
     mut out: List[u64],
     at: u64,
     mut hashes: List[u64],
-) {
-    let n = hi - lo
-    load(b, rows, lo, hi, mut words, mut known)
-    order_words(family(b.dtype), mut words)
-    if !all_known(known, n) {
-        for i in 0u64 .. n {
-            if !is_known(known, i) {
-                words[i] = NULL_WORD
-                mark_missing(s, f, mut out, at + i * s.width)
-            }
+) noalloc {
+    for i in 0u64 .. n {
+        if marks[i] != 0 {
+            mark_missing(s, f, mut out, at + i * s.width)
         }
     }
     put_column(mut out, at + s.keys[f].at, s.width, words, n)
@@ -228,38 +619,20 @@ fn fill_words(
 }
 
 fn put_entries(
-    inner: List[u32],
-    nulls: NullMask,
+    places: List[u32],
     entries: TextEntries,
     mut out: List[u64],
     at: u64,
     width: u64,
     mut hashes: List[u64],
 ) noalloc {
-    for i in 0u64 .. list.len(inner) {
-        if inner[i] == NONE {
-            continue
+    for i in 0u64 .. list.len(places) {
+        if places[i] != NONE {
+            let entry: u64 = int.widen(places[i])
+            out[at + i * width] = entries.first[entry]
+            out[at + i * width + 1] = entries.second[entry]
+            hashes[i] = mix_pair(entries.hash[entry], hashes[i])
         }
-        let row: u64 = int.widen(inner[i])
-        if nulls.nulls == 0 || mask_is_valid(nulls, row) {
-            out[at + i * width] = entries.first[row]
-            out[at + i * width + 1] = entries.second[row]
-            hashes[i] = mix_pair(entries.hash[row], hashes[i])
-        }
-    }
-}
-
-/// The row of each string in the column that holds its bytes, or NONE.
-fn text_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
-    match b.data {
-        Coded(..) | Runs(..) => inner_rows(b, rows, lo, hi),
-        Flags(..) | I32s(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..) => {
-            let mut plain: List[u32] = list.filled(hi - lo, 0u32)
-            for i in lo .. hi {
-                plain[i - lo] = int.narrow(row_at(rows, i))
-            }
-            take plain
-        },
     }
 }
 
@@ -267,27 +640,23 @@ fn text_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
 fn fill_min(
     text: TextField,
     width: u64,
-    b: Body,
-    source: KeySource,
-    rows: Rows,
-    lo: u64,
-    hi: u64,
+    input: RowInput,
+    field: RowField,
+    places: List[u32],
     mut out: List[u64],
     at: u64,
 ) {
-    let Vars(offsets, chars) = view source.plain.data else {
-        fail("fill_min: not a string column")
-    }
-    let inner = text_rows(b, rows, lo, hi)
-    let nulls = view source.plain.nulls
-    for i in 0u64 .. hi - lo {
-        let row: u64 = int.widen(inner[i])
-        if inner[i] == NONE || !mask_is_valid(nulls, row) {
+    let chars = text_chars(input, field.column)
+    let offsets = text_offsets(input, field.column)
+    let lead = text_lead(input, field.column)
+    for i in 0u64 .. list.len(places) {
+        if places[i] == NONE {
             continue
         }
-        let (first, second) = match source.entries {
-            Some(entries) => (entries.first[row], entries.second[row]),
-            None => placed_text(chars, offsets[row], offsets[row + 1]),
+        let entry: u64 = int.widen(places[i])
+        let (first, second) = match field.entries {
+            Some(entries) => (entries.first[entry], entries.second[entry]),
+            None => field_text(chars, offsets[entry] + lead, offsets[entry + 1], field.reads),
         }
         let to = at + i * width + text.at
         out[to] = first
@@ -302,36 +671,35 @@ fn fill_min(
 fn fill_text(
     s: Shape,
     f: u64,
-    b: Body,
-    source: KeySource,
-    rows: Rows,
-    lo: u64,
-    hi: u64,
+    input: RowInput,
+    field: RowField,
+    places: List[u32],
     mut out: List[u64],
     at: u64,
     mut hashes: List[u64],
 ) {
     let key = s.keys[f]
-    let Vars(offsets, chars) = view source.plain.data else {
-        fail("fill_text: not a string column")
-    }
-    let inner = text_rows(b, rows, lo, hi)
-    let nulls = view source.plain.nulls
-    for i in 0u64 .. hi - lo {
-        if inner[i] == NONE || !mask_is_valid(nulls, int.widen(inner[i])) {
+    for i in 0u64 .. list.len(places) {
+        if places[i] == NONE {
             mark_missing(s, f, mut out, at + i * s.width)
             out[at + i * s.width + key.at + 1] = 1
             hashes[i] = mix_pair(mix_pair(0, 1), hashes[i])
         }
     }
-    if let Some(entries) = source.entries {
-        put_entries(inner, nulls, entries, mut out, at + key.at, s.width, mut hashes)
+    if let Some(entries) = field.entries {
+        put_entries(places, entries, mut out, at + key.at, s.width, mut hashes)
         return
     }
-    for i in 0u64 .. hi - lo {
-        let row: u64 = int.widen(inner[i])
-        if inner[i] != NONE && mask_is_valid(nulls, row) {
-            let (first, second) = placed_text(chars, offsets[row], offsets[row + 1])
+    let chars = text_chars(input, field.column)
+    let offsets = text_offsets(input, field.column)
+    let lead = text_lead(input, field.column)
+    for i in 0u64 .. list.len(places) {
+        if places[i] != NONE {
+            let entry: u64 = int.widen(places[i])
+            let (
+                first,
+                second,
+            ) = field_text(chars, offsets[entry] + lead, offsets[entry + 1], field.reads)
             out[at + i * s.width + key.at] = first
             out[at + i * s.width + key.at + 1] = second
             hashes[i] = mix_pair(text_hash(first, second, chars), hashes[i])
@@ -344,19 +712,21 @@ fn put_values(
     s: Shape,
     j: u64,
     words: List[u64],
-    known: List[u64],
+    marks: List[u64],
+    n: u64,
     mut out: List[u64],
     at: u64,
 ) noalloc {
     let sum = s.sums[j]
     let mark = s.marks + j / SUM_MARKS
     let seen = 1u64 << (j % SUM_MARKS * 2)
-    for i in 0u64 .. list.len(words) {
-        if is_known(known, i) {
+    for i in 0u64 .. n {
+        if marks[i] == 0 {
             let row = at + i * s.width
-            out[row + sum.at] = words[i]
+            let word = words[i] ^ SIGN
+            out[row + sum.at] = word
             if sum.wide {
-                out[row + sum.at + 1] = bits_of(signed_of(words[i]) >> 63)
+                out[row + sum.at + 1] = bits_of(signed_of(word) >> 63)
             }
             out[row + mark] = out[row + mark] | seen
         }
@@ -428,12 +798,13 @@ fn make_room(s: Shape, mut near: NearGroups, mut out: OutRows, n: u64) {
 /// Whether two rows that agree but for the places of strings are equal.
 fn same_texts(
     s: Shape,
-    sources: List[KeySource],
+    input: RowInput,
+    fields: RowFields,
     a: List[u64],
     at: u64,
     b: List[u64],
     bt: u64,
-) -> bool noalloc {
+) -> bool {
     for f in 0u64 .. list.len(s.keys) {
         let key = s.keys[f]
         if !key.text {
@@ -445,9 +816,7 @@ fn same_texts(
             continue
         }
         let n = text_length(a[at + key.at])
-        let Vars(_, chars) = view sources[f].plain.data else {
-            return false
-        }
+        let chars = text_chars(input, fields.cells[f].column)
         if n <= TEXT_INLINE || !spans_equal(chars, x, x + n, chars, y, y + n) {
             return false
         }
@@ -459,13 +828,14 @@ fn same_texts(
 fn find_near_texts(
     s: Shape,
     mut t: GroupTable,
-    sources: List[KeySource],
+    input: RowInput,
+    fields: RowFields,
     places: List[u64],
-    input: List[u64],
+    rows: List[u64],
     first: u64,
     n: u64,
     end: u64,
-) -> u64 noalloc {
+) -> u64 {
     let mask = list.len(t.index) - 1
     let mut next = end
     for i in 0u64 .. n {
@@ -479,23 +849,25 @@ fn find_near_texts(
             if slot == 0 {
                 t.index[at] = hash << 40 | (next + 1)
                 for j in 0u64 .. s.head {
-                    t.rows.words[next + j] = input[row + j]
+                    t.rows.words[next + j] = rows[row + j]
                 }
-                t.rows.words[next + s.head] = input[row + s.head] & ~COUNT_MASK
+                t.rows.words[next + s.head] = rows[row + s.head] & ~COUNT_MASK
                 next += s.width
                 break
             }
             if (slot ^ hash << 40) >> 40 == 0 {
                 let group = (slot & SLOT_PLACE) - 1
-                let mut apart = (t.rows.words[group + s.head] ^ input[row + s.head]) >> COUNT_BITS
+                let mut apart = (t.rows.words[group + s.head] ^ rows[row + s.head]) >> COUNT_BITS
                 let mut moved = 0u64
                 for j in 0u64 .. s.head {
-                    let change = t.rows.words[group + j] ^ input[row + j]
+                    let change = t.rows.words[group + j] ^ rows[row + j]
                     apart |= change & ~places[j]
                     moved |= change & places[j]
                 }
                 if apart == 0
-                    && (moved == 0 || same_texts(s, sources, t.rows.words, group, input, row)) {
+                    && (
+                        moved == 0 || same_texts(s, input, fields, t.rows.words, group, rows, row)
+                    ) {
                     place = group
                     break
                 }
@@ -538,7 +910,8 @@ fn add_near_mins(
 fn near_rows(
     s: Shape,
     mut near: NearGroups,
-    sources: List[KeySource],
+    input: RowInput,
+    fields: RowFields,
     mut out: OutRows,
     at: u64,
     n: u64,
@@ -555,7 +928,17 @@ fn near_rows(
         let first = at + lo * s.width
         let end = result.unwrap(seek_rows(s, mut near.table, out.words, first, count))
         let next = if s.hashed {
-            find_near_texts(s, mut near.table, sources, near.places, out.words, first, count, end)
+            find_near_texts(
+                s,
+                mut near.table,
+                input,
+                fields,
+                near.places,
+                out.words,
+                first,
+                count,
+                end,
+            )
         } else {
             find_groups(
                 mut near.table.index,
@@ -576,12 +959,9 @@ fn near_rows(
         near.table.groups = next / s.width
         add_rows(s, mut near.table.rows.words, near.table.places, out.words, first, count)
         for text in s.mins {
-            let Vars(_, chars) = view sources[text.source].plain.data else {
-                fail("near_rows: not a string column")
-            }
             add_near_mins(
                 text,
-                chars,
+                text_chars(input, fields.cells[text.source].column),
                 mut near.table.rows.words,
                 near.table.places,
                 out.words,
@@ -621,7 +1001,8 @@ fn send_rows_of(
     feed: FrequencyFeed,
     layout: RunLayout,
     s: Shape,
-    sources: List[KeySource],
+    input: RowInput,
+    fields: RowFields,
     mut out: OutRows,
 ) -> Result[(), FrequencyError] {
     let mut rows = partition_words(s, out.words, out.texts)
@@ -629,9 +1010,7 @@ fn send_rows_of(
         let at = rows.bounds[p]
         let n = rows.bounds[p + 1] - at
         for text in s.texts {
-            let Vars(_, chars) = view sources[text.source].plain.data else {
-                fail("send_rows_of: not a string column")
-            }
+            let chars = text_chars(input, fields.cells[text.source].column)
             take_spans(chars, s.width, text.at, mut rows.set, at * s.width, n)
         }
         rows.texts[p + 1] = list.len(rows.set.chars)
@@ -647,9 +1026,47 @@ type PageNumber {
 }
 
 type PageSelection {
-    picks: List[u32],
     numbers: List[PageNumber],
     marks: List[u64],
+}
+
+fn page_selection(s: Shape) -> PageSelection {
+    let mut numbers: List[PageNumber] = []
+    for key in s.keys {
+        if !key.text {
+            list.push(mut numbers, PageNumber(at: key.at, values: list.with_capacity(BLOCK)))
+        }
+    }
+    PageSelection(numbers: take numbers, marks: list.filled(BLOCK, 0u64))
+}
+
+fn load_page_keys(
+    s: Shape,
+    input: RowInput,
+    fields: RowFields,
+    lo: u64,
+    hi: u64,
+    mut room: LoadRoom,
+    mut selected: PageSelection,
+) {
+    list.fill_slice(mut selected.marks, 0, hi - lo, 0u64)
+    let mut at = 0u64
+    for j in 0u64 .. list.len(s.keys) {
+        if s.keys[j].text {
+            continue
+        }
+        load_numbers(
+            input,
+            fields.cells[j],
+            lo,
+            hi,
+            mut room,
+            mut selected.numbers[at].values,
+            mut selected.marks,
+            1u64 << (COUNT_BITS + j),
+        )
+        at += 1
+    }
 }
 
 /// Each hash slot remembers one row in the outgoing block. A collision
@@ -659,11 +1076,10 @@ fn count_page_strings(
     s: Shape,
     data: Bytes,
     offsets: List[u64],
-    ids: List[u32],
-    valid: Bytes,
+    places: List[u32],
     selected: PageSelection,
-    lo: u64,
-    hi: u64,
+    from: u64,
+    to: u64,
     mut recent: List[u64],
     mut words: List[u64],
     mut used: u64,
@@ -671,28 +1087,15 @@ fn count_page_strings(
     let text = s.texts[0]
     let numbers = view selected.numbers
     let count = list.len(numbers)
-    let mut at = list.len(words) - (hi - lo) * s.width
-    for i in lo .. hi {
-        let row = if list.is_empty(selected.picks) {
-            i
-        } else {
-            int.widen(selected.picks[i])
-        }
-        let mut flags = selected.marks[i - lo]
-        let absent = if list.is_empty(ids) {
-            !list.is_empty(valid) && valid[row] == 0
-        } else {
-            ids[row] == NONE
-        }
-        let (first, second) = if absent {
+    let mut at = list.len(words) - (to - from) * s.width
+    for i in from .. to {
+        let entry = places[i]
+        let mut flags = selected.marks[i]
+        let (first, second) = if entry == NONE {
             flags |= 1u64 << (COUNT_BITS + text.source)
             (0u64, 1u64)
         } else {
-            let j = if list.is_empty(ids) {
-                row
-            } else {
-                int.widen(ids[row])
-            }
+            let j: u64 = int.widen(entry)
             placed_text(data, offsets[j] + 4, offsets[j + 1])
         }
         // Mix in key order, as in fill_words and fill_text. Retain the
@@ -703,7 +1106,7 @@ fn count_page_strings(
         let hash = if count == 0 {
             mix_pair(h, 0)
         } else {
-            x = numbers[0].values[i - lo]
+            x = numbers[0].values[i]
             let prefix = if text.source == 0 {
                 mix_pair(h, 0)
             } else {
@@ -719,7 +1122,7 @@ fn count_page_strings(
                     prefix,
                 )
             } else {
-                y = numbers[1].values[i - lo]
+                y = numbers[1].values[i]
                 match text.source {
                     0 => mix_pair(y, mix_pair(x, prefix)),
                     1 => mix_pair(y, mix_pair(h, prefix)),
@@ -767,50 +1170,13 @@ fn count_page_strings(
             return (i + 1, at)
         }
     }
-    (hi, at)
-}
-
-/// Resolve projected fields once. Computed columns follow the physical
-/// columns in this index space and have one row per selected record.
-fn page_keys(
-    g: parquet.ColumnGroup,
-    names: List[String],
-    extra: List[Column],
-) -> Result[(List[RunField], List[u64]), Fault] {
-    let fields = parquet.group_fields(g)
-    let mut projected: List[RunField] = []
-    let mut columns: List[u64] = []
-    for name in names {
-        let mut c = 0u64
-        while c < list.len(fields) && fields[c].name != name {
-            c += 1
-        }
-        let dtype = if c < list.len(fields) {
-            let Some(kind) = fields[c].kind else {
-                return Error(Parquet(Unsupported(clone(name))))
-            }
-            type_of_kind(kind)
-        } else {
-            let mut j = 0u64
-            while j < list.len(extra) && extra[j].name != name {
-                j += 1
-            }
-            if j == list.len(extra) {
-                return Error(BadColumn(clone(name)))
-            }
-            c += j
-            extra[j].body.dtype
-        }
-        list.push(mut projected, RunField(name: clone(name), dtype))
-        list.push(mut columns, c)
-    }
-    Ok((take projected, take columns))
+    (to, at)
 }
 
 fn ordered_bits(t: DType, bits: u64) -> u64 noalloc {
     if t == I32 {
         word_i32(int.truncate(bits)) ^ SIGN
-    } else if t == U64 {
+    } else if t == U64 || t == Bool {
         bits
     } else if t == F32 {
         float_key(word_f32(float.from_bits32(int.truncate(bits))))
@@ -821,29 +1187,16 @@ fn ordered_bits(t: DType, bits: u64) -> u64 noalloc {
     }
 }
 
-/// Sends the rows of a page whose long strings are still in `chars`.
-fn send_page(
-    feed: FrequencyFeed,
-    layout: RunLayout,
-    s: Shape,
-    mut out: OutRows,
-    chars: Bytes,
-) -> Result[(), FrequencyError] {
-    let mut rows = partition_words(s, out.words, out.texts)
-    own_partitions(s, mut rows, chars)
-    list.clear(mut out.words)
-    out.texts = 0
-    send_block(feed, layout, take rows)
-}
-
 fn count_dictionary(
     feed: FrequencyFeed,
-    g: parquet.ColumnGroup,
-    c: u64,
     layout: RunLayout,
     s: Shape,
+    input: RowInput,
+    fields: RowFields,
+    g: parquet.ColumnGroup,
     n: u64,
 ) -> Result[(), FrequencyError] {
+    let c = fields.cells[0].column
     let mut counts: List[u64] = []
     if !parquet.col_dict_counts(g, c, mut counts) {
         fail("expected dictionary")
@@ -879,7 +1232,7 @@ fn count_dictionary(
         }
         list.push(mut out.words, count)
         if list.len(out.words) * 8 + out.texts >= SEND_BYTES {
-            send_page(feed, layout, s, mut out, data)?
+            send_rows_of(feed, layout, s, input, fields, mut out)?
         }
     }
     if missing > 0 {
@@ -892,7 +1245,7 @@ fn count_dictionary(
         }
         list.push(mut out.words, missing | (1u64 << COUNT_BITS))
     }
-    send_page(feed, layout, s, mut out, data)
+    send_rows_of(feed, layout, s, input, fields, mut out)
 }
 
 fn page_words(
@@ -926,6 +1279,8 @@ fn page_words(
             }
             if narrow {
                 word_u32(list.word_le(raw, row * 4))
+            } else if t == Bool {
+                word_u8(raw[row])
             } else {
                 list.word_le(raw, row * 8)
             }
@@ -1006,130 +1361,233 @@ fn sum_runs(
     }
 }
 
-fn load_page_keys(
+/// Whether a field is a stored column as it is.
+fn stored_field(g: parquet.ColumnGroup, field: RowField) -> bool {
+    match field.reads {
+        Whole => field.column < parquet.group_column_count(g),
+        Span(_) | Width => false,
+    }
+}
+
+/// Counts one stored string key with up to two numbers.
+fn feed_page_strings(
+    feed: FrequencyFeed,
+    layout: RunLayout,
     s: Shape,
+    input: RowInput,
+    fields: RowFields,
     g: parquet.ColumnGroup,
-    columns: List[u64],
-    extra: List[Column],
-    lo: u64,
-    n: u64,
     mut selected: PageSelection,
-) {
-    if list.is_empty(selected.numbers) {
-        return
-    }
-    list.fill_slice(mut selected.marks, 0, n, 0u64)
-    let size = parquet.group_column_count(g)
-    let mut at = 0u64
-    for j in 0u64 .. list.len(columns) {
-        let key = s.keys[j]
-        if key.text {
-            continue
-        }
-        let bit = 1u64 << (COUNT_BITS + j)
-        let c = columns[j]
-        if c < size {
-            page_words(
-                g,
-                c,
-                key.dtype,
-                selected.picks,
-                lo,
-                n,
-                mut selected.numbers[at].values,
-                mut selected.marks,
-                bit,
+    n: u64,
+) -> Result[(), FrequencyError] {
+    let c = fields.cells[s.texts[0].source].column
+    let offsets = parquet.col_var_offsets(g, c)
+    let data = parquet.col_raw_bytes(g, c)
+    let mut recent = list.filled(NEAR_TRIAL * 2, 0u64)
+    let mut room = open_room()
+    let mut out = open_block(s, n)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        load_page_keys(s, input, fields, lo, hi, mut room, mut selected)
+        load_entries(input, c, lo, hi, mut room.places)
+        let mut from = 0u64
+        while from < hi - lo {
+            list.fill(mut out.words, (hi - lo - from) * s.width, 0u64)
+            let (
+                next,
+                stop,
+            ) = count_page_strings(
+                s,
+                data,
+                offsets,
+                room.places,
+                selected,
+                from,
+                hi - lo,
+                mut recent,
+                mut out.words,
+                mut out.texts,
             )
-        } else {
-            let b = view extra[c - size].body
-            for i in 0u64 .. n {
-                if body_valid(b, lo + i) {
-                    selected.numbers[at].values[i] = order_number(b, lo + i)
-                } else {
-                    selected.numbers[at].values[i] = NULL_WORD
-                    selected.marks[i] |= bit
-                }
+            list.truncate(mut out.words, stop)
+            from = next
+            if stop * 8 + out.texts >= SEND_BYTES || lo + from == n {
+                send_rows_of(feed, layout, s, input, fields, mut out)?
+                list.fill_slice(mut recent, 0, NEAR_TRIAL * 2, 0u64)
             }
         }
-        at += 1
+        lo = hi
     }
+    Ok(())
 }
 
-fn page_count_layout(
+/// Sums over runs of equal rows with one or two number keys.
+fn feed_page_runs(
+    feed: FrequencyFeed,
+    layout: RunLayout,
+    s: Shape,
+    input: RowInput,
+    fields: RowFields,
+    mut selected: PageSelection,
+    n: u64,
+) -> Result[(), FrequencyError] {
+    let mut room = open_room()
+    let mut values: List[u64] = list.with_capacity(BLOCK)
+    let mut out = open_block(s, n)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        let count = hi - lo
+        load_page_keys(s, input, fields, lo, hi, mut room, mut selected)
+        let at = list.len(out.words)
+        list.fill(mut out.words, count * s.width, 0u64)
+        let end = number_runs(
+            selected.numbers[0].values,
+            selected.numbers[s.head - 1].values,
+            selected.marks,
+            count,
+            s.head,
+            s.width,
+            mut out.words,
+            at,
+        )
+        list.truncate(mut out.words, end)
+        for j in 0u64 .. list.len(fields.sums) {
+            list.fill_slice(mut selected.marks, 0, count, 0u64)
+            load_numbers(input, fields.sums[j], lo, hi, mut room, mut values, mut selected.marks, 1)
+            sum_runs(
+                values,
+                selected.marks,
+                mut out.words,
+                at,
+                end,
+                s.head,
+                s.width,
+                s.sums[j].at,
+                s.marks,
+                1u64 << (j * 2),
+            )
+        }
+        lo = hi
+        if end * 8 >= SEND_BYTES && lo < n {
+            send_rows_of(feed, layout, s, input, fields, mut out)?
+        }
+    }
+    send_rows_of(feed, layout, s, input, fields, mut out)
+}
+
+/// Groups any rows in a table near the worker before they travel.
+fn feed_near(
+    feed: FrequencyFeed,
+    layout: RunLayout,
+    s: Shape,
+    input: RowInput,
+    mut fields: RowFields,
+    n: u64,
+) -> Result[(), FrequencyError] {
+    for text in s.texts {
+        let entries = text_entries(input, fields.cells[text.source], n)
+        fields.cells[text.source].entries = take entries
+    }
+    let mut out = open_block(s, n)
+    let mut near = open_near(s)
+    let mut room = open_room()
+    let mut hashes: List[u64] = list.filled(BLOCK, 0u64)
+    let mut words: List[u64] = list.with_capacity(BLOCK)
+    let mut marks: List[u64] = list.filled(BLOCK, 0u64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        make_room(s, mut near, mut out, hi - lo)
+        if list.len(out.words) * 8 + out.texts >= SEND_BYTES {
+            send_rows_of(feed, layout, s, input, fields, mut out)?
+        }
+        let at = list.len(out.words)
+        list.fill(mut out.words, (hi - lo) * s.width, 0u64)
+        put_all(mut out.words, at + s.head, s.width, 1, hi - lo)
+        if s.hashed {
+            put_all(mut hashes, 0, 1, 0, hi - lo)
+        }
+        for j in 0u64 .. list.len(s.keys) {
+            let field = view fields.cells[j]
+            if s.keys[j].text {
+                load_entries(input, field.column, lo, hi, mut room.places)
+                fill_text(s, j, input, field, room.places, mut out.words, at, mut hashes)
+            } else {
+                list.fill_slice(mut marks, 0, hi - lo, 0u64)
+                load_numbers(input, field, lo, hi, mut room, mut words, mut marks, 1)
+                fill_words(s, j, words, marks, hi - lo, mut out.words, at, mut hashes)
+            }
+        }
+        if s.hashed {
+            put_column(mut out.words, at, s.width, hashes, hi - lo)
+        }
+        for j in 0u64 .. list.len(fields.sums) {
+            list.fill_slice(mut marks, 0, hi - lo, 0u64)
+            load_numbers(input, fields.sums[j], lo, hi, mut room, mut words, mut marks, 1)
+            put_values(s, j, words, marks, hi - lo, mut out.words, at)
+        }
+        for text in s.mins {
+            let field = view fields.cells[text.source]
+            load_entries(input, field.column, lo, hi, mut room.places)
+            fill_min(text, s.width, input, field, room.places, mut out.words, at)
+        }
+        near_rows(s, mut near, input, fields, mut out, at, hi - lo)
+        lo = hi
+    }
+    flush_near(s, mut near, mut out)
+    send_rows_of(feed, layout, s, input, fields, mut out)
+}
+
+fn check_page_columns(
     g: parquet.ColumnGroup,
-    keys: List[String],
-    distinct: Option[String],
-    sums: List[String],
-    extra: List[Column],
-) -> Result[Option[(RunLayout, u64, List[u64], List[u64])], Fault] {
-    let mut names = clone(keys)
-    if let Some(name) = distinct {
-        list.push(mut names, clone(name))
+    computed: List[PageColumn],
+    n: u64,
+) -> Result[(), Fault] {
+    let mut names: List[String] = []
+    for field in parquet.group_fields(g) {
+        list.push(mut names, clone(field.name))
     }
-    if list.is_empty(names) || list.len(names) > 3 || list.len(sums) > SUM_MARKS {
-        return Ok(None)
-    }
-    let (take fields, take columns) = page_keys(g, names, extra)?
-    let mut projected = take fields
-    let size = list.len(parquet.group_fields(g))
-    let mut strings = size
-    for i in 0u64 .. list.len(projected) {
-        let dtype = projected[i].dtype
-        if family(dtype) == Chars {
-            if strings != size || columns[i] >= size {
-                return Ok(None)
+    for column in computed {
+        let name = match column {
+            Computed(c) => {
+                if c.body.len != n {
+                    return Error(LengthMismatch(n, c.body.len))
+                }
+                clone(c.name)
+            },
+            Part(own, _, _) | Size(own, _) => clone(own),
+        }
+        for other in names {
+            if other == name {
+                return Error(DuplicateName(clone(name)))
             }
-            strings = columns[i]
-        } else if dtype == Bool {
-            return Ok(None)
         }
+        list.push(mut names, take name)
     }
-    if strings == size {
-        if list.len(names) > 2 || !list.is_empty(extra) {
-            return Ok(None)
-        }
-    } else if !list.is_empty(sums) {
-        return Ok(None)
-    }
-    let (take totals, take measures) = page_keys(g, sums, extra)?
-    for sum in totals {
-        if sum.dtype != I32 && sum.dtype != U32 {
-            return Ok(None)
-        }
-    }
-    let suffix = if option.is_some(distinct) {
-        list.pop(mut projected)
-    } else {
-        None
-    }
-    let layout = RunLayout(
-        keys: links(take projected),
-        distinct: take suffix,
-        sums: links(take totals),
-        mins: None,
-    )
-    Ok(Some((take layout, strings, take columns, take measures)))
+    Ok(())
 }
 
-/// Count the selected Parquet rows by key with an optional distinct count.
+/// Counts the selected rows of a Parquet group by key, with an optional distinct count.
 pub fn feed_parquet_counts(
     feed: FrequencyFeed,
     g: parquet.ColumnGroup,
     keys: List[String],
     distinct: Option[String],
 ) -> Result[(), FrequencyError] {
-    feed_parquet_frequencies(feed, g, keys, distinct, [], [])
+    feed_parquet_frequencies(feed, g, keys, distinct, [], [], [])
 }
 
-/// Group selected Parquet rows with optional distinct counts and integer sums.
-/// Additional columns are in surviving row order and must have fresh names.
+/// Groups the selected rows of a Parquet group where they are. The names of its computed
+/// columns must be fresh.
 pub fn feed_parquet_frequencies(
     feed: FrequencyFeed,
     g: parquet.ColumnGroup,
     keys: List[String],
     distinct: Option[String],
     sums: List[String],
-    extra: List[Column],
+    mins: List[String],
+    computed: List[PageColumn],
 ) -> Result[(), FrequencyError] {
     if feed.distinct != option.is_some(distinct) {
         return Error(DifferentLayout)
@@ -1139,153 +1597,50 @@ pub fn feed_parquet_frequencies(
         return Error(Frame(LengthMismatch(rows, MAX_ROWS)))
     }
     let n = parquet.group_surviving_rows(g)
-    let fields = parquet.group_fields(g)
-    for i in 0u64 .. list.len(extra) {
-        if extra[i].body.len != n {
-            return Error(Frame(LengthMismatch(n, extra[i].body.len)))
-        }
-        for f in fields {
-            if f.name == extra[i].name {
-                return Error(Frame(DuplicateName(clone(f.name))))
-            }
-        }
-        for j in 0u64 .. i {
-            if extra[i].name == extra[j].name {
-                return Error(Frame(DuplicateName(clone(extra[i].name))))
-            }
-        }
-    }
-    let Some(
-        (take layout, c, take columns, take measures),
-    ) = page_count_layout(g, keys, distinct, sums, extra) ?=> |e| Frame(take e) else {
-        let f = from_parquet_group(g) ?=> |e| Frame(take e)
-        if list.is_empty(extra) {
-            return feed_frequencies(feed, f, keys, distinct, sums, [])
-        }
-        let Frame(cols: take existing, ..) = take f
-        let mut cols = take existing
-        for col in extra {
-            list.push(mut cols, share_column(col))
-        }
-        let joined = frame_new(take cols) ?=> |e| Frame(take e)
-        return feed_frequencies(feed, joined, keys, distinct, sums, [])
-    }
+    check_page_columns(g, computed, n) ?=> |e| Frame(take e)
+    let every: List[u32] = []
+    let whole = PageRows(view g, view every, view computed)
+    let (
+        take layout,
+        take found,
+    ) = run_layout(whole, keys, distinct, sums, mins) ?=> |e| Frame(take e)
+    let mut fields = take found
     let s = row_shape(layout, true)
     // An empty selection can leave the columns undecoded. Still send the
     // layout so an incompatible or stopped lane reports its usual error.
     if n == 0 {
         return send_block(feed, layout, partition_words(s, [], 0))
     }
-    let numeric = c == list.len(fields)
-    if list.len(s.keys) == 1
-        && list.is_empty(measures)
-        && is_dict(g, columns[0])
-        && parquet.col_dict_entry_count(g, columns[0]) <= order.min(n, SEND_BYTES / 8) {
-        return count_dictionary(feed, g, columns[0], layout, s, n)
+    let plain = list.is_empty(s.sums) && list.is_empty(s.mins)
+    if plain && list.len(s.keys) == 1 && stored_field(g, fields.cells[0]) {
+        let c = fields.cells[0].column
+        if is_dict(g, c) && parquet.col_dict_entry_count(g, c) <= order.min(n, SEND_BYTES / 8) {
+            return count_dictionary(feed, layout, s, whole, fields, g, n)
+        }
     }
     let picks = if parquet.group_all_pass(g) {
         []
     } else {
         valid_rows(mask_from_byte_flags(parquet.group_row_mask(g)))
     }
-    let mut numbers: List[PageNumber] = []
-    for key in s.keys {
-        if !key.text {
-            list.push(mut numbers, PageNumber(at: key.at, values: list.filled(BLOCK, 0u64)))
-        }
+    let input = PageRows(view g, view picks, view computed)
+    let mut narrow = !list.is_empty(s.keys)
+        && list.len(s.keys) <= 2
+        && list.len(s.sums) <= SUM_MARKS
+    for sum in s.sums {
+        narrow = narrow && !sum.wide
     }
-    let mut selected = PageSelection(
-        picks: take picks,
-        numbers: take numbers,
-        marks: list.filled(BLOCK, 0u64),
-    )
-    let mut lo = 0u64
-    let mut out = open_block(s, n)
-    if numeric {
-        let totals = parts(layout.sums)
-        let mut values = list.filled(BLOCK, 0u64)
-        while lo < n {
-            let count = order.min(BLOCK, n - lo)
-            load_page_keys(s, g, columns, extra, lo, count, mut selected)
-            let at = list.len(out.words)
-            list.fill(mut out.words, count * s.width, 0u64)
-            let end = number_runs(
-                selected.numbers[0].values,
-                selected.numbers[s.head - 1].values,
-                selected.marks,
-                count,
-                s.head,
-                s.width,
-                mut out.words,
-                at,
-            )
-            list.truncate(mut out.words, end)
-            for j in 0u64 .. list.len(measures) {
-                list.fill_slice(mut selected.marks, 0, count, 0u64)
-                page_words(
-                    g,
-                    measures[j],
-                    totals[j].head.dtype,
-                    selected.picks,
-                    lo,
-                    count,
-                    mut values,
-                    mut selected.marks,
-                    1,
-                )
-                sum_runs(
-                    values,
-                    selected.marks,
-                    mut out.words,
-                    at,
-                    end,
-                    s.head,
-                    s.width,
-                    s.sums[j].at,
-                    s.marks,
-                    1u64 << (j * 2),
-                )
-            }
-            lo += count
-            if end * 8 >= SEND_BYTES && lo < n {
-                send_page(feed, layout, s, mut out, [])?
-            }
-        }
-        return send_page(feed, layout, s, mut out, [])
+    let mut selected = page_selection(s)
+    if narrow && list.is_empty(s.texts) {
+        return feed_page_runs(feed, layout, s, input, fields, mut selected, n)
     }
-    let offsets = parquet.col_var_offsets(g, c)
-    let data = parquet.col_raw_bytes(g, c)
-    let ids = parquet.col_dict_ids(g, c)
-    let valid = parquet.col_valid(g, c)
-    let mut recent = list.filled(NEAR_TRIAL * 2, 0u64)
-    while lo < n {
-        let hi = order.min(lo + BLOCK, n)
-        load_page_keys(s, g, columns, extra, lo, hi - lo, mut selected)
-        list.fill(mut out.words, (hi - lo) * s.width, 0u64)
-        let (
-            next,
-            stop,
-        ) = count_page_strings(
-            s,
-            data,
-            offsets,
-            ids,
-            valid,
-            selected,
-            lo,
-            hi,
-            mut recent,
-            mut out.words,
-            mut out.texts,
-        )
-        list.truncate(mut out.words, stop)
-        lo = next
-        if stop * 8 + out.texts >= SEND_BYTES || lo == n {
-            send_page(feed, layout, s, mut out, data)?
-            list.fill_slice(mut recent, 0, NEAR_TRIAL * 2, 0u64)
-        }
+    if plain
+        && list.len(s.texts) == 1
+        && list.len(s.keys) <= 3
+        && stored_field(g, fields.cells[s.texts[0].source]) {
+        return feed_page_strings(feed, layout, s, input, fields, g, mut selected, n)
     }
-    Ok(())
+    feed_near(feed, layout, s, input, mut fields, n)
 }
 
 /// Adds the visible rows of a frame. The units that decode the input should call this. It
@@ -1302,89 +1657,15 @@ pub fn feed_frequencies(
     if option.is_some(distinct) != feed.distinct {
         return Error(DifferentLayout)
     }
-    let mut columns: List[u64] = []
-    let mut measures: List[u64] = []
-    let fields = run_fields(f, keys, KeyUse, mut columns) ?=> |e| Frame(take e)
-    let totals = run_fields(f, sums, SumUse, mut measures) ?=> |e| Frame(take e)
-    let mut least: List[u64] = []
-    let strings = run_fields(f, mins, MinUse, mut least) ?=> |e| Frame(take e)
-    let mut suffix: Option[RunField] = None
-    if let Some(name) = distinct {
-        let i = column_index(f, name) ?=> |e| Frame(take e)
-        suffix = Some(run_field(f.cols[i]))
-        list.push(mut columns, i)
-    }
     let rows = live_rows(f)
-    let n = row_total(rows)
-    let layout = RunLayout(
-        keys: take fields,
-        distinct: take suffix,
-        sums: take totals,
-        mins: take strings,
-    )
+    let input = FrameRows(view f, view rows)
+    let (
+        take layout,
+        take found,
+    ) = run_layout(input, keys, distinct, sums, mins) ?=> |e| Frame(take e)
+    let mut fields = take found
     let s = row_shape(layout, true)
-    let mut sources: List[KeySource] = []
-    for i in columns {
-        list.push(mut sources, key_source(f.cols[i].body, n))
-    }
-    for i in least {
-        list.push(mut sources, key_source(f.cols[i].body, n))
-    }
-    let mut out = open_block(s, n)
-    let mut near = open_near(s)
-    let mut hashes: List[u64] = list.filled(BLOCK, 0u64)
-    let mut words: List[u64] = list.with_capacity(BLOCK)
-    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
-    let mut lo = 0u64
-    while lo < n {
-        let hi = order.min(lo + BLOCK, n)
-        make_room(s, mut near, mut out, hi - lo)
-        if list.len(out.words) * 8 + out.texts >= SEND_BYTES {
-            send_rows_of(feed, layout, s, sources, mut out)?
-        }
-        let at = list.len(out.words)
-        list.fill(mut out.words, (hi - lo) * s.width, 0u64)
-        put_all(mut out.words, at + s.head, s.width, 1, hi - lo)
-        if s.hashed {
-            put_all(mut hashes, 0, 1, 0, hi - lo)
-        }
-        for j in 0u64 .. list.len(columns) {
-            let b = view f.cols[columns[j]].body
-            if s.keys[j].text {
-                fill_text(s, j, b, sources[j], rows, lo, hi, mut out.words, at, mut hashes)
-            } else {
-                fill_words(
-                    s,
-                    j,
-                    b,
-                    rows,
-                    lo,
-                    hi,
-                    mut words,
-                    mut known,
-                    mut out.words,
-                    at,
-                    mut hashes,
-                )
-            }
-        }
-        if s.hashed {
-            put_column(mut out.words, at, s.width, hashes, hi - lo)
-        }
-        for j in 0u64 .. list.len(measures) {
-            load(f.cols[measures[j]].body, rows, lo, hi, mut words, mut known)
-            put_values(s, j, words, known, mut out.words, at)
-        }
-        for j in 0u64 .. list.len(least) {
-            let b = view f.cols[least[j]].body
-            let text = s.mins[j]
-            fill_min(text, s.width, b, sources[text.source], rows, lo, hi, mut out.words, at)
-        }
-        near_rows(s, mut near, sources, mut out, at, hi - lo)
-        lo = hi
-    }
-    flush_near(s, mut near, mut out)
-    send_rows_of(feed, layout, s, sources, mut out)
+    feed_near(feed, layout, s, input, mut fields, row_total(rows))
 }
 
 fn same_run_fields(

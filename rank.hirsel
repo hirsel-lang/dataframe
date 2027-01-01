@@ -640,8 +640,20 @@ pub fn first_parquet_counts(
     keys: List[String],
     k: u64,
 ) -> Result[FirstCounts, Fault] {
-    let (take projected, take columns) = page_keys(g, keys, [])?
-    let layout = RunLayout(keys: links(take projected), distinct: None, sums: None, mins: None)
+    let every: List[u32] = []
+    let computed: List[PageColumn] = []
+    let mut fields: List[RowField] = []
+    let projected = run_fields(
+        PageRows(view g, view every, view computed),
+        keys,
+        KeyUse,
+        mut fields,
+    )?
+    let mut columns: List[u64] = []
+    for field in fields {
+        list.push(mut columns, field.column)
+    }
+    let layout = RunLayout(keys: take projected, distinct: None, sums: None, mins: None)
     let s = row_shape(layout, true)
     let mut best: List[CountIndex] = []
     let n = parquet.group_rows(g)

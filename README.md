@@ -21,7 +21,7 @@ The [consumer example](examples/consumer/main.hirsel) is the whole program.
 | Group a frame or combine batches in order | [GroupPartial and GroupFold](PARTIAL.md) | Keys, states and distinct values retained at each merge level |
 | Merge batches with many groups on several cores | [finish_partials](PARTIAL.md#many-groups) | Every partial, and one share of the groups for each worker |
 | Spread a resident group-by or join over cores | [parallel_group_by](PARTIAL.md) or [frame_join_parallel](JOIN.md) | Input, helper state and output frame |
-| Count, sum, count distinct values or find the least string per key in parallel under a memory budget | [feed_frequencies](FREQUENCIES.md) | Input frames, lane workspaces and retained winners |
+| Count, sum, count distinct values or find the least string per key in parallel under a memory budget | [feed_frequencies](FREQUENCIES.md) | Input frames or decoded pages, lane workspaces and retained winners |
 | Join many batches with one smaller frame | [join_index and join_with](JOIN.md) | The indexed frame and its table, and each output frame |
 | Stream sorted rows or inner-join results | [Ordered runs](ORDERED.md) | Input batch, sort workspace and caller-retained output |
 | Select the first K rows or compute a window | [Ranking and windows](RANK.md) | Selected rows for top K, ordered rows for windows |
@@ -67,9 +67,6 @@ operator-specific error before using an output.
 rejects. Dictionary columns keep their codes, and the dictionaries of the row groups merge into
 one. If a row group stores the column without a dictionary, the result is plain.
 `from_parquet_group` converts one row group inside a `parquet` fold.
-Use `from_parquet_group_lengths(g, [("url", "size")])` to replace the text or binary
-column `url` with its byte lengths as `I64` in `size`. This reads offsets without copying
-the payload and preserves nulls and the scan's row selection.
 
 A Parquet `DATE` arrives as `I32` days since 1970-01-01, and a `DECIMAL` stored in an integer
 arrives as that integer, so 12.34 with two fraction digits is 1234. `parquet.group_fields`
