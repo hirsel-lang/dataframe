@@ -766,7 +766,8 @@ fn no_such_column(take f: Frame) -> Result[Frame, Fault] nowait {
 }
 
 /// Catches a key whose two halves reach different workers, a share lost or kept twice, and a
-/// failure in a worker that is reported as something else or leaves a partial answer.
+/// failure in a worker that is reported as something else or leaves a partial answer, and a batch
+/// without rows that upsets the others.
 @test
 fn finish_partials_reunites_keys_from_every_batch(tasks: Tasks) -> Result[(), String] {
     let apart = 100000i64
@@ -776,6 +777,7 @@ fn finish_partials_reunites_keys_from_every_batch(tasks: Tasks) -> Result[(), St
         ] = [
             key_run(apart, 2 * apart, 1, rising),
             key_run(5 * apart, 7, 2, rising),
+            key_run(0, 0, 3, rising),
             key_run(0, 2 * apart, 0, rising),
         ]
         let got = result.unwrap(finish_partials(tasks, all, seen_twice, workers, 33554432))
