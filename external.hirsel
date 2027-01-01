@@ -17,20 +17,19 @@ pub type Frequencies {
 
 /// `Stopped` means that a lane failed before all input came. Only
 /// `finish_frequencies` gives the cause.
-pub type FrequencyError =
-    Frame(Fault)
-    | Spill(spill.Fault)
-    | DifferentLayout
-    | NoDistinctColumn
-    | Stopped
+pub type FrequencyError = Frame(Fault) | Spill(spill.Fault) | DifferentLayout | NotCounted | Stopped
 
-/// The lanes share memory_bytes and scratch_bytes. A table with distinct set
-/// accepts only frames with a distinct column, and one without it refuses them.
+/// What a table counts of each group. `GroupsAlone` counts nothing, which leaves only the
+/// number of groups. `DistinctRows` counts the values of a distinct column besides the rows.
+pub type FrequencyCounts: key + plain + cross = GroupsAlone | GroupRows | DistinctRows
+
+/// The lanes share memory_bytes and scratch_bytes. A table that counts `DistinctRows` accepts
+/// only frames with a distinct column, and the others refuse them.
 pub type FrequencyConfig: plain + cross {
     memory_bytes: u64,
     scratch_bytes: u64,
     lanes: u64,
-    distinct: bool,
+    counts: FrequencyCounts,
 }
 
 type RunField: key + shareable + cross {
@@ -54,7 +53,7 @@ type RowBlock: shareable + cross {
 }
 
 pub opaque type FrequencyTable {
-    distinct: bool,
+    counts: FrequencyCounts,
     intake: Lanes,
     owners: Option[Lanes],
     router: Option[Router],
@@ -62,7 +61,7 @@ pub opaque type FrequencyTable {
 
 /// Adds rows to one table. Each unit that reads input takes its own.
 pub opaque type FrequencyFeed: cross {
-    distinct: bool,
+    counts: FrequencyCounts,
     lanes: Client[Delivery],
     router: Option[Client[Route]],
 }
@@ -75,7 +74,7 @@ pub fn frequencies(
     scratch: Dir,
     config: FrequencyConfig,
 ) -> Result[FrequencyTable, FrequencyError] {
-    let FrequencyConfig(memory_bytes, scratch_bytes, lanes, distinct) = config
+    let FrequencyConfig(memory_bytes, scratch_bytes, lanes, counts) = config
     if lanes == 0 || lanes > PARTITIONS {
         return Error(Spill(InvalidConfig))
     }
@@ -85,15 +84,15 @@ pub fn frequencies(
             scratch_bytes: scratch_bytes / 4 * quarters / lanes,
         )
     }
-    if !distinct {
+    if counts != DistinctRows {
         let intake = start_lanes(tasks, scratch, share(4), lanes, None)?
-        return Ok(FrequencyTable(distinct, intake: take intake, owners: None, router: None))
+        return Ok(FrequencyTable(counts, intake: take intake, owners: None, router: None))
     }
     let owners = start_lanes(tasks, scratch, share(1), lanes, None)?
     let intake = start_lanes(tasks, scratch, share(3), lanes, Some(conn.client(owners.entry)))?
     let router = start_router(tasks)?
     Ok(FrequencyTable(
-        distinct,
+        counts,
         intake: take intake,
         owners: Some(take owners),
         router: Some(take router),
@@ -102,7 +101,7 @@ pub fn frequencies(
 
 pub fn frequency_feed(table: FrequencyTable) -> FrequencyFeed {
     FrequencyFeed(
-        distinct: table.distinct,
+        counts: table.counts,
         lanes: conn.client(table.intake.entry),
         router: match table.router {
             Some(r) => Some(conn.client(r.entry)),
@@ -1794,7 +1793,7 @@ pub fn feed_parquet_frequencies(
     mins: List[String],
     computed: List[PageColumn],
 ) -> Result[(), FrequencyError] {
-    if feed.distinct != option.is_some(distinct) {
+    if (feed.counts == DistinctRows) != option.is_some(distinct) {
         return Error(DifferentLayout)
     }
     let rows = parquet.group_rows(g)
@@ -1850,7 +1849,7 @@ pub fn feed_frequencies(
     sums: List[String],
     mins: List[String],
 ) -> Result[(), FrequencyError] {
-    if option.is_some(distinct) != feed.distinct {
+    if (feed.counts == DistinctRows) != option.is_some(distinct) {
         return Error(DifferentLayout)
     }
     let rows = live_rows(f)
@@ -2000,8 +1999,8 @@ pub fn finish_frequencies(
     k: u64,
     by: FrequencyOrder,
 ) -> Result[Frequencies, FrequencyError] {
-    if by == MostDistinct && !input.distinct {
-        return Error(NoDistinctColumn)
+    if input.counts == GroupsAlone || (by == MostDistinct && input.counts != DistinctRows) {
+        return Error(NotCounted)
     }
     let (answers, io) = finish_table(take input, k, by)?
     let mut top: List[Frequency] = []

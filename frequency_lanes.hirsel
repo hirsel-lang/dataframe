@@ -737,6 +737,92 @@ fn feed_part(
     Ok(())
 }
 
+/// Groups the rows of a part in the table of the lane, or only the first `sifted` ones in
+/// `v.marks`.
+fn regroup_part(
+    s: Shape,
+    mut l: LaneTable,
+    mut p: Split,
+    mut v: Sieve,
+    part: u64,
+    runs: List[Run],
+    sifted: Option[u64],
+) -> Result[(), spill.Fault] {
+    let rows = option.unwrap_or(sifted, p.totals[part])
+    clear_rows(mut l.table.rows)
+    fit_lane(s, mut l, rows)?
+    move_groups(s, mut l.table, part_range(p, part), rows)?
+    l.seen = 0
+    l.known = 0
+    l.direct = 0
+    feed_part(s, mut l, mut p, mut v, runs, sifted)
+}
+
+/// Puts the numbers of a part into an empty set.
+fn fill_set(
+    mut p: Split,
+    runs: List[Run],
+    mut io: FrequencyIo,
+    mut t: NumberSet,
+) -> Result[(), spill.Fault] {
+    for run in runs {
+        match run {
+            Stored(b) => {
+                load_part_block(mut p, b, mut io)?
+                add_to_set(mut t, p.loaded.words, 2, 0, list.len(p.loaded.words) / 2)
+            },
+            Held(i, from, to) => {
+                let width: u64 = match p.kept[i].packing {
+                    Whole => 2,
+                    Packed(_) => 1,
+                }
+                add_to_set(mut t, p.kept[i].rows.words, width, from, to)
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Counts the groups of a lane of numbers.
+fn count_lane(s: Shape, mut l: LaneTable, depth: u64) -> Result[(), spill.Fault] {
+    if option.is_none(l.split) {
+        l.io.groups += l.table.groups
+        return Ok(())
+    }
+    let mut p = close_split(s, mut l)?
+    l.io.splits = order.max(l.io.splits, depth + 1)
+    l.memory += p.memory
+    let mut most = 0u64
+    for total in p.totals {
+        most = order.max(most, total)
+    }
+    let size = set_slots(most) * 8
+    let whole = size <= l.memory
+    if whole {
+        l.memory -= size
+        let mut t = open_set(most, l.table.range)?
+        for part in 0u64 .. list.len(p.blocks) {
+            clear_set(mut t, p.totals[part], part_range(p, part))
+            let runs = part_runs(p, part)
+            fill_set(mut p, runs, mut l.io, mut t)?
+            l.io.groups += set_size(t)
+        }
+        l.memory += size
+    } else {
+        let mut v = new_sieve()
+        for part in 0u64 .. list.len(p.blocks) {
+            let runs = part_runs(p, part)
+            regroup_part(s, mut l, mut p, mut v, part, runs, None)?
+            count_lane(s, mut l, depth + 1)?
+        }
+    }
+    l.memory += p.held
+    if let Some(f) = view p.file {
+        l.live_bytes -= spill.block_bytes(f)
+    }
+    Ok(())
+}
+
 /// Visits every group once, in no order. A visit gets the spans of all groups in the hash
 /// range of the table and may change their rows. Rows without a count are no groups. Once it
 /// has returned a bar, later visits may miss groups that do not pass it.
@@ -768,14 +854,7 @@ fn drain_lane[A](
             claim_part(s, mut l, mut p, part, mut state, visit)?
             continue
         }
-        let rows = option.unwrap_or(sifted, p.totals[part])
-        clear_rows(mut l.table.rows)
-        fit_lane(s, mut l, rows) ?=> |e| Reduce(take e)
-        move_groups(s, mut l.table, part_range(p, part), rows) ?=> |e| Reduce(take e)
-        l.seen = 0
-        l.known = 0
-        l.direct = 0
-        feed_part(s, mut l, mut p, mut v, runs, sifted) ?=> |e| Reduce(take e)
+        regroup_part(s, mut l, mut p, mut v, part, runs, sifted) ?=> |e| Reduce(take e)
         drain_lane(s, mut l, depth + 1, mut state, visit)?
     }
     l.memory += p.held + v.bytes
@@ -1158,6 +1237,11 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
         return Ok(lane_answer(pairs, keyed, l.io, take layout, take best))
     }
     let mut ranking = take best
+    if k == 0 && only_number(shape) {
+        count_lane(shape, mut l, 0) ?=> |e| Reduce(take e)
+        ranking.groups = l.io.groups
+        return Ok(lane_answer(shape, shape, l.io, take layout, take ranking))
+    }
     drain_lane(
         shape,
         mut l,

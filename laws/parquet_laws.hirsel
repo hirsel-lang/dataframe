@@ -1318,8 +1318,8 @@ fn page_counts_match_frame_rows_through_spill(_fixtures: Dir, scratch: Dir, task
     let raw = parquet.finish(take w)
     let l = parquet.limits()
     let file = result.unwrap(parquet.open(raw, l))
-    let page = frequency_input(tasks, scratch, 32768, 2, false)
-    let frame = frequency_input(tasks, scratch, 16777216, 2, false)
+    let page = frequency_input(tasks, scratch, 32768, 2, GroupRows)
+    let frame = frequency_input(tasks, scratch, 16777216, 2, GroupRows)
     let filters: List[Option[parquet.Pred]] = [None, Some(Lt("i", Signed(3)))]
     for filter in filters {
         let query = parquet.Query(columns: None, groups: None, filter: clone(filter))
@@ -1463,13 +1463,13 @@ fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks
     ] = [None, Some(Eq("bucket", Signed(0))), Some(Eq("bucket", Signed(1)))]
     for (keys, distinct) in cases {
         let pairs = option.is_some(distinct)
-        let page = frequency_input(tasks, scratch, 32768, 2, pairs)
+        let page = frequency_input(tasks, scratch, 32768, 2, row_counts(pairs))
         let reference_budget: u64 = if pairs {
             12582912
         } else {
             16777216
         }
-        let frame = frequency_input(tasks, scratch, reference_budget, 1, pairs)
+        let frame = frequency_input(tasks, scratch, reference_budget, 1, row_counts(pairs))
         for filter in filters {
             let query = parquet.Query(columns: None, groups: None, filter: clone(filter))
             let plan = result.unwrap(parquet.plan(file, query))
@@ -1561,7 +1561,7 @@ fn first_counts_merge_every_cutoff_tie_like_full_by_key(
         Option[parquet.Pred],
     ] = [None, Some(Eq("bucket", Signed(0))), Some(Eq("bucket", Signed(1)))]
     for (keys, limit) in cases {
-        let table = frequency_input(tasks, scratch, 32768, 2, false)
+        let table = frequency_input(tasks, scratch, 32768, 2, GroupRows)
         let mut total = first_counts(limit)
         let mut bounded = first_counts(limit)
         for filter in filters {
@@ -1682,8 +1682,8 @@ fn computed_page_counts_match_selected_frames(_fixtures: Dir, scratch: Dir, task
     let raw = count_pages()
     let l = parquet.limits()
     let file = result.unwrap(parquet.open(raw, l))
-    let page = frequency_input(tasks, scratch, 32768, 2, false)
-    let frame = frequency_input(tasks, scratch, 16777216, 1, false)
+    let page = frequency_input(tasks, scratch, 32768, 2, GroupRows)
+    let frame = frequency_input(tasks, scratch, 16777216, 1, GroupRows)
     let filters: List[
         Option[parquet.Pred],
     ] = [None, Some(Eq("bucket", Signed(0))), Some(Eq("bucket", Signed(1)))]
@@ -1758,8 +1758,8 @@ fn parts_and_sizes_of_page_strings_match_copied_columns(
     ] = [(["half", "bucket", "flag"], ["key", "half"]), (["bucket"], []), ([], ["key"])]
     let filters: List[Option[parquet.Pred]] = [None, Some(Eq("bucket", Signed(0)))]
     for (keys, mins) in cases {
-        let page = frequency_input(tasks, scratch, 16777216, 2, false)
-        let frame = frequency_input(tasks, scratch, 16777216, 1, false)
+        let page = frequency_input(tasks, scratch, 16777216, 2, GroupRows)
+        let frame = frequency_input(tasks, scratch, 16777216, 1, GroupRows)
         for filter in filters {
             let query = parquet.Query(columns: None, groups: None, filter: clone(filter))
             let plan = result.unwrap(parquet.plan(file, query))
@@ -1879,7 +1879,7 @@ fn numeric_pages_match_selected_rows_through_spill(_fixtures: Dir, scratch: Dir,
         col,
         pairs,
     ) in [("id", 0u64, false), ("real", 1u64, false), ("id", 0u64, true), ("value", 2u64, false)] {
-        let table = frequency_input(tasks, scratch, 32768, 1, pairs)
+        let table = frequency_input(tasks, scratch, 32768, 1, row_counts(pairs))
         let checked = result
             .unwrap(parquet.fold_column_groups(
             file,

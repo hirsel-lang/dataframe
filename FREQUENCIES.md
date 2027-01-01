@@ -7,7 +7,7 @@ returns the number of events and total width in each region.
 
 ```hirsel
 let config = dataframe.FrequencyConfig(
-    memory_bytes: 268435456, scratch_bytes: 1073741824, lanes: 4, distinct: true,
+    memory_bytes: 268435456, scratch_bytes: 1073741824, lanes: 4, counts: DistinctRows,
 )
 let t = result.unwrap(dataframe.frequencies(tasks, scratch, config))
 let feed = dataframe.frequency_feed(t)
@@ -51,15 +51,17 @@ Every other layout is folded before it travels, as [below](#memory-and-io). All 
 send the same typed values, so lanes can combine groups across encodings and row groups.
 
 - `count_frequencies(take t)` ends the table and returns the number of groups instead,
-  including one for a null key. With no key columns, any nonempty input forms one group.
+  including one for a null key. A table opened with `counts: GroupsAlone` answers nothing
+  else, and groups single numbers faster. With no key columns, any nonempty input forms one group.
   An empty stream has zero groups.
 - `summary.top` holds up to the requested number of rows. `MostRows` and
   `MostDistinct` rank descending. `ByKey` and ties use the ascending typed
   key tuple, with nulls last. Tuple boundaries, zero bytes and empty values
   are significant. The keys follow frame ordering for NaN and signed zero.
 - A distinct metric counts different non-null values per key across **all** frames.
-  Without one, the count is zero. Set `distinct` in the configuration to match the
-  frames. Ranking by distinct values without it returns `NoDistinctColumn`.
+  Only a table that counts `DistinctRows` takes one, and it takes no frame without one.
+  With `GroupRows` the distinct count is zero. Asking for what a table does not count
+  returns `NotCounted`.
 - Sums accept I32, U32 and I64, skip nulls and return a signed I64 cell or
   `Missing` if the group had no valid input. A wider internal total allows cancellation
   before the final range check. Only the groups in the answer are checked. Errors include
@@ -104,7 +106,9 @@ its row count, its sums, then its least strings. A number is one word whose unsi
 values. A string is two, its length and first four bytes, then its other bytes or, past
 12 bytes, where they are in a buffer beside the rows. Rows are written, hashed and split
 by the top hash bits a column at a time, and leave in blocks of about 1 MiB.
-If at least half the rows of a block hold one value of each number and no nulls, those
+Rows of one number that only count leave in blocks of 256 KiB. Those that stand for a single
+row travel as the number alone, as all do if the table counts `GroupsAlone`.
+If at least half the rows of another block hold one value of each number and no nulls, those
 rows travel packed: without a count, and with the 8, 16, 32 or 64 bits that each column
 needs in that block. Rows with strings never pack.
 `frequencies` starts `lanes` worker units that each own a range of hashes. Each lane
@@ -123,12 +127,14 @@ reserve their memory when the table opens.
 ## Memory and I/O
 
 Each lane holds its groups as the same rows, with a hash index that grows
-as groups arrive. Its table starts with at most 32 MiB, which costs far fewer cache and
+as groups arrive. Groups of one number need no index, as their rows are the slots of the
+table. Its table starts with at most 32 MiB, which costs far fewer cache and
 page misses than one of gigabytes. A full table that combined at least half its rows
 gets four times the room, until the lane's memory is gone. Otherwise the lane splits its
 range of hashes into at most 64 smaller ones, appends its rows to a block per range and
 starts again. When the input ends, each range returns to the table alone. The table gets
-room for all rows of the range if that much is free, and splits again if not. Nothing is
+room for all rows of the range if that much is free, and splits again if not. If only the number of groups is wanted and they are single numbers, a range goes through a
+set of the numbers instead, as long as the largest fits. Nothing is
 sorted. Rows that came packed wait packed
 for the table. Rows keep their form in a block, so reading one back costs a copy. A table that
 combined less than half its rows sends the next rows, eight times its groups, straight

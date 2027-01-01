@@ -13,7 +13,11 @@ fn frequency_once(
         memory_bytes: budget,
         scratch_bytes: 64u64 << 30,
         lanes: lanes,
-        distinct: option.is_some(distinct),
+        counts: if option.is_some(distinct) {
+            DistinctRows
+        } else {
+            GroupRows
+        },
     )
     let groups = dataframe.frequencies(tasks, root, config) ?=> |_| "workspace refused"
     let feed = dataframe.frequency_feed(groups)
