@@ -179,23 +179,76 @@ fn check_split(c: SplitCase) -> Result[(), String] {
     let fold = result.unwrap(push_groups(next, z))
     by_cells(result.unwrap(finish_groups(result.unwrap(folded_groups(fold)))), names, expected)?
     let all: List[GroupPartial] = [clone(x), clone(y), clone(z)]
-    check_shares(all, 1, names, expected)?
+    check_shares(all, 1, [], names, expected)?
     if !list.is_empty(keys) {
-        check_shares(all, 3, names, expected)?
+        check_shares(all, 3, [], names, expected)?
     }
+    check_ranges(c, visible, aggs)?
     by_cells(result.unwrap(frame_group_by(joined, keys, aggs)), names, expected)
+}
+
+/// Splits `rows` in key order, one after another or dealt out in turn, and merges ranges of keys.
+fn check_ranges(c: SplitCase, rows: List[Row], aggs: List[(String, Agg)]) -> Result[(), String] {
+    let key = c.input.seed % 2
+    let mut sorted: List[Row] = list.new()
+    for row in rows {
+        if cell_order(row[key], Missing) != Equal {
+            list.push(mut sorted, clone(row))
+        }
+    }
+    list.sort_stable(
+        mut sorted,
+        scoped fn(a: Row, b: Row) -> Order {
+            cell_order(a[key], b[key])
+        },
+    )
+    let n = list.len(sorted)
+    if n == 0 {
+        return Ok(())
+    }
+    let dealt = c.input.seed / 2 % 2 == 0
+    let mut parts: List[List[Row]] = [[], [], []]
+    for i in 0u64 .. n {
+        let part = if dealt {
+            i % 3
+        } else if i < c.first {
+            2
+        } else if i < c.second {
+            0
+        } else {
+            1
+        }
+        list.push(mut parts[part], clone(sorted[i]))
+    }
+    let mut all: List[GroupPartial] = list.new()
+    for part in parts {
+        let f = sample_frame(part, [0, 0, 0, 0])
+        let p = result.unwrap(partial_group_by(f, [column_name(key)], aggs))
+        if out_of_order(p) {
+            return Error("lost the key order")
+        }
+        list.push(mut all, take p)
+    }
+    let whole = plain_column("key", sorted, key)
+    let cuts: List[u64] = [key_word(whole.body, n / 3), key_word(whole.body, 2 * n / 3)]
+    let mut names: List[String] = [column_name(key)]
+    for (name, _) in aggs {
+        list.push(mut names, clone(name))
+    }
+    check_shares(by_first_key(all), 3, cuts, names, ref_split_groups(sorted, [key]))
 }
 
 /// The groups of `all` merged by key share, whose order between shares is free.
 fn check_shares(
     all: List[GroupPartial],
     shares: u64,
+    cuts: List[u64],
     names: List[String],
     expected: List[Row],
 ) -> Result[(), String] {
     let mut splits: List[Shared[PartSplit]] = list.new()
     for p in all {
-        list.push(mut splits, shared.new(split_partial(p, shares)))
+        list.push(mut splits, shared.new(split_partial(p, shares, cuts)))
     }
     let mut frames: List[Frame] = list.new()
     for s in 0u64 .. shares {
@@ -434,7 +487,7 @@ fn partial_refuses_incompatible_or_oversized_merges_atomically() -> Result[(), S
         )?
     }
     // The retained keys alone exceed the same budget.
-    let batch = key_run(0, 256, 0)
+    let batch = key_run(0, 256, 0, true)
     let seed = result.unwrap(group_fold(batch))
     let too_small = result.unwrap(
         bound bytes 1024u64 {
@@ -683,11 +736,16 @@ fn unchanged_string_partials_share_payload_under_a_bound() -> Result[(), String]
     holds(result.unwrap(finish_groups(merged)), ["s", "min", "n"], rows)
 }
 
-/// Keys `lo .. lo + n`, each once with value `3 * key + part`.
-fn key_run(lo: i64, n: i64, part: i64) -> GroupPartial {
+/// Keys `lo .. lo + n`, rising or falling, each once with value `3 * key + part`.
+fn key_run(lo: i64, n: i64, part: i64, rising: bool) -> GroupPartial {
     let mut ks: List[i64] = list.new()
     let mut vs: List[i64] = list.new()
-    for k in lo .. lo + n {
+    for i in 0i64 .. n {
+        let k = if rising {
+            lo + i
+        } else {
+            lo + n - 1 - i
+        }
         list.push(mut ks, k)
         list.push(mut vs, 3 * k + part)
     }
@@ -712,10 +770,14 @@ fn no_such_column(take f: Frame) -> Result[Frame, Fault] nowait {
 @test
 fn finish_partials_reunites_keys_from_every_batch(tasks: Tasks) -> Result[(), String] {
     let apart = 100000i64
-    let all: List[
-        GroupPartial,
-    ] = [key_run(0, 2 * apart, 0), key_run(apart, 2 * apart, 1), key_run(5 * apart, 7, 2)]
-    for workers in [1u64, 3u64] {
+    for (workers, rising) in [(1u64, true), (3u64, true), (1u64, false), (3u64, false)] {
+        let all: List[
+            GroupPartial,
+        ] = [
+            key_run(apart, 2 * apart, 1, rising),
+            key_run(5 * apart, 7, 2, rising),
+            key_run(0, 2 * apart, 0, rising),
+        ]
         let got = result.unwrap(finish_partials(tasks, all, seen_twice, workers, 33554432))
         let sorted = result.unwrap(frame_sort(got, [("k", false, NullsLast)]))
         if frame_rows(sorted) != int.narrow(apart) {
@@ -735,9 +797,11 @@ fn finish_partials_reunites_keys_from_every_batch(tasks: Tasks) -> Result[(), St
         ) = finish_partials(tasks, all, no_such_column, workers, 33554432) else {
             return Error("lost the failure of a worker")
         }
-    }
-    let Error(Refused(_)) = finish_partials(tasks, all, seen_twice, 3, 65536) else {
-        return Error("a worker passed its limit")
+        if workers > 1 {
+            let Error(Refused(_)) = finish_partials(tasks, all, seen_twice, workers, 65536) else {
+                return Error("a worker passed its limit")
+            }
+        }
     }
     Ok(())
 }

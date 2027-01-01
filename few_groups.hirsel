@@ -520,6 +520,7 @@ fn spread_groups(f: Frame, ids: List[u8], seen: Seen) -> (Rows, Groups) {
     }
     let groups = Groups(
         whole: false,
+        ascending: false,
         count: list.len(seen.places),
         ids: take out,
         firsts: clone(seen.firsts),
@@ -637,6 +638,7 @@ fn few_groups(
     Some(GroupPartial(
         rows: n - f.live.nulls,
         count: groups,
+        ascending: false,
         data: shared
             .new(GroupData(keys: kept_keys(key_columns(keys, seen.firsts)), metrics: take metrics)),
     ))

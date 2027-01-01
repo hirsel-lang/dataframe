@@ -12,9 +12,11 @@ pub type Agg: key + shareable + cross =
     | Max(String)
     | Mean(String)
 
-/// `whole` means that every row belongs to one group, and then `ids` is empty.
+/// `whole` means that every row belongs to one group, and then `ids` is empty. `ascending` means
+/// that the groups have one integer key without nulls, and each group's key is above the last one's.
 type Groups {
     whole: bool,
+    ascending: bool,
     count: u64,
     ids: List[u32],
     firsts: List[u32],
@@ -32,9 +34,113 @@ fn agg_column(a: Agg) -> View[String] in a {
     }
 }
 
+/// The number of runs of equal values, and 0 if any value is below the one before it.
+fn ascending_runs[T: integer](xs: List[T], rows: Rows) -> u64 noalloc {
+    let n = row_total(rows)
+    let mut runs = 1u64
+    let mut i = 1u64
+    while i < n {
+        let end = order.min(i + BLOCK, n)
+        let mut falls = 0u64
+        if let Listed(rs) = rows {
+            for k in i .. end {
+                let a = xs[int.widen(rs[k - 1])]
+                let b = xs[int.widen(rs[k])]
+                falls += if b < a {
+                    1
+                } else {
+                    0
+                }
+                runs += if b != a {
+                    1
+                } else {
+                    0
+                }
+            }
+        } else {
+            for k in i .. end {
+                let a = xs[k - 1]
+                let b = xs[k]
+                falls += if b < a {
+                    1
+                } else {
+                    0
+                }
+                runs += if b != a {
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+        if falls != 0 {
+            return 0
+        }
+        i = end
+    }
+    runs
+}
+
+/// Numbers the runs of equal values. `firsts` has one entry more than there are runs.
+fn number_runs[T: integer](
+    xs: List[T],
+    rows: Rows,
+    mut ids: List[u32],
+    mut firsts: List[u32],
+) noalloc {
+    let mut run = 0u64
+    let mut last = xs[row_at(rows, 0)]
+    for i in 0u64 .. row_total(rows) {
+        let x = xs[row_at(rows, i)]
+        run += if x != last {
+            1
+        } else {
+            0
+        }
+        last = x
+        ids[i] = int.truncate(run)
+        firsts[run + 1] = int.truncate(i + 1)
+    }
+}
+
+fn run_groups[T: integer](xs: List[T], rows: Rows) -> Option[Groups] {
+    let n = row_total(rows)
+    if n == 0 {
+        return None
+    }
+    let count = ascending_runs(xs, rows)
+    if count == 0 {
+        return None
+    }
+    let mut ids: List[u32] = list.filled(n, 0u32)
+    let mut firsts: List[u32] = list.filled(count + 1, 0u32)
+    number_runs(xs, rows, mut ids, mut firsts)
+    list.truncate(mut firsts, count)
+    Some(Groups(whole: false, ascending: true, count, ids: take ids, firsts: take firsts))
+}
+
+/// The groups of an integer key that never falls from one row to the next. They need no table.
+fn ascending_groups(key: Body, rows: Rows) -> Option[Groups] {
+    if key.nulls.nulls != 0 {
+        return None
+    }
+    match key.data {
+        I32s(xs) => run_groups(xs, rows),
+        I64s(xs) => run_groups(xs, rows),
+        U32s(xs) => run_groups(xs, rows),
+        U64s(xs) => run_groups(xs, rows),
+        Flags(..) | F32s(..) | F64s(..) | Vars(..) | Coded(..) | Runs(..) => None,
+    }
+}
+
 fn group_rows(keys: List[Column], rows: Rows) -> Groups {
     if list.is_empty(keys) {
-        return Groups(whole: true, count: 1, ids: list.new(), firsts: list.new())
+        return Groups(whole: true, ascending: false, count: 1, ids: list.new(), firsts: list.new())
+    }
+    if list.len(keys) == 1 {
+        if let Some(take runs) = ascending_groups(keys[0].body, rows) {
+            return take runs
+        }
     }
     let n = row_total(rows)
     let mut found = factorize(keys[0].body, rows, Keyed, true)
@@ -45,7 +151,7 @@ fn group_rows(keys: List[Column], rows: Rows) -> Groups {
         found = factorize_words(Pairs(take before, take ids, index.count), All(n), false)
     }
     let Keys(index: index, ids: take ids, firsts: take firsts) = take found
-    Groups(whole: false, count: index.count, ids: take ids, firsts: take firsts)
+    Groups(whole: false, ascending: false, count: index.count, ids: take ids, firsts: take firsts)
 }
 
 fn check_numeric(dtype: DType) -> Result[(), Fault] {

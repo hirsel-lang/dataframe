@@ -61,6 +61,11 @@ never written out as a whole, and rows that a filter hid are not copied away fir
 divides the groups by key into shares of about 131,072, and each worker merges one share of
 every partial in a single pass. A function then gets each finished share.
 
+Data that is stored in the order of an integer key, such as orders by number or events by time,
+needs no hashing. A batch whose key never falls from one row to the next is grouped by comparing
+neighbors. If every partial has such a key, a share is a range of keys instead, which each
+partial holds in one piece.
+
 ```hirsel
 fn large(take f: dataframe.Frame) -> Result[dataframe.Frame, dataframe.Fault] {
     dataframe.frame_filter(f, Lt(box.new(LitI64(300)), box.new(Col("quantity"))))
