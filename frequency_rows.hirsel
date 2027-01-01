@@ -453,7 +453,7 @@ fn partition_range(first: u64, stop: u64) -> HashRange noalloc {
 /// Groups in the order they arrived, and a hash index of them. A slot is 0 or
 /// the low 24 hash bits above one more than where the group starts. Slots follow
 /// the hash within the table's range, so the rows of one partition touch one part of
-/// the index, unless they crowd.
+/// the index, unless they crowd. `listed` has every group that reached `least` rows.
 type GroupTable {
     rows: RowSet,
     index: List[u64],
@@ -467,6 +467,8 @@ type GroupTable {
     repeats: List[u64],
     apart: List[u64],
     moved: List[u64],
+    least: u64,
+    listed: List[u64],
 }
 
 fn slot_scale(slots: u64, r: HashRange) -> u64 noalloc {
@@ -540,17 +542,27 @@ fn open_groups(s: Shape, room: TableRoom, range: HashRange) -> Result[GroupTable
         repeats: list.filled(PROBE, 0u64),
         apart: list.filled(PROBE, 0u64),
         moved: list.filled(PROBE * s.width, 0u64),
+        least: int.U64_MAX,
+        listed: [],
     )
     extend_rows(s, mut t)?
     Ok(take t)
 }
 
-fn clear_groups(mut t: GroupTable) {
-    clear_rows(mut t.rows)
-    let n = list.len(t.index)
+/// Forgets the groups, but not their rows, and leaves `slots` empty slots.
+fn forget_groups(mut t: GroupTable, slots: u64) -> Result[(), spill.Fault] {
     list.clear(mut t.index)
-    list.fill(mut t.index, n, 0u64)
+    list.try_reserve(mut t.index, slots) ?=> |c| Allocation(c)
+    list.fill(mut t.index, slots, 0u64)
+    list.clear(mut t.listed)
     t.groups = 0
+    Ok(())
+}
+
+fn clear_groups(mut t: GroupTable) -> Result[(), spill.Fault] {
+    clear_rows(mut t.rows)
+    let slots = list.len(t.index)
+    forget_groups(mut t, slots)
 }
 
 /// Empties the index for at most `rows` rows with hashes in `range`.
@@ -559,10 +571,7 @@ fn move_groups(mut t: GroupTable, range: HashRange, rows: u64) -> Result[(), spi
     while n < t.room.slots && n < rows * 2 {
         n *= 2
     }
-    list.clear(mut t.index)
-    list.try_reserve(mut t.index, n) ?=> |c| Allocation(c)
-    list.fill(mut t.index, n, 0u64)
-    t.groups = 0
+    forget_groups(mut t, n)?
     t.range = range
     t.scale = slot_scale(n, range)
     Ok(())
@@ -1083,6 +1092,29 @@ fn join_marks(
     }
 }
 
+/// Adds the counts of rows to their groups and lists each group that reaches `least` rows.
+fn add_heads(
+    mut a: List[u64],
+    places: List[u64],
+    b: List[u64],
+    first: u64,
+    n: u64,
+    width: u64,
+    head: u64,
+    least: u64,
+    mut listed: List[u64],
+) {
+    for i in 0u64 .. n {
+        let at = places[i] + head
+        let old = a[at]
+        let new = old + (b[first + i * width + head] & COUNT_MASK)
+        a[at] = new
+        if new & COUNT_MASK >= least && old & COUNT_MASK < least {
+            list.push(mut listed, places[i])
+        }
+    }
+}
+
 /// Adds all but the least strings of `n` rows from word `first` to the groups at
 /// `places`.
 fn add_rows(
@@ -1092,8 +1124,10 @@ fn add_rows(
     b: List[u64],
     first: u64,
     n: u64,
-) noalloc {
-    add_counts(mut a, places, b, first, n, s.width, s.head, COUNT_MASK)
+    least: u64,
+    mut listed: List[u64],
+) {
+    add_heads(mut a, places, b, first, n, s.width, s.head, least, mut listed)
     for i in 0u64 .. list.len(s.sums) {
         let sum = s.sums[i]
         let mark = s.marks + i / SUM_MARKS
@@ -1210,7 +1244,7 @@ fn reduce_rows(
         }
         list.truncate(mut t.rows.words, next)
         t.groups += (next - end) / s.width
-        add_rows(s, mut t.rows.words, t.places, words, first, n)
+        add_rows(s, mut t.rows.words, t.places, words, first, n, t.least, mut t.listed)
         add_mins(s, mut t, words, chars, first, n)
         lo += n
     }
@@ -1222,9 +1256,28 @@ fn stays(s: Shape) -> bool noalloc {
     s.hashed && list.is_empty(s.mins)
 }
 
+/// Lists those of `n` rows from word `first` that are groups and start with `least` rows.
+fn list_rows(
+    words: List[u64],
+    places: List[u64],
+    first: u64,
+    n: u64,
+    width: u64,
+    head: u64,
+    least: u64,
+    mut listed: List[u64],
+) {
+    for i in 0u64 .. n {
+        let at = first + i * width
+        if words[at + head] & COUNT_MASK >= least && places[i] == at {
+            list.push(mut listed, at)
+        }
+    }
+}
+
 /// Takes the repeats at `t.repeats` out of the rows after word `first` and adds them to
 /// their groups. Their own rows get a count of 0. Returns how many there were.
-fn fold_repeats(s: Shape, mut t: GroupTable, first: u64, found: u64) -> u64 noalloc {
+fn fold_repeats(s: Shape, mut t: GroupTable, first: u64, found: u64) -> u64 {
     let mut n = 0u64
     for i in 0u64 .. found {
         let row = t.repeats[i]
@@ -1239,7 +1292,7 @@ fn fold_repeats(s: Shape, mut t: GroupTable, first: u64, found: u64) -> u64 noal
             n += 1
         }
     }
-    add_rows(s, mut t.rows.words, t.fresh, t.moved, 0, n)
+    add_rows(s, mut t.rows.words, t.fresh, t.moved, 0, n, t.least, mut t.listed)
     n
 }
 
@@ -1269,7 +1322,6 @@ fn claim_rows(s: Shape, mut t: GroupTable, from: u64, to: u64) -> u64 {
             mut t.repeats,
         )
         let found = n - fresh
-        let mut gone = 0u64
         if found > 0 {
             note_keys(
                 s,
@@ -1292,8 +1344,11 @@ fn claim_rows(s: Shape, mut t: GroupTable, from: u64, to: u64) -> u64 {
                     t.places[t.repeats[i]] = (t.index[slot] & SLOT_PLACE) - 1
                 }
             }
-            gone = fold_repeats(s, mut t, first, found)
         }
+        if t.least < int.U64_MAX {
+            list_rows(t.rows.words, t.places, first, n, s.width, s.head, t.least, mut t.listed)
+        }
+        let gone = fold_repeats(s, mut t, first, found)
         t.groups += n - gone
         lost += gone
         lo += n

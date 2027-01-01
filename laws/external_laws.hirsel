@@ -795,6 +795,130 @@ fn external_groups_high_cardinality_tuples_match_resident(
 }
 
 @test
+fn external_groups_find_the_most_frequent_of_many(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+    // Of 6000 keys, 24 have 40 rows each, every eighth of the others has 12 and the rest 2.
+    let rows_of = fn(key: u64) -> u64 {
+        if key % 250 == 248 {
+            40
+        } else if key % 8 == 0 {
+            12
+        } else {
+            2
+        }
+    }
+    let mut keys: List[u64] = []
+    for turn in 0u64 .. 40 {
+        for key in 0u64 .. 6000 {
+            // Some of the frequent keys have all their rows side by side.
+            let rows = if key % 500 != 498 && key % 32 != 16 {
+                if turn < rows_of(key) {
+                    1u64
+                } else {
+                    0
+                }
+            } else if turn == key % 12 {
+                rows_of(key)
+            } else {
+                0
+            }
+            for _ in 0u64 .. rows {
+                list.push(mut keys, key)
+            }
+        }
+    }
+    let mut first: List[u64] = []
+    for key in 0u64 .. 6000 {
+        if rows_of(key) == 40 {
+            list.push(mut first, key)
+        }
+    }
+    for key in 0u64 .. 6000 {
+        if rows_of(key) == 12 && list.len(first) < 90 {
+            list.push(mut first, key)
+        }
+    }
+    let n = list.len(keys)
+    let mut s: List[String] = []
+    let mut a: List[i64] = []
+    for key in keys {
+        list.push(mut s, "k\(100000 + key)")
+        list.push(mut a, int.narrow(key))
+    }
+    let text = text_case(s, list.filled(n, 1u8), 0)
+    let number = result.unwrap(col_i64("a", take a, None))
+    // The last of these have one key with too great a sum, which no limit hides.
+    for (
+        budget,
+        lanes,
+        name,
+        bad,
+    ) in [
+        (2097152u64, 1u64, "s", 6000u64),
+        (1048576u64, 2u64, "s", 6000u64),
+        (32768u64, 1u64, "s", 6000u64),
+        (262144u64, 1u64, "a", 6000u64),
+        (2097152u64, 1u64, "s", 1u64),
+        (2097152u64, 1u64, "s", 1001u64),
+        (2097152u64, 1u64, "s", 2001u64),
+        (2097152u64, 1u64, "s", 3001u64),
+    ] {
+        let mut v: List[i64] = []
+        for key in keys {
+            list.push(
+                mut v,
+                if key == bad {
+                    int.I64_MAX
+                } else {
+                    0
+                },
+            )
+        }
+        let f = result
+            .unwrap(frame_new([
+            clone(text),
+            clone(number),
+            result.unwrap(col_i64("v", take v, None)),
+        ]))
+        let sums: List[String] = if bad < 6000 {
+            ["v"]
+        } else {
+            []
+        }
+        let table = frequency_input(tasks, scratch, budget, lanes, false)
+        let feed = frequency_feed(table)
+        let mut lo = 0u64
+        while lo < n {
+            let mut rows: List[u64] = []
+            for row in lo .. order.min(lo + 2048, n) {
+                list.push(mut rows, row)
+            }
+            let part = result.unwrap(frame_take(f, rows))
+            result.unwrap(feed_frequencies(feed, part, [clone(name)], None, sums, []))
+            lo += 2048
+        }
+        drop(take feed)
+        let answer = finish_frequencies(take table, 90, MostRows)
+        if bad < 6000 {
+            let Error(Frame(SumOverflow("v"))) = answer else {
+                fail("a sum overflowed out of sight")
+            }
+            continue
+        }
+        let got = result.unwrap(take answer)
+        assert(got.groups == 6000 && list.len(got.top) == 90 && got.io.splits > 0)
+        for i in 0u64 .. 90 {
+            let key = first[i]
+            let cell: parquet.Cell = if name == "s" {
+                Chars("k\(100000 + key)")
+            } else {
+                Signed(int.narrow(key))
+            }
+            assert(same_cell(got.top[i].key[0], cell) && got.top[i].rows == rows_of(key))
+        }
+    }
+}
+
+@test
 fn external_groups_count_values_of_many_keys_like_resident(
     _fixtures: Dir,
     scratch: Dir,
