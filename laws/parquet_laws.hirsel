@@ -1033,7 +1033,9 @@ fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), Strin
             }
             list.push(mut rows, take row)
         }
-        let mut file = stored(scratch, take w)
+        let data = parquet.finish(take w)
+        check_sparse_groups(data, names, rows, 700)?
+        let mut file = stored_bytes(scratch, data)
         let once = result.unwrap(read_parquet(mut file, None, None))
         match holds(once, names, rows) {
             Ok(_) => {},
@@ -1046,6 +1048,42 @@ fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), Strin
         match holds(twice, names, rows) {
             Ok(_) => {},
             Error(why) => return Error("written, \(distinct) values: \(why)"),
+        }
+    }
+    Ok(())
+}
+
+fn imported_group(g: parquet.ColumnGroup, _ctx: ()) -> Result[Frame, Fault] {
+    from_parquet_group(g)
+}
+
+/// A filter that leaves fewer rows than a dictionary has entries changes none of them.
+fn check_sparse_groups(
+    data: Bytes,
+    names: List[String],
+    rows: List[Row],
+    size: u64,
+) -> Result[(), String] {
+    let limits = parquet.limits()
+    let file = result.unwrap(parquet.open(data, limits))
+    let query = parquet.Query(columns: None, groups: None, filter: Some(IsNull(clone(names[0]))))
+    let plan = result.unwrap(parquet.plan(file, query))
+    let frames = result
+        .unwrap(parquet.fold_column_groups(file, plan, data, [], limits, (), imported_group))
+    assert(list.len(frames) == (list.len(rows) + size - 1) / size)
+    for k in 0u64 .. list.len(frames) {
+        let mut left: List[Row] = list.new()
+        for i in k * size .. order.min((k + 1) * size, list.len(rows)) {
+            if let Missing = rows[i][0] {
+                list.push(mut left, clone(rows[i]))
+            }
+        }
+        let Ok(f) = frames[k] else {
+            return Error("group \(k) was refused")
+        }
+        match holds(f, names, left) {
+            Ok(_) => {},
+            Error(why) => return Error("group \(k): \(why)"),
         }
     }
     Ok(())
