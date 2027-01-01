@@ -1041,7 +1041,7 @@ fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), Strin
                     Real(x) => if c == 9 {
                         parquet.push_f32(mut w, float.narrow(x))
                     } else if c == 14 {
-                        parquet.push_f16(mut w, float.narrow64_to16(x))
+                        parquet.push_f16(mut w, float.narrow(x))
                     } else {
                         parquet.push_f64(mut w, x)
                     },
