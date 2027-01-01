@@ -20,7 +20,7 @@ The [consumer example](examples/consumer/main.hirsel) is the whole program.
 | --- | --- | --- |
 | Group a frame or combine batches in order | [GroupPartial and GroupFold](PARTIAL.md) | Keys, states and distinct values retained at each merge level |
 | Spread a resident group-by or join over cores | [parallel_group_by](PARTIAL.md) or [frame_join_parallel](JOIN.md) | Input, helper state and output frame |
-| Count keys, count distinct values, or rank groups in parallel under a memory budget | [feed_frequencies](FREQUENCIES.md) | Input frames, lane workspaces and retained winners |
+| Count, sum, count distinct values or find the least string per key in parallel under a memory budget | [feed_frequencies](FREQUENCIES.md) | Input frames, lane workspaces and retained winners |
 | Stream sorted rows or inner-join results | [Ordered runs](ORDERED.md) | Input batch, sort workspace and caller-retained output |
 | Select the first K rows or compute a window | [Ranking and windows](RANK.md) | Selected rows for top K, ordered rows for windows |
 | Filter substrings, transform bytes or group by time | [Column expressions](EXPRESSIONS.md) | Visible rows or encoded entries |

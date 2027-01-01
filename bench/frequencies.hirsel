@@ -19,7 +19,7 @@ fn frequency_once(
     let feed = dataframe.frequency_feed(groups)
     let begun = host.mono_ns(clock)
     for f in parts {
-        dataframe.feed_frequencies(feed, f, keys, distinct, sums) ?=> |_| "cannot add rows"
+        dataframe.feed_frequencies(feed, f, keys, distinct, sums, []) ?=> |_| "cannot add rows"
     }
     let start = host.mono_ns(clock)
     let result = dataframe.finish_frequencies(take groups, 10, MostRows) ?=> |_| "cannot merge runs"

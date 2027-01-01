@@ -549,10 +549,13 @@ fn emit_pairs(
             COUNT_MASK | marks << COUNT_BITS,
             n,
         )
-        if out.shape.hashed {
+        if !list.is_empty(out.shape.texts) {
             for i in 0u64 .. n {
-                let hash = key_hash(out.shape, fields, rows.words, at + i * pairs.width, rows.chars)
-                out.block.words[i * width] = hash
+                if out.shape.hashed {
+                    let row = at + i * pairs.width
+                    out.block.words[i * width] =
+                        key_hash(out.shape, fields, rows.words, row, rows.chars)
+                }
                 own_text(out.shape, mut out.block, i * width, rows.chars)
             }
         }

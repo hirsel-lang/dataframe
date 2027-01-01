@@ -291,20 +291,18 @@ fn split_texts(
         if long == 0 {
             continue
         }
-        for key in s.keys {
-            if key.text {
-                let size = text_length(input.words[row + key.at])
-                if size > TEXT_INLINE {
-                    let start = input.words[row + key.at + 1]
-                    let place = p.chars[part]
-                    list.set_word_le(mut pending, to + (key.at + 1) * 8, place)
-                    list.copy_from_slice(
-                        mut pending,
-                        part * b.size + b.text_at + place,
-                        list.slice(input.chars, start, start + size),
-                    )
-                    p.chars[part] = place + size
-                }
+        for cell in s.texts {
+            let size = text_length(input.words[row + cell.at])
+            if size > TEXT_INLINE {
+                let start = input.words[row + cell.at + 1]
+                let place = p.chars[part]
+                list.set_word_le(mut pending, to + (cell.at + 1) * 8, place)
+                list.copy_from_slice(
+                    mut pending,
+                    part * b.size + b.text_at + place,
+                    list.slice(input.chars, start, start + size),
+                )
+                p.chars[part] = place + size
             }
         }
     }

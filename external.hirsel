@@ -1,5 +1,5 @@
-/// Bounded exact frequencies, with an optional non-null distinct count and
-/// integer sums. Ties use ascending key order, nulls last.
+/// Bounded exact frequencies, with an optional non-null distinct count,
+/// integer sums and least strings. Ties use ascending key order, nulls last.
 pub type FrequencyOrder: key + cross = MostRows | MostDistinct | ByKey
 
 pub type Frequency {
@@ -7,6 +7,7 @@ pub type Frequency {
     rows: u64,
     distinct: u64,
     sums: List[parquet.Cell],
+    mins: List[parquet.Cell],
 }
 
 pub type Frequencies {
@@ -42,6 +43,7 @@ type RunLayout: shareable + cross {
     keys: Option[Shared[PartLink[RunField]]],
     distinct: Option[RunField],
     sums: Option[Shared[PartLink[RunField]]],
+    mins: Option[Shared[PartLink[RunField]]],
 }
 
 type RowBlock: shareable + cross {
@@ -102,18 +104,23 @@ fn run_field(c: Column) -> RunField {
     RunField(name: clone(c.name), dtype: c.body.dtype)
 }
 
+type FieldUse: plain + key = KeyUse | SumUse | MinUse
+
 fn run_fields(
     f: Frame,
     names: List[String],
-    metrics: bool,
+    role: FieldUse,
     mut columns: List[u64],
 ) -> Result[Option[Shared[PartLink[RunField]]], Fault] {
     let mut fields: List[RunField] = list.new()
     for name in names {
         let i = column_index(f, name)?
         let dtype = f.cols[i].body.dtype
-        if metrics && dtype != I32 && dtype != I64 && dtype != U32 {
+        if role == SumUse && dtype != I32 && dtype != I64 && dtype != U32 {
             return Error(TypeMismatch(I64, dtype))
+        }
+        if role == MinUse && family(dtype) != Chars {
+            return Error(TypeMismatch(Bytes, dtype))
         }
         list.push(mut fields, run_field(f.cols[i]))
         list.push(mut columns, i)
@@ -248,6 +255,56 @@ fn put_entries(
     }
 }
 
+/// The row of each string in the column that holds its bytes, or NONE.
+fn text_rows(b: Body, rows: Rows, lo: u64, hi: u64) -> List[u32] {
+    match b.data {
+        Coded(..) | Runs(..) => inner_rows(b, rows, lo, hi),
+        Flags(..) | I32s(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..) => {
+            let mut plain: List[u32] = list.filled(hi - lo, 0u32)
+            for i in lo .. hi {
+                plain[i - lo] = int.narrow(row_at(rows, i))
+            }
+            take plain
+        },
+    }
+}
+
+/// The least strings of single rows from word `at`.
+fn fill_min(
+    text: TextField,
+    width: u64,
+    b: Body,
+    source: KeySource,
+    rows: Rows,
+    lo: u64,
+    hi: u64,
+    mut out: List[u64],
+    at: u64,
+) {
+    let Vars(offsets, chars) = view source.plain.data else {
+        fail("fill_min: not a string column")
+    }
+    let inner = text_rows(b, rows, lo, hi)
+    let nulls = view source.plain.nulls
+    for i in 0u64 .. hi - lo {
+        let row: u64 = int.widen(inner[i])
+        if inner[i] == NONE || !mask_is_valid(nulls, row) {
+            continue
+        }
+        let (first, second) = match source.entries {
+            Some(entries) => (entries.first[row], entries.second[row]),
+            None => placed_text(chars, offsets[row], offsets[row + 1]),
+        }
+        let to = at + i * width + text.at
+        out[to] = first
+        out[to + 1] = if first == 0 {
+            1
+        } else {
+            second
+        }
+    }
+}
+
 fn fill_text(
     s: Shape,
     f: u64,
@@ -264,16 +321,7 @@ fn fill_text(
     let Vars(offsets, chars) = view source.plain.data else {
         fail("fill_text: not a string column")
     }
-    let inner = match b.data {
-        Coded(..) | Runs(..) => inner_rows(b, rows, lo, hi),
-        Flags(..) | I32s(..) | I64s(..) | U32s(..) | U64s(..) | F32s(..) | F64s(..) | Vars(..) => {
-            let mut plain: List[u32] = list.filled(hi - lo, 0u32)
-            for i in lo .. hi {
-                plain[i - lo] = int.narrow(row_at(rows, i))
-            }
-            take plain
-        },
-    }
+    let inner = text_rows(b, rows, lo, hi)
     let nulls = view source.plain.nulls
     for i in 0u64 .. hi - lo {
         if inner[i] == NONE || !mask_is_valid(nulls, int.widen(inner[i])) {
@@ -359,16 +407,12 @@ fn open_near(s: Shape) -> NearGroups {
 
 /// Gives the long strings of `n` rows from word `at` to those rows.
 fn take_texts(s: Shape, sources: List[KeySource], mut out: RowSet, at: u64, n: u64) {
-    for f in 0u64 .. list.len(s.keys) {
-        let key = s.keys[f]
-        if !key.text {
-            continue
-        }
-        let Vars(_, chars) = view sources[f].plain.data else {
+    for text in s.texts {
+        let Vars(_, chars) = view sources[text.source].plain.data else {
             fail("take_texts: not a string column")
         }
         for i in 0u64 .. n {
-            let row = at + i * s.width + key.at
+            let row = at + i * s.width + text.at
             let size = text_length(out.words[row])
             if size > TEXT_INLINE {
                 let start = out.words[row + 1]
@@ -481,6 +525,32 @@ fn find_near_texts(
     next
 }
 
+/// `add_mins` for strings that stay in their column.
+fn add_near_mins(
+    text: TextField,
+    chars: List[u8],
+    mut a: List[u64],
+    places: List[u64],
+    b: List[u64],
+    first: u64,
+    n: u64,
+    width: u64,
+) noalloc {
+    for i in 0u64 .. n {
+        let from = first + i * width + text.at
+        let to = places[i] + text.at
+        let x = a[to]
+        let y = a[to + 1]
+        if b[from] | b[from + 1] == 0 || (b[from] == x && b[from + 1] == y) {
+            continue
+        }
+        if x | y == 0 || text_order(b[from], b[from + 1], chars, x, y, chars) == Less {
+            a[to] = b[from]
+            a[to + 1] = b[from + 1]
+        }
+    }
+}
+
 /// Groups the last `n` rows of `out`, which start at word `at`, or leaves them
 /// there.
 fn near_rows(
@@ -523,6 +593,21 @@ fn near_rows(
         list.truncate(mut near.table.rows.words, next)
         near.table.groups = next / s.width
         add_rows(s, mut near.table.rows.words, near.table.places, out.words, first, count)
+        for text in s.mins {
+            let Vars(_, chars) = view sources[text.source].plain.data else {
+                fail("near_rows: not a string column")
+            }
+            add_near_mins(
+                text,
+                chars,
+                mut near.table.rows.words,
+                near.table.places,
+                out.words,
+                first,
+                count,
+                s.width,
+            )
+        }
         lo += count
     }
     list.truncate(mut out.words, at)
@@ -559,14 +644,17 @@ pub fn feed_frequencies(
     keys: List[String],
     distinct: Option[String],
     sums: List[String],
+    mins: List[String],
 ) -> Result[(), FrequencyError] {
     if option.is_some(distinct) != feed.distinct {
         return Error(DifferentLayout)
     }
     let mut columns: List[u64] = []
     let mut measures: List[u64] = []
-    let fields = run_fields(f, keys, false, mut columns) ?=> |e| Frame(take e)
-    let totals = run_fields(f, sums, true, mut measures) ?=> |e| Frame(take e)
+    let fields = run_fields(f, keys, KeyUse, mut columns) ?=> |e| Frame(take e)
+    let totals = run_fields(f, sums, SumUse, mut measures) ?=> |e| Frame(take e)
+    let mut least: List[u64] = []
+    let strings = run_fields(f, mins, MinUse, mut least) ?=> |e| Frame(take e)
     let mut suffix: Option[RunField] = None
     if let Some(name) = distinct {
         let i = column_index(f, name) ?=> |e| Frame(take e)
@@ -575,10 +663,18 @@ pub fn feed_frequencies(
     }
     let rows = live_rows(f)
     let n = row_total(rows)
-    let layout = RunLayout(keys: take fields, distinct: take suffix, sums: take totals)
+    let layout = RunLayout(
+        keys: take fields,
+        distinct: take suffix,
+        sums: take totals,
+        mins: take strings,
+    )
     let s = row_shape(layout, true)
     let mut sources: List[KeySource] = []
     for i in columns {
+        list.push(mut sources, key_source(f.cols[i].body, n))
+    }
+    for i in least {
         list.push(mut sources, key_source(f.cols[i].body, n))
     }
     let mut out = open_block(s, n)
@@ -626,6 +722,11 @@ pub fn feed_frequencies(
             load(f.cols[measures[j]].body, rows, lo, hi, mut words, mut known)
             put_values(s, j, words, known, mut out.words, at)
         }
+        for j in 0u64 .. list.len(least) {
+            let b = view f.cols[least[j]].body
+            let text = s.mins[j]
+            fill_min(text, s.width, b, sources[text.source], rows, lo, hi, mut out.words, at)
+        }
         near_rows(s, mut near, sources, mut out, at, hi - lo)
         lo = hi
     }
@@ -656,7 +757,19 @@ fn same_layout(a: RunLayout, b: RunLayout) -> bool {
         (Some(x), Some(y)) => x.name == y.name && x.dtype == y.dtype,
         (None, Some(_)) | (Some(_), None) => false,
     }
-    same_distinct && same_run_fields(a.keys, b.keys) && same_run_fields(a.sums, b.sums)
+    same_distinct
+        && same_run_fields(a.keys, b.keys)
+        && same_run_fields(a.sums, b.sums)
+        && same_run_fields(a.mins, b.mins)
+}
+
+fn read_text(dtype: DType, rows: RowSet, at: u64) -> parquet.Cell {
+    let mut raw: Bytes = []
+    push_text(mut raw, rows, at)
+    if dtype == Bytes {
+        return Octets(take raw)
+    }
+    Chars(string.from(option.unwrap(string.view_utf8(raw))))
 }
 
 fn read_key(s: Shape, f: u64, rows: RowSet, at: u64) -> parquet.Cell {
@@ -677,18 +790,11 @@ fn read_key(s: Shape, f: u64, rows: RowSet, at: u64) -> parquet.Cell {
                 n ^ SIGN
             },
         )),
-        Text | Bytes => {
-            let mut raw: Bytes = []
-            push_text(mut raw, rows, at + key.at)
-            if key.dtype == Bytes {
-                return Octets(take raw)
-            }
-            Chars(string.from(option.unwrap(string.view_utf8(raw))))
-        },
+        Text | Bytes => read_text(key.dtype, rows, at + key.at),
     }
 }
 
-fn read_winner(s: Shape, rows: RowSet, at: u64) -> Frequency {
+fn read_winner(s: Shape, layout: RunLayout, rows: RowSet, at: u64) -> Frequency {
     let mut key: List[parquet.Cell] = []
     for f in 0u64 .. list.len(s.keys) {
         list.push(mut key, read_key(s, f, rows, at))
@@ -705,6 +811,18 @@ fn read_winner(s: Shape, rows: RowSet, at: u64) -> Frequency {
             },
         )
     }
+    let mut mins: List[parquet.Cell] = []
+    for j in 0u64 .. list.len(s.mins) {
+        let cell = at + s.mins[j].at
+        list.push(
+            mut mins,
+            if rows.words[cell] | rows.words[cell + 1] == 0 {
+                Missing
+            } else {
+                read_text(parts(layout.mins)[j].head.dtype, rows, cell)
+            },
+        )
+    }
     Frequency(
         key: take key,
         rows: rows.words[at + s.head] & COUNT_MASK,
@@ -714,6 +832,7 @@ fn read_winner(s: Shape, rows: RowSet, at: u64) -> Frequency {
             0
         },
         sums: take sums,
+        mins: take mins,
     )
 }
 
@@ -769,7 +888,7 @@ pub fn finish_frequencies(
         )
         for i in 0u64 .. order.min(k, list.len(ranked)) {
             let (lane, e) = ranked[i]
-            list.push(mut top, read_winner(s, answers[lane].rows, e.at))
+            list.push(mut top, read_winner(s, layout, answers[lane].rows, e.at))
         }
     }
     Ok(Frequencies(groups: groups, top: take top, io: io))

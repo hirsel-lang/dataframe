@@ -110,7 +110,7 @@ fn bind_projection(
     settle(isolate(
         fn() -> Result[(List[u64], List[DType]), Fault] {
             let mut indices: List[u64] = []
-            let fields = parts(run_fields(f, source.names, false, mut indices)?)
+            let fields = parts(run_fields(f, source.names, KeyUse, mut indices)?)
             let mut types: List[DType] = []
             for i in 0u64 .. list.len(fields) {
                 let t = fields[i].head.dtype

@@ -13,7 +13,7 @@ let t = result.unwrap(dataframe.frequencies(tasks, scratch, config))
 let feed = dataframe.frequency_feed(t)
 for part in frames {
     result.unwrap(dataframe.feed_frequencies(
-        feed, part, ["RegionID"], Some("UserID"), ["ResolutionWidth"],
+        feed, part, ["RegionID"], Some("UserID"), ["ResolutionWidth"], [],
     ))
 }
 let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinct))
@@ -32,8 +32,10 @@ let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinc
 - Sums accept I32, U32 and I64, skip nulls and return a signed I64 cell or
   `Missing` if the group had no valid input. A wider internal total allows cancellation
   before the final range check. Errors include the name of the overflowing column.
-- Every frame must have the same ordered names and types for keys, distinct metric
-  and summed fields. Encodings and other columns may differ.
+- The last argument names string columns whose least value, by bytes, each group keeps.
+  `mins` holds them, or `Missing` for a group of nulls.
+- Every frame must have the same ordered names and types for keys, distinct metric,
+  summed fields and least strings. Encodings and other columns may differ.
 - Lanes group rows after `feed_frequencies` returns. Once one has failed, for example
   because frames disagree or the scratch budget is full, feeding returns `Stopped`.
   `finish_frequencies` gives the cause and never returns a partial result.
@@ -44,7 +46,7 @@ let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinc
 ## Lanes
 
 `feed_frequencies` writes each group as one fixed-width row of 64-bit words: its keys,
-its row count, then its sums. A number is one word whose unsigned order is that of its
+its row count, its sums, then its least strings. A number is one word whose unsigned order is that of its
 values. A string is two, its length and first four bytes, then its other bytes or, past
 12 bytes, where they are in a buffer beside the rows. Rows are written, hashed and split
 by the top hash bits a column at a time, and leave in blocks of about 1 MiB.
@@ -78,7 +80,7 @@ Blocks stay in memory while there is room beside the table. The rest go to one u
 [block file](https://github.com/hirsel-lang/collections/tree/main/spill#partition-without-sorting)
 per split, so a lane uses scratch only when its memory is full. An eighth of a lane's
 memory, up to 16 MiB, is for blocks under way. Half of that and of a table is for
-strings past 12 bytes, if a key is a string.
+strings past 12 bytes, if a row has any strings.
 The lanes divide `memory_bytes` and `scratch_bytes` evenly. Each
 also reserves 32 MiB for messages, outgoing pairs and its winners. The budgets exclude
 the input frames, blocks on their way and the returned winners.
