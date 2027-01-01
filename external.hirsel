@@ -411,14 +411,18 @@ fn take_texts(s: Shape, sources: List[KeySource], mut out: RowSet, at: u64, n: u
         let Vars(_, chars) = view sources[text.source].plain.data else {
             fail("take_texts: not a string column")
         }
-        for i in 0u64 .. n {
-            let row = at + i * s.width + text.at
-            let size = text_length(out.words[row])
-            if size > TEXT_INLINE {
-                let start = out.words[row + 1]
-                out.words[row + 1] = list.len(out.chars)
-                list.append(mut out.chars, list.slice(chars, start, start + size))
-            }
+        take_spans(chars, s.width, text.at, mut out, at, n)
+    }
+}
+
+fn take_spans(chars: Bytes, width: u64, field: u64, mut out: RowSet, at: u64, n: u64) {
+    for i in 0u64 .. n {
+        let row = at + i * width + field
+        let size = text_length(out.words[row])
+        if size > TEXT_INLINE {
+            let start = out.words[row + 1]
+            out.words[row + 1] = list.len(out.chars)
+            list.append(mut out.chars, list.slice(chars, start, start + size))
         }
     }
 }
@@ -633,6 +637,129 @@ fn send_block(
     let block = RowBlock(layout: clone(layout), rows: shared.new(partition_rows(s, take rows)))
     conn.send(feed.lanes, Records(take block)) ?=> |_| Stopped
     Ok(())
+}
+
+/// Each hash slot remembers one row in the outgoing block. A collision
+/// only sends a separate count, which the receiving lane combines. The
+/// long keys still refer to the page until the block leaves the worker.
+fn count_page_strings(
+    data: Bytes,
+    offsets: List[u64],
+    ids: List[u32],
+    lo: u64,
+    hi: u64,
+    mut recent: List[u64],
+    mut words: List[u64],
+    mut used: u64,
+) -> (u64, u64) noalloc {
+    let mut at = list.len(words) - (hi - lo) * 4
+    for i in lo .. hi {
+        let row = if list.is_empty(ids) {
+            i
+        } else {
+            int.widen(ids[i])
+        }
+        let start = offsets[row] + 4
+        let end = offsets[row + 1]
+        let (first, second) = placed_text(data, start, end)
+        let hash = mix_pair(text_hash(first, second, data), 0)
+        let slot = hash % list.len(recent)
+        let prev = recent[slot]
+        if prev != 0 && words[prev - 1] == hash && words[prev] == first {
+            let old = words[prev + 1]
+            if old == second
+                || (
+                    end - start > TEXT_INLINE
+                        && list.slice(data, old, old + (end - start))
+                            == list.slice(data, start, end)
+                ) {
+                words[prev + 2] += 1
+                continue
+            }
+        }
+        recent[slot] = at + 1
+        words[at] = hash
+        words[at + 1] = first
+        words[at + 2] = second
+        words[at + 3] = 1
+        at += 4
+        if end - start > TEXT_INLINE {
+            used += end - start
+        }
+        if at * 8 + used >= SEND_BYTES {
+            return (i + 1, at)
+        }
+    }
+    (hi, at)
+}
+
+/// Count the values of a projected Parquet column. Dense plain strings
+/// and dictionary strings combine on the decoded page. Other layouts,
+/// masks and nulls use the frame's local grouping and shared values.
+pub fn feed_parquet_counts(
+    feed: FrequencyFeed,
+    g: parquet.ColumnGroup,
+    name: String,
+) -> Result[(), FrequencyError] {
+    if feed.distinct {
+        return Error(DifferentLayout)
+    }
+    let mut c = 0u64
+    let fields = parquet.group_fields(g)
+    while c < list.len(fields) && fields[c].name != name {
+        c += 1
+    }
+    if c == list.len(fields) {
+        return Error(Frame(BadColumn(clone(name))))
+    }
+    let n = parquet.group_rows(g)
+    if n > MAX_ROWS {
+        return Error(Frame(LengthMismatch(n, MAX_ROWS)))
+    }
+    let storage = parquet.col_layout(g, c)
+    if !parquet.group_all_pass(g)
+        || (storage != VarLayout && storage != DictVarLayout)
+        || (storage == DictVarLayout && fields[c].nullable)
+        || !list.is_empty(parquet.col_valid(g, c)) {
+        let f = from_parquet_group(g) ?=> |e| Frame(take e)
+        return feed_frequencies(feed, f, [clone(name)], None, [], [])
+    }
+    let Some(kind) = fields[c].kind else {
+        return Error(Frame(Parquet(Unsupported(clone(name)))))
+    }
+    let layout = RunLayout(
+        keys: links([RunField(name: clone(name), dtype: type_of_kind(kind))]),
+        distinct: None,
+        sums: None,
+        mins: None,
+    )
+    let s = row_shape(layout, true)
+    let offsets = parquet.col_var_offsets(g, c)
+    let data = parquet.col_raw_bytes(g, c)
+    let ids = parquet.col_dict_ids(g, c)
+    let mut recent = list.filled(NEAR_TRIAL * 2, 0u64)
+    let mut lo = 0u64
+    let mut used = 0u64
+    let mut out = open_block(s, n)
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        list.fill(mut out.words, (hi - lo) * s.width, 0u64)
+        let (
+            next,
+            stop,
+        ) = count_page_strings(data, offsets, ids, lo, hi, mut recent, mut out.words, mut used)
+        list.truncate(mut out.words, stop)
+        lo = next
+        if stop * 8 + used >= SEND_BYTES || lo == n {
+            take_spans(data, s.width, 1, mut out, 0, stop / s.width)
+            if lo != n {
+                send_block(feed, layout, s, replace(mut out, open_block(s, n - lo)))?
+                used = 0
+                list.fill_slice(mut recent, 0, NEAR_TRIAL * 2, 0u64)
+            }
+        }
+    }
+    send_block(feed, layout, s, take out)
 }
 
 /// Adds the visible rows of a frame. The units that decode the input should call this. It

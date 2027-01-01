@@ -65,6 +65,9 @@ operator-specific error before using an output.
 rejects. Dictionary columns keep their codes, and the dictionaries of the row groups merge into
 one. If a row group stores the column without a dictionary, the result is plain.
 `from_parquet_group` converts one row group inside a `parquet` fold.
+Use `from_parquet_group_lengths(g, [("url", "size")])` to replace the text or binary
+column `url` with its byte lengths as `I64` in `size`. This reads offsets without copying
+the payload and preserves nulls and the scan's row selection.
 
 `write_parquet(f, mut w)` appends row groups of at most 1048576 rows to a `parquet.Writer` that
 was opened with `parquet_columns(f)`. After an error the writer may hold some of the groups.

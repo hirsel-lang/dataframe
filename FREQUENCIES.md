@@ -19,6 +19,12 @@ for part in frames {
 let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinct))
 ```
 
+For a count by one column, call `feed_parquet_counts(feed, g, "key")` inside the
+Parquet fold. It has the same result as feeding the selected frame with `["key"]`,
+no distinct column and no measures. For dense strings it combines repeated keys
+while the decoded page is available. The lanes receive owned copies of the keys
+and combine counts across blocks, including collisions in the worker's local table.
+
 - `summary.groups` counts all observed keys, including a null key.
   With no key columns, any nonempty input forms one group. An empty stream has zero groups.
   A zero limit still counts groups and checks every sum for overflow.
