@@ -177,17 +177,26 @@ type LaneBudget: plain + cross {
 
 const MIN_LANE_BYTES: u64 = 16384
 
-/// One lane's groups. When its table is full they go to a split, and each part of
-/// that returns to the table alone.
+// A table of this size still finds most groups without leaving the cache or the
+// pages its core remembers.
+const TABLE_BYTES: u64 = 33554432
+
+/// One lane's groups. Its table may use `room` bytes, and `memory` more are free.
+/// A full table that combines its rows gets more room. Otherwise its groups go to
+/// a split, and each part of that returns to the table alone. `seen` rows made the
+/// groups after the first `known`.
 type LaneTable {
     table: GroupTable,
+    room: u64,
     shape: BlockShape,
     split: Option[Split],
     pending: Bytes,
     scratch: Dir,
     scratch_bytes: u64,
     live_bytes: u64,
+    memory: u64,
     seen: u64,
+    known: u64,
     direct: u64,
     io: FrequencyIo,
 }
@@ -196,6 +205,10 @@ type LaneTable {
 // groups straight to the split.
 const DIRECT_TURNS: u64 = 8
 
+fn lane_room(s: Shape, memory: u64) -> TableRoom noalloc {
+    table_room(s, memory, text_share(s, memory))
+}
+
 fn open_lane(
     s: Shape,
     scratch: Dir,
@@ -203,30 +216,64 @@ fn open_lane(
     range: HashRange,
 ) -> Result[LaneTable, spill.Fault] {
     let share = block_share(c.memory_bytes)
-    let room = c.memory_bytes - share
+    let most = c.memory_bytes - share
+    let room = order.min(most / 4, TABLE_BYTES)
+    let mut table = open_groups(s, lane_room(s, most), range)?
+    table.room = lane_room(s, room)
     Ok(LaneTable(
-        table: open_groups(s, room, text_share(s, room), range)?,
+        table: take table,
+        room: room,
         shape: block_shape(s, share)?,
         split: None,
         pending: [],
         scratch: scratch,
         scratch_bytes: c.scratch_bytes,
         live_bytes: 0,
+        memory: most - room,
         seen: 0,
+        known: 0,
         direct: 0,
         io: no_io(),
     ))
 }
 
-fn split_groups(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
-    if option.is_none(l.split) {
-        if list.is_empty(l.pending) {
-            let n = l.shape.ways * l.shape.size
-            list.try_reserve(mut l.pending, n) ?=> |c| Allocation(c)
-            list.fill(mut l.pending, n, 0u8)
+fn grow_lane(s: Shape, mut l: LaneTable, room: u64) -> Result[(), spill.Fault] {
+    l.memory -= room - l.room
+    l.room = room
+    l.table.room = lane_room(s, room)
+    extend_rows(s, mut l.table)
+}
+
+/// Gives a table for `rows` rows the room to hold them all, if there is enough.
+fn fit_lane(s: Shape, mut l: LaneTable, rows: u64) -> Result[(), spill.Fault] {
+    let mut room = l.room
+    while lane_room(s, room).groups < rows {
+        if room * 2 > l.room + l.memory {
+            return Ok(())
         }
-        let left = l.scratch_bytes - l.live_bytes
-        l.split = Some(open_split(l.scratch, left, l.table.range, l.shape.ways)?)
+        room *= 2
+    }
+    grow_lane(s, mut l, room)
+}
+
+/// Blocks get the memory that the tables of their parts will not need.
+fn start_split(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
+    if list.is_empty(l.pending) {
+        let n = l.shape.ways * l.shape.size
+        list.try_reserve(mut l.pending, n) ?=> |c| Allocation(c)
+        list.fill(mut l.pending, n, 0u8)
+    }
+    let held = l.memory - order.min(l.memory / 2, l.room * 3)
+    let left = l.scratch_bytes - l.live_bytes
+    l.split = Some(open_split(l.scratch, left, held, l.table.range, l.shape)?)
+    l.memory -= held
+    Ok(())
+}
+
+fn split_groups(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
+    let first = list.is_empty(l.pending)
+    if option.is_none(l.split) {
+        start_split(s, mut l)?
     }
     if let Some(mut p) = l.split {
         split_rows(
@@ -240,13 +287,39 @@ fn split_groups(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
             l.table.groups,
         )?
     }
-    l.direct = if l.table.groups * 2 > l.seen {
-        l.table.groups * DIRECT_TURNS
-    } else {
-        0
+    clear_groups(mut l.table)
+    if first {
+        // Until now the rows had all the memory of the lane reserved.
+        l.table.rows = new_rows()
+        extend_rows(s, mut l.table)?
     }
     l.seen = 0
-    clear_groups(mut l.table)
+    l.known = 0
+    Ok(())
+}
+
+/// Makes room in a full table.
+fn relieve_lane(s: Shape, mut l: LaneTable) -> Result[(), spill.Fault] {
+    let groups = l.table.groups
+    let combines = (groups - l.known) * 2 <= l.seen
+    if option.is_none(l.split) && l.memory > 0 && (groups == 0 || combines) {
+        l.seen = 0
+        l.known = groups
+        return grow_lane(s, mut l, l.room + order.min(l.room * 3, l.memory))
+    }
+    if groups == 0 {
+        if option.is_none(l.split) {
+            return Error(RecordLimit(l.table.room.chars))
+        }
+        l.direct = 1
+        return Ok(())
+    }
+    split_groups(s, mut l)?
+    l.direct = if combines {
+        0
+    } else {
+        groups * DIRECT_TURNS
+    }
     Ok(())
 }
 
@@ -272,27 +345,25 @@ fn feed_lane(
         l.seen += next - at
         at = next
         if at < to {
-            if l.table.groups == 0 {
-                return Error(RecordLimit(l.table.max_chars))
-            }
-            split_groups(s, mut l)?
+            relieve_lane(s, mut l)?
         }
     }
     Ok(())
 }
 
-/// Writes what is under way and takes the split out of the lane.
+/// Finishes the blocks under way and takes the split out of the lane.
 fn close_split(s: Shape, mut l: LaneTable) -> Result[Split, spill.Fault] {
     split_groups(s, mut l)?
     let mut p = option.unwrap(replace(mut l.split, None))
-    for part in 0u64 .. list.len(p.extents) {
+    for part in 0u64 .. list.len(p.blocks) {
         flush_part(s, l.shape, l.pending, mut p, part)?
-        l.io.blocks += list.len(p.extents[part])
     }
-    let size = spill.block_bytes(p.file)
-    l.live_bytes += size
-    l.io.bytes_written += size
-    l.io.peak_scratch_bytes = order.max(l.io.peak_scratch_bytes, l.live_bytes)
+    if let Some(f) = view p.file {
+        let size = spill.block_bytes(f)
+        l.io.bytes_written += size
+        l.live_bytes += size
+        l.io.peak_scratch_bytes = order.max(l.io.peak_scratch_bytes, l.live_bytes)
+    }
     Ok(take p)
 }
 
@@ -310,28 +381,34 @@ fn drain_lane[A](
     }
     let mut p = close_split(s, mut l) ?=> |e| Reduce(take e)
     l.io.splits = order.max(l.io.splits, depth + 1)
+    let held = p.slab * list.len(p.slabs)
+    l.memory += p.memory
     let mut raw: Bytes = []
-    let mut block = new_rows()
-    for part in 0u64 .. list.len(p.extents) {
-        let mut rows = 0u64
-        for e in p.extents[part] {
-            rows += e.rows
-        }
-        if rows == 0 {
+    let mut set = new_rows()
+    for part in 0u64 .. list.len(p.blocks) {
+        if p.totals[part] == 0 {
             continue
         }
-        move_groups(mut l.table, part_range(p, part), rows) ?=> |e| Reduce(take e)
+        clear_rows(mut l.table.rows)
+        fit_lane(s, mut l, p.totals[part]) ?=> |e| Reduce(take e)
+        move_groups(mut l.table, part_range(p, part), p.totals[part]) ?=> |e| Reduce(take e)
         l.seen = 0
+        l.known = 0
         l.direct = 0
-        for i in 0u64 .. list.len(p.extents[part]) {
-            let e = p.extents[part][i]
-            read_extent(s, mut p, e, mut raw, mut block) ?=> |e| Reduce(take e)
-            l.io.bytes_read += list.len(raw)
-            feed_lane(s, mut l, block, 0, e.rows) ?=> |e| Reduce(take e)
+        for b in replace(mut p.blocks[part], []) {
+            if option.is_none(b.slab) {
+                l.io.blocks += 1
+                l.io.bytes_read += b.words + b.chars
+            }
+            read_rows(mut p, b, mut raw, mut set) ?=> |e| Reduce(take e)
+            feed_lane(s, mut l, set, 0, list.len(set.words) / s.width) ?=> |e| Reduce(take e)
         }
         drain_lane(s, mut l, depth + 1, mut state, visit)?
     }
-    l.live_bytes -= spill.block_bytes(p.file)
+    l.memory += held
+    if let Some(f) = view p.file {
+        l.live_bytes -= spill.block_bytes(f)
+    }
     Ok(())
 }
 
@@ -528,8 +605,7 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
     if !list.is_empty(owners) {
         let keyed = row_shape(layout, false)
         let all = partition_range(0, PARTITIONS)
-        let groups = open_groups(keyed, LOCAL_BYTES, text_share(keyed, LOCAL_BYTES), all)
-            ?=> |e| Reduce(take e)
+        let groups = open_groups(keyed, lane_room(keyed, LOCAL_BYTES), all) ?=> |e| Reduce(take e)
         let mut out = Emitter(
             layout: take layout,
             owners: take owners,

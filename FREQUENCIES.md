@@ -62,17 +62,21 @@ reserve their memory when the table opens.
 ## Memory and I/O
 
 Each lane holds its groups as the same rows, with a hash index that grows
-as groups arrive. If they fit, no scratch is used. A lane that fills splits its range
-of hashes into at most 64 smaller ones, appends its rows to a block per range and starts
-again. When the input ends, each range returns to the same table alone, and one that
-still does not fit splits again. Nothing is sorted. Rows keep their form in a block, so
-reading one back costs a copy. A table that fills before it combines half its rows sends
-the next rows, eight times its size, straight to the blocks.
+as groups arrive. Its table starts with at most 32 MiB, which costs far fewer cache and
+page misses than one of gigabytes. A full table that combined at least half its rows
+gets four times the room, until the lane's memory is gone. Otherwise the lane splits its
+range of hashes into at most 64 smaller ones, appends its rows to a block per range and
+starts again. When the input ends, each range returns to the table alone. The table gets
+room for all rows of the range if that much is free, and splits again if not. Nothing is
+sorted. Rows keep their form in a block, so reading one back costs a copy. A table that
+combined less than half its rows sends the next rows, eight times its groups, straight
+to the blocks.
 
-Blocks of all ranges share one unlinked
+Blocks stay in memory while there is room beside the table. The rest go to one unlinked
 [block file](https://github.com/hirsel-lang/collections/tree/main/spill#partition-without-sorting)
-per split. An eighth of a lane's memory, up to 64 MiB, is for blocks under way and the
-rest for its groups. Half of each is for strings past 12 bytes, if a key is a string.
+per split, so a lane uses scratch only when its memory is full. An eighth of a lane's
+memory, up to 16 MiB, is for blocks under way. Half of that and of a table is for
+strings past 12 bytes, if a key is a string.
 The lanes divide `memory_bytes` and `scratch_bytes` evenly. Each
 also reserves 32 MiB for messages, outgoing pairs and its winners. The budgets exclude
 the input batches, their grouping scratch and the returned winners. Bound the number of
@@ -85,9 +89,9 @@ counted once per group. A full table is added to the batch and starts again, so 
 removes the repeats of clustered keys and never drops a row. If 4,096 rows combine by
 less than one in eight, the next 65,536 pass through as they are. `summary.io.rows` counts records entering the
 first lanes after this reduction. `summary.io.groups` counts distinct tuples including
-the distinct metric when present. `blocks` and the byte counters add up both stages and
+the distinct metric when present. `blocks` and the byte counters cover the files of both stages and
 exclude filesystem metadata and device write amplification. `splits` is the most times
-one row was split off.
+one row was split off, in memory or not.
 
 ## Tests and measurement
 

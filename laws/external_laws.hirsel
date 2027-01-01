@@ -443,6 +443,7 @@ fn external_groups_high_cardinality_tuples_match_resident(
         (String, bool, NullOrder),
     ] = [("hits", true, NullsLast), ("a", false, NullsLast), ("s", false, NullsLast)]
     let expected = result.unwrap(frame_sort(grouped, order))
+    // Blocks of the larger budget all stay in memory.
     for (budget, lanes) in [(32768u64, 1u64), (32768u64, 3u64), (1048576u64, 4u64)] {
         let mut table = frequency_input(tasks, scratch, budget, lanes, false)
         let batch = result.unwrap(frequency_batch(f, ["a", "s", "c"], None, ["c"]))
@@ -450,6 +451,7 @@ fn external_groups_high_cardinality_tuples_match_resident(
         let got = result.unwrap(finish_frequencies(take table, 3300, MostRows))
         assert(got.groups == 5003 && list.len(got.top) == 3300)
         assert((got.io.blocks > 0) == (budget == 32768))
+        assert(got.io.splits > 0)
         for i in 0u64 .. 3300 {
             let row = got.top[i]
             let cell = fn(f: Frame, name: String, i: u64) -> parquet.Cell {

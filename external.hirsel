@@ -338,7 +338,8 @@ fn open_near(s: Shape) -> NearGroups {
     // Wide rows take more, so that one block always fits.
     let memory = order.max(NEAR_BYTES, NEAR_TRIAL * (s.width * 8 + 32))
     NearGroups(
-        table: result.unwrap(open_groups(s, memory, 0, partition_range(0, PARTITIONS))),
+        table: result
+            .unwrap(open_groups(s, table_room(s, memory, 0), partition_range(0, PARTITIONS))),
         places: take places,
         seen: 0,
         skip: 0,
@@ -386,7 +387,7 @@ fn make_room(
 ) {
     let groups = near.table.groups
     let idle = near.seen >= NEAR_TRIAL && groups * 8 > near.seen * 7
-    if idle || groups + n > near.table.max_groups {
+    if idle || groups + n > near.table.room.groups {
         flush_near(s, mut near, sources, mut out)
     }
     if idle {

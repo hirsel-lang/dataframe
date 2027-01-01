@@ -366,9 +366,7 @@ type GroupTable {
     groups: u64,
     range: HashRange,
     scale: u64,
-    max_groups: u64,
-    max_slots: u64,
-    max_chars: u64,
+    room: TableRoom,
     hashes: List[u64],
     places: List[u64],
 }
@@ -386,48 +384,59 @@ fn text_share(s: Shape, memory: u64) -> u64 noalloc {
     }
 }
 
-/// Shares `memory` between rows, their index and `max_chars` of long strings.
-fn open_groups(
-    s: Shape,
-    memory: u64,
-    max_chars: u64,
-    range: HashRange,
-) -> Result[GroupTable, spill.Fault] {
-    let room = memory - max_chars
-    let mut max_slots = 16u64
-    let mut max_groups = 0u64
+/// What a table may hold: groups, slots of their index and bytes of long strings.
+type TableRoom: plain {
+    groups: u64,
+    slots: u64,
+    chars: u64,
+}
+
+/// Shares `memory` between rows, their index and `chars` bytes of long strings.
+fn table_room(s: Shape, memory: u64, chars: u64) -> TableRoom noalloc {
+    let room = memory - chars
+    let mut best = TableRoom(groups: 0, slots: 16, chars: chars)
     let mut slots = 16u64
     // Growing the index holds the old one and one at least twice its size.
     while slots * 12 < room && slots < 1 << 40 {
         let groups = order.min(slots / 2, (room - slots * 12) / (s.width * 8))
-        if groups > max_groups {
-            max_groups = groups
-            max_slots = slots
+        if groups > best.groups {
+            best.groups = groups
+            best.slots = slots
         }
         slots *= 2
     }
-    if max_groups == 0 {
+    best
+}
+
+/// Reserves the memory for all the rows a table may hold.
+fn extend_rows(s: Shape, mut t: GroupTable) -> Result[(), spill.Fault] {
+    let words = t.room.groups * s.width - list.len(t.rows.words)
+    let chars = t.room.chars - list.len(t.rows.chars)
+    list.try_reserve(mut t.rows.words, words) ?=> |c| Allocation(c)
+    list.try_reserve(mut t.rows.chars, chars) ?=> |c| Allocation(c)
+    Ok(())
+}
+
+fn open_groups(s: Shape, room: TableRoom, range: HashRange) -> Result[GroupTable, spill.Fault] {
+    if room.groups == 0 {
         return Error(InvalidConfig)
     }
-    let n = order.min(max_slots, FIRST_SLOTS)
-    let mut rows = new_rows()
+    let n = order.min(room.slots, FIRST_SLOTS)
     let mut index: List[u64] = []
-    list.try_reserve(mut rows.words, max_groups * s.width) ?=> |c| Allocation(c)
-    list.try_reserve(mut rows.chars, max_chars) ?=> |c| Allocation(c)
     list.try_reserve(mut index, n) ?=> |c| Allocation(c)
     list.fill(mut index, n, 0u64)
-    Ok(GroupTable(
-        rows: take rows,
+    let mut t = GroupTable(
+        rows: new_rows(),
         index: take index,
         groups: 0,
         range: range,
         scale: slot_scale(n, range),
-        max_groups: max_groups,
-        max_slots: max_slots,
-        max_chars: max_chars,
+        room: room,
         hashes: list.filled(PROBE, 0u64),
         places: list.filled(PROBE, 0u64),
-    ))
+    )
+    extend_rows(s, mut t)?
+    Ok(take t)
 }
 
 fn clear_groups(mut t: GroupTable) {
@@ -441,7 +450,7 @@ fn clear_groups(mut t: GroupTable) {
 /// Empties the table for at most `rows` rows with hashes in `range`.
 fn move_groups(mut t: GroupTable, range: HashRange, rows: u64) -> Result[(), spill.Fault] {
     let mut n = 16u64
-    while n < t.max_slots && n < rows * 2 {
+    while n < t.room.slots && n < rows * 2 {
         n *= 2
     }
     clear_rows(mut t.rows)
@@ -524,7 +533,7 @@ fn place_groups(
 }
 
 fn grow_groups(s: Shape, mut t: GroupTable) -> Result[(), spill.Fault] {
-    let n = order.min(list.len(t.index) * 4, t.max_slots)
+    let n = order.min(list.len(t.index) * 4, t.room.slots)
     let mut wider: List[u64] = []
     list.try_reserve(mut wider, n) ?=> |c| Allocation(c)
     list.fill(mut wider, n, 0u64)
@@ -797,11 +806,11 @@ fn reduce_rows(
     while lo < to {
         let wanted = order.min(to - lo, PROBE)
         let first = lo * s.width
-        let mut n = order.min(wanted, t.max_groups - t.groups)
+        let mut n = order.min(wanted, t.room.groups - t.groups)
         let long = !list.is_empty(input.chars)
         if long {
             while n > 0
-                && long_bytes(s, input.words, first, n) > t.max_chars - list.len(t.rows.chars) {
+                && long_bytes(s, input.words, first, n) > t.room.chars - list.len(t.rows.chars) {
                 n /= 2
             }
         }
