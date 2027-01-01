@@ -109,7 +109,7 @@ pub fn col_map_bytes(
 /// A boundary earlier than the smallest representable value gives SumOverflow.
 pub fn col_time_bin(c: Column, name: String, unit: TimeUnit) -> Result[Column, Fault] {
     let factor = match unit {
-        Minute => 60i64,
+        Minute => 60u64,
         Hour => 3600,
         Day => 86400,
     }
@@ -121,7 +121,36 @@ pub fn col_minute(c: Column, name: String) -> Result[Column, Fault] {
     map_epoch(c, name, 60, true)
 }
 
-fn map_epoch(c: Column, name: String, seconds: i64, minute: bool) -> Result[Column, Fault] {
+/// Writes the start of each value's `width`, or the minute of the hour `width` counts.
+/// Returns whether a start is below the smallest value. It then wraps to a positive one.
+/// A divide by any width is a multiply by 2^(63 + bits) / width, rounded up, which is
+/// exact for 63-bit values. The sign is folded away first so that it rounds down.
+fn floor_epochs(xs: List[i64], width: u64, minute: bool, mut out: List[i64]) -> bool noalloc {
+    let bits = 64u64 - int.widen(int.leading_zeros(width - 1))
+    let (factor, _) = option.unwrap(int.div_wide(1u64 << (bits - 1), 0, width))
+    let factor = factor + 1
+    let n = list.len(xs)
+    if minute {
+        for i in 0u64 .. n {
+            let sign = xs[i] >> 63
+            let (high, _) = int.mul_wide(int.truncate(xs[i] ^ sign), factor)
+            out[i] = int.rem_euclid(int.truncate(high >> (bits - 1)) ^ sign, 60)
+        }
+        return false
+    }
+    let mut wrapped = 0i64
+    for i in 0u64 .. n {
+        let sign = xs[i] >> 63
+        let (high, _) = int.mul_wide(int.truncate(xs[i] ^ sign), factor)
+        let k = int.truncate(high >> (bits - 1)) ^ sign
+        let start = int.wrapping_mul(k, int.truncate(width))
+        wrapped |= xs[i] & ~start
+        out[i] = start
+    }
+    wrapped < 0
+}
+
+fn map_epoch(c: Column, name: String, seconds: u64, minute: bool) -> Result[Column, Fault] {
     map_entries(
         c,
         name,
@@ -134,27 +163,14 @@ fn map_epoch(c: Column, name: String, seconds: i64, minute: bool) -> Result[Colu
             } else {
                 seconds
             }
-            let mut active = mask_all_valid(0)
-            let mut out: List[i64] = list.with_capacity(b.len)
-            for i in 0u64 .. b.len {
-                let k = int.div_floor(xs[i], width)
-                let v = if minute {
-                    int.rem_euclid(k, 60)
-                } else {
-                    match int.checked_mul(k, width) {
-                        Some(v) => v,
-                        None => {
-                            if active.len == 0 {
-                                active = active_entries(c, b)
-                            }
-                            if mask_is_valid(active, i) {
-                                return Error(SumOverflow(clone(c.name)))
-                            }
-                            0
-                        },
+            let mut out = list.filled(b.len, 0i64)
+            if floor_epochs(xs, width, minute, mut out) {
+                let active = active_entries(c, b)
+                for i in 0u64 .. b.len {
+                    if out[i] > xs[i] && mask_is_valid(active, i) {
+                        return Error(SumOverflow(clone(c.name)))
                     }
                 }
-                list.push(mut out, v)
             }
             Ok((
                 if minute {
