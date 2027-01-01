@@ -741,3 +741,321 @@ fn finish_partials_reunites_keys_from_every_batch(tasks: Tasks) -> Result[(), St
     }
     Ok(())
 }
+
+type FewCase {
+    seed: u64,
+    rows: u64,
+    /// Bits of the widest plain value.
+    bits: u64,
+    encoding: u64,
+    /// How many of 8 rows are left.
+    left: u64,
+    /// Whether the other rows overflow.
+    burst: bool,
+    /// The row from which the last flag may appear.
+    late: u64,
+}
+
+fn few_cases() -> std.prop.Gen[FewCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> FewCase {
+            let widths: List[u64] = [3, 20, 38, 50, 51, 62]
+            FewCase(
+                seed: std.prop.word(mut s),
+                rows: std.prop.below(mut s, 2600),
+                bits: widths[std.prop.below(mut s, 6)],
+                encoding: std.prop.below(mut s, 4),
+                left: 1 + std.prop.below(mut s, 8),
+                burst: std.prop.weighted(mut s, 1, 4),
+                late: std.prop.below(mut s, 2600),
+            )
+        },
+        fn(c: FewCase, mut out: String) {
+            string.push(
+                mut out, "seed \(c.seed) rows \(c.rows) bits \(c.bits) encoding \(c.encoding) left \(c.left) burst \(c.burst) late \(c.late)",
+            )
+        },
+    )
+}
+
+/// A sum in two halves, which more rows than any law has cannot overflow.
+type Halves {
+    high: i64,
+    low: i64,
+}
+
+fn add_half(mut h: Halves, x: i64) {
+    h.high += x >> 32
+    h.low += x & 4294967295
+}
+
+/// None if the sum does not fit an `i64`.
+fn whole_sum(h: Halves) -> Option[i64] {
+    let high = h.high + (h.low >> 32)
+    if high < -2147483648 || high > 2147483647 {
+        return None
+    }
+    Some(high * 4294967296 + (h.low & 4294967295))
+}
+
+type FewGroup {
+    flag: u64,
+    status: u64,
+    rows: i64,
+    sums: List[Halves],
+    least: i64,
+}
+
+fn signed_column(name: String, take xs: List[i64]) -> Column {
+    result.unwrap(col_i64(string.from(name), take xs, None))
+}
+
+/// Key columns have repeated entries and nulls of their own. An overflow counts only in a row
+/// that the filter leaves.
+fn check_few(c: FewCase) -> Result[(), String] {
+    let flags: List[Option[u64]] = [Some(0), Some(1), Some(0), None, Some(2)]
+    let statuses: List[i64] = [30, -4, 30, 9]
+    let status_of: List[u64] = [0, 1, 0, 2]
+    let rates: List[i64] = [0, 7, 100, -3, 7]
+    let wide = c.bits > 50
+    let mut seed = c.seed
+    let mut flag_codes: List[u32] = []
+    let mut status_codes: List[u32] = []
+    let mut status_valid: Bytes = []
+    let mut rate_codes: List[u32] = []
+    let mut prices: List[i64] = []
+    let mut keeps: List[i64] = []
+    let mut groups: List[FewGroup] = []
+    let mut over = false
+    for i in 0u64 .. c.rows {
+        let flag = next(mut seed)
+            % if i < c.late {
+                4
+            } else {
+                5
+            }
+        let status = next(mut seed) % 4
+        let valid = next(mut seed) % 6 != 0
+        let rate = next(mut seed) % 5
+        let keep = next(mut seed) % 8 < c.left
+        let word = (next(mut seed) << 31) ^ next(mut seed)
+        let size: i64 = int.narrow(word & ((1u64 << c.bits) - 1))
+        let price = if !keep && c.burst {
+            int.I64_MAX - 5
+        } else if next(mut seed) % 2 == 0 {
+            size
+        } else {
+            -size
+        }
+        list.push(mut flag_codes, int.narrow(flag))
+        list.push(mut status_codes, int.narrow(status))
+        list.push(
+            mut status_valid,
+            if valid {
+                1
+            } else {
+                0
+            },
+        )
+        list.push(mut rate_codes, int.narrow(rate))
+        list.push(mut prices, price)
+        list.push(
+            mut keeps,
+            if keep {
+                1
+            } else {
+                0
+            },
+        )
+        if !keep {
+            continue
+        }
+        let f = option.unwrap_or(flags[flag], 3)
+        let t = if valid {
+            status_of[status]
+        } else {
+            3
+        }
+        let mut at = list.len(groups)
+        for g in 0u64 .. list.len(groups) {
+            if groups[g].flag == f && groups[g].status == t {
+                at = g
+                break
+            }
+        }
+        if at == list.len(groups) {
+            let zero = Halves(high: 0, low: 0)
+            list.push(
+                mut groups,
+                FewGroup(
+                    flag: f,
+                    status: t,
+                    rows: 0,
+                    sums: [zero, zero, zero, zero],
+                    least: int.I64_MAX,
+                ),
+            )
+        }
+        let (first, second) = if wide {
+            let first = price - rates[rate]
+            let twice = int.checked_add(first, first)
+            (
+                Some(first),
+                if let Some(x) = twice {
+                    int.checked_add(x, first)
+                } else {
+                    None
+                },
+            )
+        } else {
+            let first = int.checked_mul(price, 100 - rates[rate])
+            (
+                first,
+                if let Some(x) = first {
+                    int.checked_mul(x, rates[rate] + 100)
+                } else {
+                    None
+                },
+            )
+        }
+        let (Some(first), Some(second)) = (first, second) else {
+            over = true
+            break
+        }
+        groups[at].rows += 1
+        groups[at].least = order.min(groups[at].least, price)
+        add_half(mut groups[at].sums[0], price)
+        add_half(mut groups[at].sums[1], rates[rate])
+        add_half(mut groups[at].sums[2], first)
+        add_half(mut groups[at].sums[3], second)
+    }
+    let f = result
+        .unwrap(frame_new([
+        result
+            .unwrap(col_dict(
+            "flag",
+            take flag_codes,
+            plain_column(
+                "s",
+                [
+                    [Missing, Missing, Chars("A"), Missing],
+                    [Missing, Missing, Chars("N"), Missing],
+                    [Missing, Missing, Chars("A"), Missing],
+                    [Missing, Missing, Missing, Missing],
+                    [Missing, Missing, Chars(""), Missing],
+                ],
+                2,
+            ),
+            None,
+        )),
+        result
+            .unwrap(col_dict(
+            "status",
+            take status_codes,
+            signed_column("x", take statuses),
+            Some(mask_from_byte_flags(status_valid)),
+        )),
+        encoded(signed_column("price", take prices), c.encoding),
+        result.unwrap(col_dict("rate", take rate_codes, signed_column("x", take rates), None)),
+        signed_column("keep", take keeps),
+    ]))
+    let f = result.unwrap(frame_filter(f, Eq(box.new(Col("keep")), box.new(LitI64(1)))))
+    let price = box.new(Col("price"))
+    let rate = box.new(Col("rate"))
+    let computed: List[(String, Expr)] = if wide {
+        [
+            ("first", Sub(take price, take rate)),
+            (
+                "second",
+                Add(
+                    box.new(Add(box.new(Col("first")), box.new(Col("first")))),
+                    box.new(Col("first")),
+                ),
+            ),
+        ]
+    } else {
+        [
+            ("first", Mul(take price, box.new(Sub(box.new(LitI64(100)), clone(rate))))),
+            ("second", Mul(box.new(Col("first")), box.new(Add(take rate, box.new(LitI64(100)))))),
+        ]
+    }
+    let keys: List[String] = ["flag", "status"]
+    let p = partial_group_by_computed(
+        f,
+        computed,
+        keys,
+        [
+            ("rows", Count("flag")),
+            ("price", Sum("price")),
+            ("mean", Mean("rate")),
+            ("first", Sum("first")),
+            ("second", Sum("second")),
+            ("least", Min("price")),
+        ],
+    )
+    if over {
+        let Error(SumOverflow(_)) = p else {
+            return Error("a computed value that does not fit")
+        }
+        return Ok(())
+    }
+    let texts: List[parquet.Cell] = [Chars("A"), Chars("N"), Chars(""), Missing]
+    let numbers: List[parquet.Cell] = [Signed(30), Signed(-4), Signed(9), Missing]
+    let mut want: List[Row] = []
+    let mut fits = true
+    for g in groups {
+        let mut row: Row = [clone(texts[g.flag]), clone(numbers[g.status]), Signed(g.rows)]
+        for k in 0u64 .. 4 {
+            let sum = whole_sum(g.sums[k])
+            fits = fits && option.is_some(sum)
+            let x = option.unwrap_or(sum, 0)
+            list.push(
+                mut row,
+                if k == 1 {
+                    Real(float.from_int(x) / float.from_int(g.rows))
+                } else {
+                    Signed(x)
+                },
+            )
+        }
+        list.push(mut row, Signed(g.least))
+        list.push(mut want, take row)
+    }
+    let got = finish_groups(result.unwrap(p))
+    if !fits {
+        let Error(SumOverflow(_)) = got else {
+            return Error("a sum that does not fit")
+        }
+        return Ok(())
+    }
+    by_cells(
+        result.unwrap(got),
+        ["flag", "status", "rows", "price", "mean", "first", "second", "least"],
+        want,
+    )
+}
+
+/// Groups of few dictionary keys and the integers computed for them, row by row.
+@test
+fn few_groups_add_up_computed_columns_by_row() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 120
+    cfg.case_bytes = 16 * 1024 * 1024
+    cfg.case_steps = 60000000
+    result_of(std.prop.check(cfg, few_cases(), check_few))?
+    let taken: List[(String, Expr)] = [("x", Add(box.new(Col("x")), box.new(LitI64(1))))]
+    let sum: List[(String, Agg)] = [("sum", Sum("x"))]
+    // The sum of each list is one more than the greatest integer.
+    for (rows, x) in [(16384u64, 562949953421312i64), (2u64, 4611686018427387904)] {
+        let key = result.unwrap(col_encode(signed_column("g", list.filled(rows, 5)), Dict))
+        let f = result.unwrap(frame_new([take key, signed_column("x", list.filled(rows, x))]))
+        let p = result.unwrap(partial_group_by(f, ["g"], sum))
+        let Error(SumOverflow("x")) = finish_groups(p) else {
+            return Error("a sum of \(rows) rows wrapped")
+        }
+        let Error(DuplicateName("x")) = partial_group_by_computed(f, taken, ["g"], sum) else {
+            return Error("a computed column replaced another")
+        }
+    }
+    Ok(())
+}

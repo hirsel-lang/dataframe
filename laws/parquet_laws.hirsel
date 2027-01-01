@@ -1078,7 +1078,8 @@ fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), Strin
             list.push(mut rows, take row)
         }
         let data = parquet.finish(take w)
-        check_sparse_groups(data, names, rows, 700)?
+        check_filtered_groups(data, names, rows, 700, true)?
+        check_filtered_groups(data, names, rows, 700, false)?
         let mut file = stored_bytes(scratch, data)
         let once = result.unwrap(read_parquet(mut file, None, None))
         match holds(once, names, rows) {
@@ -1101,16 +1102,23 @@ fn imported_group(g: parquet.ColumnGroup, _ctx: ()) -> Result[Frame, Fault] {
     from_parquet_group(g)
 }
 
-/// A filter that leaves fewer rows than a dictionary has entries changes none of them.
-fn check_sparse_groups(
+/// A filter changes none of the rows it leaves, whether those are fewer than the entries of a
+/// dictionary or most of the group.
+fn check_filtered_groups(
     data: Bytes,
     names: List[String],
     rows: List[Row],
     size: u64,
+    null: bool,
 ) -> Result[(), String] {
     let limits = parquet.limits()
     let file = result.unwrap(parquet.open(data, limits))
-    let query = parquet.Query(columns: None, groups: None, filter: Some(IsNull(clone(names[0]))))
+    let filter: parquet.Pred = if null {
+        IsNull(clone(names[0]))
+    } else {
+        NotNull(clone(names[0]))
+    }
+    let query = parquet.Query(columns: None, groups: None, filter: Some(take filter))
     let plan = result.unwrap(parquet.plan(file, query))
     let frames = result
         .unwrap(parquet.fold_column_groups(file, plan, data, [], limits, (), imported_group))
@@ -1118,7 +1126,12 @@ fn check_sparse_groups(
     for k in 0u64 .. list.len(frames) {
         let mut left: List[Row] = list.new()
         for i in k * size .. order.min((k + 1) * size, list.len(rows)) {
-            if let Missing = rows[i][0] {
+            let missing = if let Missing = rows[i][0] {
+                true
+            } else {
+                false
+            }
+            if missing == null {
                 list.push(mut left, clone(rows[i]))
             }
         }

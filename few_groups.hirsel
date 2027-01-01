@@ -1,0 +1,643 @@
+//! Group-bys whose keys are small dictionaries. Every row gets an id of one byte and the integer
+//! sums add up block by block, so that nothing but the ids is written for a row. Rows that are
+//! not live add to an id of their own and need no gathering.
+
+/// The id of a row that is not live.
+const DEAD: u8 = 255
+
+/// One sum or count for each id, in `SPREAD` parts so that no addition waits for the one before.
+type Tallies = Inline[i64, 1024]
+
+/// The signed words of one column. A block of `Loaded` and `Worked` words is written out first.
+type Node =
+    Literal(u64)
+    | Held(Shared[Body])
+    | Looked(Shared[Body], List[u64], u64)
+    | Loaded(Shared[Body])
+    | Worked(Math, u64, u64)
+
+type Nodes {
+    all: List[Node],
+    names: Map[String, u64],
+}
+
+/// `a op b` for signed words of the widths `wa` and `wb`, if no result can overflow.
+fn work_word(op: Math, a: u64, wa: u64, b: u64, wb: u64) -> Option[u64] noalloc {
+    if !fits(op, wa, wb) {
+        return None
+    }
+    Some(worked_word(op, a, b))
+}
+
+fn worked_word(op: Math, a: u64, b: u64) -> u64 noalloc {
+    match op {
+        Plus => int.wrapping_add(a, b),
+        Minus => int.wrapping_sub(a, b),
+        Times => int.wrapping_mul(a, b),
+    }
+}
+
+fn add_node(mut ns: Nodes, take n: Node) -> u64 {
+    list.push(mut ns.all, take n)
+    list.len(ns.all) - 1
+}
+
+/// Byte codes of a dictionary of signed integers in which nothing is null.
+fn looked_up(b: Shared[Body]) -> Option[Node] {
+    let Coded(Codes8(_), inner) = view b.data else {
+        return None
+    }
+    if inner.len == 0 {
+        return None
+    }
+    let mut words: List[u64] = list.with_capacity(256)
+    let mut known: List[u64] = []
+    load(inner, All(inner.len), 0, inner.len, mut words, mut known)
+    let width = signed_width(words)
+    list.fill(mut words, 256 - inner.len, 0u64)
+    Some(Looked(shared.share(b), take words, width))
+}
+
+fn run_nulls(b: Body) -> u64 noalloc {
+    if let Runs(_, inner) = b.data {
+        inner.nulls.nulls
+    } else {
+        0
+    }
+}
+
+/// The node of a stored column of signed integers without nulls.
+fn stored_node(mut ns: Nodes, name: String, b: Shared[Body]) -> Option[u64] {
+    if let Some(at) = map.get(ns.names, name) {
+        return Some(at)
+    }
+    if family(b.dtype) != Signed || b.nulls.nulls != 0 || run_nulls(b) != 0 {
+        return None
+    }
+    let node = match looked_up(b) {
+        Some(take n) => take n,
+        None => if let I64s(_) = b.data {
+            Held(shared.share(b))
+        } else {
+            Loaded(shared.share(b))
+        },
+    }
+    let at = add_node(mut ns, take node)
+    map.insert(mut ns.names, clone(name), at)
+    Some(at)
+}
+
+/// `a op b` where at least one side is the same for every row, worked out now.
+fn folded(op: Math, a: Node, b: Node) -> Option[Node] {
+    match a {
+        Literal(x) => match b {
+            Literal(y) => match work_word(op, x, signed_width([x]), y, signed_width([y])) {
+                Some(w) => Some(Literal(w)),
+                None => None,
+            },
+            Looked(codes, words, width) => {
+                if !fits(op, signed_width([x]), width) {
+                    return None
+                }
+                let mut out: List[u64] = list.with_capacity(256)
+                for w in words {
+                    list.push(mut out, worked_word(op, x, w))
+                }
+                let width = signed_width(out)
+                Some(Looked(shared.share(codes), take out, width))
+            },
+            Held(..) | Loaded(..) | Worked(..) => None,
+        },
+        Looked(codes, words, width) => if let Literal(y) = b {
+            if !fits(op, width, signed_width([y])) {
+                return None
+            }
+            let mut out: List[u64] = list.with_capacity(256)
+            for w in words {
+                list.push(mut out, worked_word(op, w, y))
+            }
+            let width = signed_width(out)
+            Some(Looked(shared.share(codes), take out, width))
+        } else {
+            None
+        },
+        Held(..) | Loaded(..) | Worked(..) => None,
+    }
+}
+
+fn math_node(mut ns: Nodes, f: Frame, op: Math, a: Expr, b: Expr) -> Option[u64] {
+    let x = expr_node(mut ns, f, a)?
+    let y = expr_node(mut ns, f, b)?
+    let node = match folded(op, ns.all[x], ns.all[y]) {
+        Some(take n) => take n,
+        None => Worked(op, x, y),
+    }
+    Some(add_node(mut ns, take node))
+}
+
+fn expr_node(mut ns: Nodes, f: Frame, e: Expr) -> Option[u64] {
+    match e {
+        Col(name) => {
+            if let Some(at) = map.get(ns.names, name) {
+                return Some(at)
+            }
+            for c in f.cols {
+                if c.name == name {
+                    return stored_node(mut ns, name, c.body)
+                }
+            }
+            None
+        },
+        LitI64(x) => Some(add_node(mut ns, Literal(bits_of(x)))),
+        Add(a, b) => math_node(mut ns, f, Plus, a, b),
+        Sub(a, b) => math_node(mut ns, f, Minus, a, b),
+        Mul(a, b) => math_node(mut ns, f, Times, a, b),
+        LitF64(_)
+            | LitBool(_)
+            | LitText(_)
+            | LitNull
+            | Contains(..)
+            | Eq(..)
+            | Lt(..)
+            | Le(..)
+            | And(..)
+            | Or(..)
+            | Not(_)
+            | IsNull(_) => None,
+    }
+}
+
+/// Adds the part of each id that the codes from `lo` give through `table`.
+fn add_ids(codes: List[u8], table: Inline[u8, 256], mut ids: List[u8]) noalloc {
+    for i in 0u64 .. list.len(ids) {
+        ids[i] = ids[i] + table[int.widen(codes[i])]
+    }
+}
+
+fn mark_dead(live: NullMask, mut ids: List[u8]) noalloc {
+    for i in 0u64 .. list.len(live.words) {
+        let mut dead = ~live.words[i] & live_bits(live.len, i)
+        while dead != 0 {
+            ids[i * 64 + int.widen(int.trailing_zeros(dead))] = DEAD
+            dead = dead & (dead - 1)
+        }
+    }
+}
+
+/// An id for each row from its keys and how many ids there are, if every key is a small
+/// dictionary and the ids fit below `DEAD`.
+fn few_ids(f: Frame, keys: List[Column]) -> Option[(List[u8], u64)] {
+    let n = f.live.len
+    if list.is_empty(keys) || (n - f.live.nulls) * 4 < n || n == 0 {
+        return None
+    }
+    let mut ids: List[u8] = []
+    let mut places = 1u64
+    for k in keys {
+        let Coded(Codes8(codes), inner) = view k.body.data else {
+            return None
+        }
+        let entries = factorize(inner, All(inner.len), Keyed, true)
+        let missing = entries.index.count
+        let count = missing
+            + if k.body.nulls.nulls != 0 {
+                1
+            } else {
+                0
+            }
+        if places * count > int.widen(DEAD) {
+            return None
+        }
+        let mut table: Inline[u8, 256] = [0u8; 256]
+        for c in 0u64 .. 256 {
+            let at = if c < inner.len {
+                int.widen(entries.ids[c])
+            } else {
+                missing
+            }
+            table[c] = int.truncate(at * places)
+        }
+        if list.is_empty(ids) {
+            ids = list.filled(n, 0u8)
+        }
+        add_ids(codes, table, mut ids)
+        places *= count
+    }
+    mark_dead(f.live, mut ids)
+    Some((take ids, places))
+}
+
+fn count_ids(ids: View[List[u8]], mut ts: Tallies) noalloc {
+    for i in 0u64 .. list.len(ids) {
+        let at = int.widen(ids[i]) * SPREAD + i % SPREAD
+        ts[at] = int.wrapping_add(ts[at], 1)
+    }
+}
+
+fn add_words[T: plain](
+    ids: View[List[u8]],
+    xs: View[List[T]],
+    mut ts: Tallies,
+    word: fn(T) -> u64 noalloc,
+) noalloc {
+    for i in 0u64 .. list.len(ids) {
+        let at = int.widen(ids[i]) * SPREAD + i % SPREAD
+        ts[at] = int.wrapping_add(ts[at], signed_of(word(xs[i])))
+    }
+}
+
+fn add_looked(
+    ids: View[List[u8]],
+    codes: View[List[u8]],
+    words: List[u64],
+    mut ts: Tallies,
+) noalloc {
+    for i in 0u64 .. list.len(ids) {
+        let at = int.widen(ids[i]) * SPREAD + i % SPREAD
+        ts[at] = int.wrapping_add(ts[at], signed_of(words[int.widen(codes[i])]))
+    }
+}
+
+fn look_up(codes: View[List[u8]], words: List[u64], mut out: List[u64]) noalloc {
+    for i in 0u64 .. list.len(out) {
+        out[i] = words[int.widen(codes[i])]
+    }
+}
+
+/// `xs op words[codes]`.
+fn work_looked[T: plain](
+    op: Math,
+    xs: View[List[T]],
+    codes: View[List[u8]],
+    words: List[u64],
+    mut out: List[u64],
+    word: fn(T) -> u64 noalloc,
+) noalloc {
+    match op {
+        Times => for i in 0u64 .. list.len(out) {
+            out[i] = int.wrapping_mul(word(xs[i]), words[int.widen(codes[i])])
+        },
+        Plus => for i in 0u64 .. list.len(out) {
+            out[i] = int.wrapping_add(word(xs[i]), words[int.widen(codes[i])])
+        },
+        Minus => for i in 0u64 .. list.len(out) {
+            out[i] = int.wrapping_sub(word(xs[i]), words[int.widen(codes[i])])
+        },
+    }
+}
+
+fn byte_codes(b: Body) -> View[List[u8]] in b noalloc {
+    if let Coded(Codes8(codes), _) = b.data {
+        return view codes
+    }
+    fail("byte_codes: not byte codes")
+}
+
+fn held_words(b: Body) -> View[List[i64]] in b noalloc {
+    if let I64s(xs) = b.data {
+        return view xs
+    }
+    fail("held_words: not plain")
+}
+
+/// One block of every node: its words, where they are written out, and its width.
+type Blocks {
+    words: List[List[u64]],
+    widths: List[u64],
+    known: List[u64],
+}
+
+/// The words of rows `lo .. hi`, written out.
+fn spell_out(ns: Nodes, at: u64, lo: u64, hi: u64, blocks: Blocks, mut out: List[u64]) {
+    list.clear(mut out)
+    match ns.all[at] {
+        Literal(w) => list.fill(mut out, hi - lo, w),
+        Held(b) => put_i64s(list.slice(held_words(b), lo, hi), mut out),
+        Looked(b, words, _) => {
+            list.fill(mut out, hi - lo, 0u64)
+            look_up(list.slice(byte_codes(b), lo, hi), words, mut out)
+        },
+        Loaded(_) | Worked(..) => list.append(mut out, blocks.words[at]),
+    }
+}
+
+fn work_block(
+    ns: Nodes,
+    op: Math,
+    a: u64,
+    b: u64,
+    lo: u64,
+    hi: u64,
+    blocks: Blocks,
+    mut out: List[u64],
+) {
+    if let Looked(body, words, _) = ns.all[b] {
+        let codes = list.slice(byte_codes(body), lo, hi)
+        match ns.all[a] {
+            Held(xs) => {
+                list.fill(mut out, hi - lo, 0u64)
+                let span = list.slice(held_words(xs), lo, hi)
+                return work_looked(op, span, codes, words, mut out, bits_of)
+            },
+            Loaded(_) | Worked(..) => {
+                list.fill(mut out, hi - lo, 0u64)
+                return work_looked(op, blocks.words[a], codes, words, mut out, word_u64)
+            },
+            Literal(_) | Looked(..) => {},
+        }
+    }
+    let mut other: List[u64] = list.with_capacity(hi - lo)
+    spell_out(ns, a, lo, hi, blocks, mut out)
+    spell_out(ns, b, lo, hi, blocks, mut other)
+    work_narrow(op, mut out, other)
+}
+
+/// Writes out rows `lo .. hi` of every node that needs it. False if a result could overflow.
+fn work_blocks(ns: Nodes, lo: u64, hi: u64, mut blocks: Blocks) -> bool {
+    for i in 0u64 .. list.len(ns.all) {
+        let mut out = replace(mut blocks.words[i], [])
+        list.clear(mut out)
+        match ns.all[i] {
+            Literal(w) => {
+                blocks.widths[i] = signed_width([w])
+            },
+            Looked(_, _, width) => {
+                blocks.widths[i] = width
+            },
+            Held(b) => {
+                blocks.widths[i] = span_width(list.slice(held_words(b), lo, hi))
+            },
+            Loaded(b) => {
+                load(b, All(b.len), lo, hi, mut out, mut blocks.known)
+                blocks.widths[i] = signed_width(out)
+            },
+            Worked(op, a, b) => {
+                let (wa, wb) = (blocks.widths[a], blocks.widths[b])
+                if !fits(op, wa, wb) {
+                    return false
+                }
+                blocks.widths[i] = worked_width(op, wa, wb)
+                work_block(ns, op, a, b, lo, hi, blocks, mut out)
+            },
+        }
+        blocks.words[i] = take out
+    }
+    true
+}
+
+/// A width of every result of two words of these widths.
+fn worked_width(op: Math, a: u64, b: u64) -> u64 noalloc {
+    match op {
+        Plus | Minus => order.max(a, b) + 1,
+        Times => a + b + 1,
+    }
+}
+
+/// `signed_width` of plain values.
+fn span_width(xs: View[List[i64]]) -> u64 noalloc {
+    let n = list.len(xs)
+    let mut wide: Simd[i64, 4] = simd.splat(0i64)
+    let mut i = 0u64
+    while n - i >= 4 {
+        let x: Simd[i64, 4] = list.lanes(xs, i)
+        wide = wide | (x ^ (x << 1))
+        i += 4
+    }
+    let mut lanes: Inline[i64, 4] = [0i64; 4]
+    inline.set_lanes(mut lanes, 0, wide)
+    let mut all = lanes[0] | lanes[1] | lanes[2] | lanes[3]
+    while i < n {
+        all |= xs[i] ^ int.wrapping_shl(xs[i], 1)
+        i += 1
+    }
+    if all == 0 {
+        0
+    } else {
+        63 - int.widen(int.leading_zeros(bits_of(all)))
+    }
+}
+
+/// The order of first appearance of the ids, and the row where each one appears.
+type Seen {
+    places: List[u64],
+    firsts: List[u32],
+    known: Inline[bool, 256],
+}
+
+fn part_sum(ts: Tallies, place: u64) -> i64 noalloc {
+    let at = place * SPREAD
+    int.wrapping_add(int.wrapping_add(ts[at], ts[at + 1]), int.wrapping_add(ts[at + 2], ts[at + 3]))
+}
+
+/// Notes the ids that rows from `lo` have and no row before them had.
+fn note_new(ids: View[List[u8]], lo: u64, places: u64, counts: Tallies, mut seen: Seen) {
+    let mut fresh = 0u64
+    for p in 0u64 .. places {
+        if !seen.known[p] && part_sum(counts, p) != 0 {
+            fresh += 1
+        }
+    }
+    let mut i = 0u64
+    while fresh > 0 {
+        let p: u64 = int.widen(ids[i])
+        if p < places && !seen.known[p] {
+            seen.known[p] = true
+            list.push(mut seen.places, p)
+            list.push(mut seen.firsts, int.narrow(lo + i))
+            fresh -= 1
+        }
+        i += 1
+    }
+}
+
+/// A sum of one node for every id. `ts` certainly stays below `SMALL_SUM`, and `reach` bounds it.
+type Sum {
+    node: u64,
+    reach: u64,
+    ts: Tallies,
+    totals: List[Total],
+}
+
+fn settle_sum(mut s: Sum) noalloc {
+    for p in 0u64 .. list.len(s.totals) {
+        let x = part_sum(s.ts, p)
+        add_halves(mut s.totals[p], x >> 63, bits_of(x))
+    }
+    s.ts = [0i64; 1024]
+    s.reach = 0
+}
+
+fn add_block_to(
+    mut s: Sum,
+    ns: Nodes,
+    ids: View[List[u8]],
+    lo: u64,
+    hi: u64,
+    blocks: Blocks,
+    mut spare: List[u64],
+) {
+    let width = blocks.widths[s.node]
+    if width > 50 {
+        spell_out(ns, s.node, lo, hi, blocks, mut spare)
+        for i in 0u64 .. hi - lo {
+            if ids[i] != DEAD {
+                let w = spare[i]
+                add_halves(mut s.totals[int.widen(ids[i])], signed_of(w) >> 63, w)
+            }
+        }
+        return
+    }
+    let more = (hi - lo) << width
+    if s.reach + more >= SMALL_SUM {
+        settle_sum(mut s)
+    }
+    s.reach += more
+    match ns.all[s.node] {
+        Literal(_) => {
+            spell_out(ns, s.node, lo, hi, blocks, mut spare)
+            add_words(ids, spare, mut s.ts, word_u64)
+        },
+        Held(b) => add_words(ids, list.slice(held_words(b), lo, hi), mut s.ts, bits_of),
+        Looked(b, words, _) => add_looked(ids, list.slice(byte_codes(b), lo, hi), words, mut s.ts),
+        Loaded(_) | Worked(..) => add_words(ids, blocks.words[s.node], mut s.ts, word_u64),
+    }
+}
+
+/// How an aggregate of few groups is found.
+type Way = Counted | Summed(u64) | Apart
+
+/// Rows `Listed` in order and their groups, for the aggregates that are found apart.
+fn spread_groups(f: Frame, ids: List[u8], seen: Seen) -> (Rows, Groups) {
+    let mut number: Inline[u32, 256] = [NONE; 256]
+    for g in 0u64 .. list.len(seen.places) {
+        number[seen.places[g]] = int.narrow(g)
+    }
+    let mut out: List[u32] = list.with_capacity(f.live.len - f.live.nulls)
+    for id in ids {
+        if id != DEAD {
+            list.push(mut out, number[int.widen(id)])
+        }
+    }
+    let groups = Groups(
+        whole: false,
+        count: list.len(seen.places),
+        ids: take out,
+        firsts: clone(seen.firsts),
+    )
+    (live_rows(f), take groups)
+}
+
+/// The partial of a frame whose keys are small dictionaries, and `None` for any other frame.
+/// `inputs` of a `computed` column hold no values of it, and such a column needs integers that
+/// certainly fit.
+fn few_groups(
+    f: Frame,
+    computed: List[(String, Expr)],
+    keys: List[Column],
+    inputs: List[AggInput],
+) -> Option[GroupPartial] {
+    let (ids, places) = few_ids(f, keys)?
+    let n = f.live.len
+    let mut ns = Nodes(all: [], names: map.new())
+    for (name, e) in computed {
+        // A copy of a column need not be `I64`.
+        if let Col(_) = e {
+            return None
+        }
+        let at = expr_node(mut ns, f, e)?
+        map.insert(mut ns.names, clone(name), at)
+    }
+    let mut ways: List[Way] = list.with_capacity(list.len(inputs))
+    let mut sums: List[Sum] = []
+    for src in inputs {
+        let way = match src.agg {
+            Count(_) => Counted,
+            Sum(name) | Mean(name) => match stored_node(mut ns, name, src.body) {
+                Some(node) => {
+                    list.push(
+                        mut sums,
+                        Sum(
+                            node,
+                            reach: 0,
+                            ts: [0i64; 1024],
+                            totals: list.filled(places, Total(low: 0, high: 0, real: 0.0, seen: 0)),
+                        ),
+                    )
+                    Summed(list.len(sums) - 1)
+                },
+                None => Apart,
+            },
+            CountValid(_) | CountDistinct(_) | Min(_) | Max(_) => Apart,
+        }
+        if let Apart = way {
+            for (name, _) in computed {
+                if name == agg_column(src.agg) {
+                    return None
+                }
+            }
+        }
+        list.push(mut ways, take way)
+    }
+    let mut blocks = Blocks(words: [], widths: list.filled(list.len(ns.all), 0u64), known: [])
+    for _ in ns.all {
+        list.push(mut blocks.words, [])
+    }
+    let mut counts: Tallies = [0i64; 1024]
+    let mut seen = Seen(places: [], firsts: [], known: [false; 256])
+    let mut spare: List[u64] = []
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        if !work_blocks(ns, lo, hi, mut blocks) {
+            return None
+        }
+        let span = list.slice(ids, lo, hi)
+        count_ids(span, mut counts)
+        note_new(span, lo, places, counts, mut seen)
+        for k in 0u64 .. list.len(sums) {
+            add_block_to(mut sums[k], ns, span, lo, hi, blocks, mut spare)
+        }
+        lo = hi
+    }
+    let groups = list.len(seen.places)
+    let mut apart: Option[(Rows, Groups)] = None
+    let mut metrics: List[Measure] = list.with_capacity(list.len(inputs))
+    for i in 0u64 .. list.len(inputs) {
+        let src = view inputs[i]
+        let state = match ways[i] {
+            Counted => {
+                let mut ns: List[i64] = list.with_capacity(groups)
+                for p in seen.places {
+                    list.push(mut ns, part_sum(counts, p))
+                }
+                PerGroup(shared.new(full_body(I64, groups, I64s(take ns))))
+            },
+            Summed(k) => {
+                settle_sum(mut sums[k])
+                let mut ts: List[Total] = list.with_capacity(groups)
+                for p in seen.places {
+                    let mut t = sums[k].totals[p]
+                    t.seen = int.narrow(part_sum(counts, p))
+                    list.push(mut ts, t)
+                }
+                Running(take ts)
+            },
+            Apart => {
+                if option.is_none(apart) {
+                    apart = Some(spread_groups(f, ids, seen))
+                }
+                let Some((rows, gs)) = view apart else {
+                    fail("few_groups: no groups")
+                }
+                plain_measure(src.body, rows, f.live, gs, src.agg)
+            },
+        }
+        list.push(mut metrics, measured(src, take state))
+    }
+    Some(GroupPartial(
+        rows: n - f.live.nulls,
+        count: groups,
+        data: shared
+            .new(GroupData(keys: kept_keys(key_columns(keys, seen.firsts)), metrics: take metrics)),
+    ))
+}

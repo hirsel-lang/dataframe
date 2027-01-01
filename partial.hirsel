@@ -178,6 +178,28 @@ fn complete_measure(state: Reduction, a: Agg, dtype: DType, n: u64) -> Result[Sh
     }
 }
 
+/// `measure` with a plain result.
+fn plain_measure(b: Shared[Body], rows: Rows, live: NullMask, groups: Groups, a: Agg) -> Reduction {
+    match measure(b, rows, live, groups, a) {
+        PerGroup(take b) => PerGroup(decoded(b)),
+        Running(take ts) => Running(take ts),
+        UniqueValues(take b, take gs) => UniqueValues(take b, take gs),
+    }
+}
+
+fn measured(src: AggInput, take state: Reduction) -> Measure {
+    Measure(name: clone(src.name), agg: clone(src.agg), dtype: src.body.dtype, state: take state)
+}
+
+/// Key columns as a partial keeps them.
+fn kept_keys(take cols: List[Column]) -> List[Column] {
+    let mut kept: List[Column] = list.with_capacity(list.len(cols))
+    for take c in cols {
+        list.push(mut kept, Column(name: clone(c.name), body: decoded(c.body)))
+    }
+    take kept
+}
+
 fn reduce_batch(
     keys: List[Column],
     inputs: List[AggInput],
@@ -185,33 +207,33 @@ fn reduce_batch(
     live: NullMask,
 ) -> GroupPartial {
     let (groups, take cols) = group_columns(keys, rows)
-    let mut retained: List[Column] = list.new()
-    for take c in take cols {
-        list.push(mut retained, Column(name: clone(c.name), body: decoded(c.body)))
-    }
-    let mut metrics: List[Measure] = list.new()
+    let mut metrics: List[Measure] = list.with_capacity(list.len(inputs))
     for src in inputs {
-        let raw = measure(src.body, rows, live, groups, src.agg)
-        let state = match take raw {
-            PerGroup(take b) => PerGroup(decoded(b)),
-            Running(take ts) => Running(take ts),
-            UniqueValues(take b, take gs) => UniqueValues(take b, take gs),
-        }
-        list.push(
-            mut metrics,
-            Measure(
-                name: clone(src.name),
-                agg: clone(src.agg),
-                dtype: src.body.dtype,
-                state: take state,
-            ),
-        )
+        let state = plain_measure(src.body, rows, live, groups, src.agg)
+        list.push(mut metrics, measured(src, take state))
     }
     GroupPartial(
         rows: row_total(rows),
         count: groups.count,
-        data: shared.new(GroupData(keys: take retained, metrics: take metrics)),
+        data: shared.new(GroupData(keys: kept_keys(take cols), metrics: take metrics)),
     )
+}
+
+/// `f` with a stand-in for each computed column, which has its name and no values.
+fn with_stand_ins(f: Frame, computed: List[(String, Expr)]) -> Result[Frame, Fault] {
+    let mut cols: List[Column] = list.with_capacity(list.len(f.cols) + list.len(computed))
+    for c in f.cols {
+        list.push(mut cols, share_column(c))
+    }
+    for (name, _) in computed {
+        for c in cols {
+            if c.name == name {
+                return Error(DuplicateName(clone(name)))
+            }
+        }
+        list.push(mut cols, column(clone(name), repeated(f.live.len, one_word(I64, 0))))
+    }
+    Ok(Frame(cols: take cols, live: shared.share(f.live)))
 }
 
 /// Compact a batch before discarding its columns. Integer sums stay wide until
@@ -221,11 +243,34 @@ pub fn partial_group_by(
     keys: List[String],
     aggs: List[(String, Agg)],
 ) -> Result[GroupPartial, Fault] {
+    partial_group_by_computed(f, [], keys, aggs)
+}
+
+/// `partial_group_by` of `f` with the columns `computed`, as `frame_with` adds them one after
+/// another. Integer columns that only sums and means read are never written out as a whole when
+/// the keys are small dictionaries.
+pub fn partial_group_by_computed(
+    f: Frame,
+    computed: List[(String, Expr)],
+    keys: List[String],
+    aggs: List[(String, Agg)],
+) -> Result[GroupPartial, Fault] {
     settle(isolate(
         fn() -> Result[GroupPartial, Fault] {
-            let (take grouped, take inputs) = prepare_groups(f, keys, aggs)?
-            let rows = grouping_rows(f, grouped, inputs)
-            Ok(reduce_batch(grouped, inputs, rows, f.live))
+            if let Ok(
+                (take grouped, take inputs),
+            ) = prepare_groups(with_stand_ins(f, computed)?, keys, aggs) {
+                if let Some(take found) = few_groups(f, computed, grouped, inputs) {
+                    return Ok(take found)
+                }
+            }
+            let mut full = Frame(cols: clone(f.cols), live: shared.share(f.live))
+            for (name, e) in computed {
+                full = frame_with(full, name, e)?
+            }
+            let (take grouped, take inputs) = prepare_groups(full, keys, aggs)?
+            let rows = grouping_rows(full, grouped, inputs)
+            Ok(reduce_batch(grouped, inputs, rows, full.live))
         },
     ))
 }

@@ -30,6 +30,31 @@ appends visible rows in order for equal column names, order and types. A scan wo
 its `Frame` directly. The receiving task owns the list of columns and their names. Column values
 and the live mask remain shared.
 
+## Computed columns
+
+`partial_group_by_computed(f, computed, keys, aggs)` groups `f` with further columns, each given
+by a name and an expression that may use the ones before it. The answer is that of `frame_with`
+followed by `partial_group_by`.
+
+```hirsel
+let price: dataframe.Expr = Col("price")
+let discount: dataframe.Expr = Col("discount")
+let revenue: dataframe.Expr = Mul(
+    box.new(take price),
+    box.new(Sub(box.new(LitI64(100)), box.new(take discount))),
+)
+let part = dataframe.partial_group_by_computed(
+    f,
+    [("revenue", take revenue)],
+    ["flag", "status"],
+    [("revenue", Sum("revenue")), ("rows", Count("flag"))],
+)?
+```
+
+If every key is a dictionary column and the dictionaries make fewer than 255 combinations, the
+rows are added up in blocks of 1,024. Integer columns that only sums and means read are then
+never written out as a whole, and rows that a filter hid are not copied away first.
+
 ## Many groups
 
 `finish_partials` merges any number of partials on several cores and finishes the result. It

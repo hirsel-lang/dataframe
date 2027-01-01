@@ -118,11 +118,16 @@ fn group_columns(keys: List[Column], rows: Rows) -> (Groups, List[Column]) {
     for i in 0u64 .. list.len(groups.firsts) {
         groups.firsts[i] = int.narrow(row_at(rows, int.widen(groups.firsts[i])))
     }
-    let mut cols: List[Column] = list.new()
-    for c in keys {
-        list.push(mut cols, column(clone(c.name), positive_zeros(gather(c.body, groups.firsts))))
-    }
+    let cols = key_columns(keys, groups.firsts)
     (take groups, take cols)
+}
+
+fn key_columns(keys: List[Column], firsts: List[u32]) -> List[Column] {
+    let mut cols: List[Column] = list.with_capacity(list.len(keys))
+    for c in keys {
+        list.push(mut cols, column(clone(c.name), positive_zeros(gather(c.body, firsts))))
+    }
+    take cols
 }
 
 /// One row for each distinct combination of `keys`, in order of first appearance, with the key

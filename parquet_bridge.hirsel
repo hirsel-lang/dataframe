@@ -285,8 +285,9 @@ fn is_dict(g: parquet.ColumnGroup, c: u64) -> bool {
     }
 }
 
-/// A dictionary column of a group, with its codes and its dictionary.
-fn coded_group(g: parquet.ColumnGroup, c: u64, t: DType, picks: List[u32]) -> Body {
+/// A dictionary column of a group, with its dictionary and the codes of `picks` or of `all` rows.
+/// A row that the filter dropped may have no code.
+fn coded_group(g: parquet.ColumnGroup, c: u64, t: DType, all: bool, picks: List[u32]) -> Body {
     let count = parquet.col_dict_entry_count(g, c)
     let mut data = empty_data(t, count)
     append_words32(mut data, bytes32(parquet.col_dict_u32(g, c)))
@@ -296,7 +297,7 @@ fn coded_group(g: parquet.ColumnGroup, c: u64, t: DType, picks: List[u32]) -> Bo
         append_strings(mut data, g, c, 0, no_hint(), mut reserved)
     }
     let ids = parquet.col_dict_ids(g, c)
-    let codes = if parquet.group_all_pass(g) {
+    let codes = if all {
         narrow_ids(ids, count)
     } else if count > 65535 {
         Codes32(pick_dense(ids, picks, NONE))
@@ -304,7 +305,8 @@ fn coded_group(g: parquet.ColumnGroup, c: u64, t: DType, picks: List[u32]) -> Bo
         gather_codes_dense(narrow_ids(ids, count), picks)
     }
     let dict = shared.new(full_body(t, count, take data))
-    if !parquet.group_fields(g)[c].nullable {
+    let complete = !all || parquet.group_all_pass(g)
+    if complete && !parquet.group_fields(g)[c].nullable {
         coded_with_nulls(take codes, take dict, mask_all_valid(parquet.group_surviving_rows(g)))
     } else {
         coded_from(take codes, take dict)
@@ -704,8 +706,9 @@ type Loaded {
     reserved: List[bool],
 }
 
-/// Appends the rows of `g` that its plan's filter kept. `rows` rows are expected in all. When
-/// `alone`, no other group follows, so a dictionary larger than the rows has no use.
+/// Appends the rows of `g` that its plan's filter kept, or every row when `whole`. `rows` rows
+/// are expected in all. When `alone`, no other group follows, so a dictionary larger than the
+/// rows has no use.
 fn append_group(
     mut into: Loaded,
     g: parquet.ColumnGroup,
@@ -714,8 +717,14 @@ fn append_group(
     rows: u64,
     alone: bool,
     only: Option[u64],
+    whole: bool,
 ) -> Result[(), Fault] {
-    let kept = parquet.group_surviving_rows(g)
+    let all = whole || parquet.group_all_pass(g)
+    let kept = if all {
+        parquet.group_rows(g)
+    } else {
+        parquet.group_surviving_rows(g)
+    }
     let most = order.max(parquet.group_rows(g), into.rows + kept)
     if most > MAX_ROWS {
         return Error(LengthMismatch(most, MAX_ROWS))
@@ -725,7 +734,6 @@ fn append_group(
         return Ok(())
     }
     into.rows += kept
-    let all = parquet.group_all_pass(g)
     let picks = if all {
         list.new()
     } else {
@@ -741,7 +749,7 @@ fn append_group(
             let part = if alone && parquet.col_dict_entry_count(g, c) > kept {
                 plain_group(g, c, t, picks)
             } else {
-                coded_group(g, c, t, picks)
+                coded_group(g, c, t, all, picks)
             }
             append_part(mut into.cols[i], take part, rows)
             continue
@@ -807,7 +815,16 @@ pub fn parquet_column(g: parquet.ColumnGroup, name: String) -> Result[Column, Fa
                     }
                     let dtype = type_of_kind(kind)
                     let mut loaded = loaded_none(1)
-                    append_group(mut loaded, g, [dtype], [], parquet.group_rows(g), true, Some(c))?
+                    append_group(
+                        mut loaded,
+                        g,
+                        [dtype],
+                        [],
+                        parquet.group_rows(g),
+                        true,
+                        Some(c),
+                        false,
+                    )?
                     return Ok(column(
                         clone(name),
                         joined(option.unwrap(list.pop(mut loaded.cols)), dtype),
@@ -819,9 +836,25 @@ pub fn parquet_column(g: parquet.ColumnGroup, name: String) -> Result[Column, Fa
     ))
 }
 
+/// Whether a frame of `g` hides the rows that its plan's filter dropped, which copies no column
+/// to leave them out. That pays while most rows are left.
+fn hides_dropped(g: parquet.ColumnGroup) -> bool {
+    let kept = parquet.group_surviving_rows(g)
+    if parquet.group_all_pass(g) || kept * 2 < parquet.group_rows(g) {
+        return false
+    }
+    for c in 0u64 .. list.len(parquet.group_fields(g)) {
+        if is_dict(g, c) && parquet.col_dict_entry_count(g, c) > kept {
+            return false
+        }
+    }
+    true
+}
+
 /// The columns of a decoded row group, without the rows that its plan's filter dropped.
 /// Dictionary columns stay dictionary columns, unless the dictionary has more entries than the
-/// group has rows left.
+/// group has rows left. `frame_materialize` frees what a frame that hides dropped rows keeps of
+/// them.
 pub fn from_parquet_group(g: parquet.ColumnGroup) -> Result[Frame, Fault] {
     settle(isolate(
         fn() -> Result[Frame, Fault] {
@@ -835,8 +868,15 @@ pub fn from_parquet_group(g: parquet.ColumnGroup) -> Result[Frame, Fault] {
                 list.push(mut types, type_of_kind(kind))
             }
             let mut loaded = loaded_none(list.len(names))
-            append_group(mut loaded, g, types, list.new(), parquet.group_rows(g), true, None)?
-            loaded_frame(take loaded, names, types)
+            let n = parquet.group_rows(g)
+            let hide = hides_dropped(g)
+            append_group(mut loaded, g, types, list.new(), n, true, None, hide)?
+            let f = loaded_frame(take loaded, names, types)?
+            if !hide {
+                return Ok(take f)
+            }
+            let live = shared.new(mask_from_byte_flags(parquet.group_row_mask(g)))
+            Ok(Frame(cols: clone(f.cols), live: take live))
         },
     ))
 }
@@ -851,7 +891,7 @@ type Target {
 
 fn append_to_target(g: parquet.ColumnGroup, to: Target) -> Result[(), Fault] {
     let mut loaded = cell.replace(to.loaded, loaded_none(0))
-    append_group(mut loaded, g, to.types, to.hints, to.rows, false, None)?
+    append_group(mut loaded, g, to.types, to.hints, to.rows, false, None, false)?
     cell.set(to.loaded, take loaded)
     Ok(())
 }
