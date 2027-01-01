@@ -348,11 +348,11 @@ type JoinStep: shareable + cross {
 /// The key ids of the build side. The first column's index assigns them and each step refines them.
 type JoinTable: shareable + cross {
     index: Index,
-    steps: Option[Shared[PartLink[JoinStep]]],
+    steps: List[JoinStep],
 }
 
 /// The probed key columns, in the order of the table's columns.
-type Probes = PartLink[Shared[Body]]
+type Probes = List[Shared[Body]]
 
 type JoinSide = BuildLeft(Rows, List[u32], u64) | BuildRight(Matches)
 
@@ -394,30 +394,19 @@ fn number_keys(build: List[Shared[Body]], builds: Rows) -> Numbered {
         list.push(mut steps, JoinStep(index: take index, pairs: take pairs))
     }
     Numbered(
-        table: JoinTable(index: take first, steps: links(take steps)),
+        table: JoinTable(index: take first, steps: take steps),
         ids: take ids,
         firsts: take firsts,
         count,
     )
 }
 
-fn probes_of(columns: List[Shared[Body]]) -> Shared[Probes] {
-    let mut shares: List[Shared[Body]] = list.with_capacity(list.len(columns))
-    for b in columns {
-        list.push(mut shares, shared.share(b))
-    }
-    match links(take shares) {
-        Some(take first) => take first,
-        None => fail("probes_of: no keys"),
-    }
-}
-
 /// Whether the probe can list only the rows that match.
 fn lists_hits(table: JoinTable, probe: Probes) -> bool noalloc {
-    if option.is_some(table.steps) || probe.head.nulls.nulls != 0 {
+    if !list.is_empty(table.steps) || probe[0].nulls.nulls != 0 {
         return false
     }
-    if let (Direct(..), I64s(..)) = (view table.index.table, view probe.head.data) {
+    if let (Direct(..), I64s(..)) = (view table.index.table, view probe[0].data) {
         true
     } else {
         false
@@ -448,7 +437,7 @@ fn prepare_join(
         firsts: take firsts,
         count,
     ) = number_keys(build, builds)
-    let probes = probes_of(probe)
+    let probes = shared.new(clone(probe))
     let sparse = (build_left || kind == Inner) && lists_hits(table, probes)
     let side = if build_left {
         BuildLeft(take builds, take ids, count)
@@ -469,18 +458,15 @@ fn start_join(left: Frame, right: Frame, k: JoinKeys, kind: JoinKind) -> JoinBui
 }
 
 fn probe_join(table: JoinTable, probe: Probes, rows: Rows) -> List[u32] {
-    let mut ids = find_values(table.index, probe.head, rows)
-    let mut step = view table.steps
-    let mut column = view probe.tail
-    while let (Some(s), Some(c)) = (step, column) {
-        let found = find_values(s.head.index, c.head, rows)
+    let mut ids = find_values(table.index, probe[0], rows)
+    for i in 0u64 .. list.len(table.steps) {
+        let step = view table.steps[i]
+        let found = find_values(step.index, probe[i + 1], rows)
         ids = find_words(
-            s.head.pairs,
-            Pairs(take ids, take found, s.head.index.count),
+            step.pairs,
+            Pairs(take ids, take found, step.index.count),
             All(row_total(rows)),
         )
-        step = view s.tail
-        column = view c.tail
     }
     take ids
 }
@@ -492,7 +478,7 @@ fn probe_join_hits(
     begin: u64,
     end: u64,
 ) -> (List[u32], List[u32]) {
-    let (Direct(low, by_value), I64s(xs)) = (view table.index.table, view probe.head.data) else {
+    let (Direct(low, by_value), I64s(xs)) = (view table.index.table, view probe[0].data) else {
         fail("missing direct index")
     }
     probe_direct_i64_range(xs, live, low ^ SIGN, by_value, begin, end)
@@ -603,13 +589,17 @@ pub fn frame_join(
     frame_join_limit(left, right, on, kind, MAX_ROWS)
 }
 
+type IndexedRows: shareable + cross {
+    keys: List[DType],
+    table: JoinTable,
+    matches: Matches,
+    payload: List[Column],
+}
+
 /// The right side of a join, built once and then shared by every batch that is joined with it.
 /// Crosses task boundaries without copying the frame or the table.
 pub opaque type JoinIndex: shareable + cross {
-    keys: Option[Shared[PartLink[DType]]],
-    table: Shared[JoinTable],
-    matches: Shared[Matches],
-    payload: Option[Shared[PartLink[Column]]],
+    data: Shared[IndexedRows],
 }
 
 /// Indexes the remaining rows of `right` by its `keys`, of which there must be at least one.
@@ -635,12 +625,13 @@ pub fn join_index(right: Frame, keys: List[String]) -> Result[JoinIndex, Fault] 
                 firsts: take firsts,
                 count,
             ) = number_keys(bodies, builds)
-            Ok(JoinIndex(
-                keys: links(take types),
-                table: shared.new(take table),
-                matches: shared.new(right_matches(ids, take firsts, count, take builds)),
-                payload: links(without_keys(right, at)),
-            ))
+            let data = IndexedRows(
+                keys: take types,
+                table: take table,
+                matches: right_matches(ids, take firsts, count, take builds),
+                payload: without_keys(right, at),
+            )
+            Ok(JoinIndex(data: shared.new(take data)))
         },
     ))
 }
@@ -655,24 +646,28 @@ pub fn join_with(
 ) -> Result[Frame, Fault] {
     settle(isolate(
         fn() -> Result[Frame, Fault] {
-            let keys = parts(index.keys)
+            let keys = view index.data.keys
             if list.len(on) != list.len(keys) {
                 return Error(LengthMismatch(list.len(on), list.len(keys)))
             }
             let mut columns: List[Shared[Body]] = list.with_capacity(list.len(on))
             for i in 0u64 .. list.len(on) {
                 let body = view left.cols[column_index(left, on[i])?].body
-                same_family(body.dtype, keys[i].head)?
+                same_family(body.dtype, keys[i])?
                 list.push(mut columns, shared.share(body))
             }
-            let probes = probes_of(columns)
-            let sparse = kind == Inner && lists_hits(index.table, probes)
-            let (take rows, take ids) = probe_frame(index.table, probes, left, sparse)
-            let mut payload: List[Column] = list.new()
-            for link in parts(index.payload) {
-                list.push(mut payload, share_column(link.head))
-            }
-            finish_right(left, payload, index.matches, sparse, rows, ids, kind, MAX_ROWS)
+            let sparse = kind == Inner && lists_hits(index.data.table, columns)
+            let (take rows, take ids) = probe_frame(index.data.table, columns, left, sparse)
+            finish_right(
+                left,
+                index.data.payload,
+                index.data.matches,
+                sparse,
+                rows,
+                ids,
+                kind,
+                MAX_ROWS,
+            )
         },
     ))
 }

@@ -138,12 +138,12 @@ fn check_split(c: SplitCase) -> Result[(), String] {
     let d = split_frame(list.slice(rows, c.second, list.len(rows)), c, 2)
     let same = result
         .unwrap(frame_concat([
-        frame_batch(a),
-        frame_batch(split_frame(list.slice(rows, c.first, c.second), c, 0)),
-        frame_batch(split_frame(list.slice(rows, c.second, list.len(rows)), c, 0)),
+        clone(a),
+        split_frame(list.slice(rows, c.first, c.second), c, 0),
+        split_frame(list.slice(rows, c.second, list.len(rows)), c, 0),
     ]))
     holds(same, all_names(), visible)?
-    let joined = result.unwrap(frame_concat([frame_batch(a), frame_batch(b), frame_batch(d)]))
+    let joined = result.unwrap(frame_concat([clone(a), clone(b), clone(d)]))
     holds(joined, all_names(), visible)?
     let mut keys: List[String] = list.new()
     for k in c.keys {
@@ -193,18 +193,14 @@ fn check_shares(
     names: List[String],
     expected: List[Row],
 ) -> Result[(), String] {
-    let mut held: List[GroupPartial] = list.new()
     let mut splits: List[Shared[PartSplit]] = list.new()
     for p in all {
-        list.push(mut held, clone(p))
         list.push(mut splits, shared.new(split_partial(p, shares)))
     }
-    let partials = parts(links(take held))
-    let divided = parts(links(take splits))
-    let mut frames: List[FrameBatch] = list.new()
+    let mut frames: List[Frame] = list.new()
     for s in 0u64 .. shares {
-        let some = result.unwrap(merge_share(partials, divided, s))
-        list.push(mut frames, frame_batch(some))
+        let some = result.unwrap(merge_share(all, splits, s))
+        list.push(mut frames, take some)
     }
     let got = result.unwrap(frame_concat(frames))
     if shares == 1 {
@@ -229,6 +225,59 @@ fn check_shares(
         if !found {
             return Error("a group is missing or wrong in \(shares) shares")
         }
+    }
+    Ok(())
+}
+
+fn return_frames(take batches: List[Frame]) -> List[Frame] {
+    take batches
+}
+
+@test
+fn frames_cross_with_owned_names_and_shared_values(tasks: Tasks) -> Result[(), String] {
+    let a = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("n", [1, 0, 3], None)),
+        text_case(["first", "skip", "hidden"], [1, 1, 0], 1),
+    ]))
+    let selected = result.unwrap(frame_filter(a, Lt(box.new(LitI64(0)), box.new(Col("n")))))
+    let b = result
+        .unwrap(frame_new([
+        result.unwrap(col_i64("n", [4, 5], None)),
+        text_case(["last", "first"], [1, 1], 1),
+    ]))
+    let mut both: List[Frame] = list.with_capacity(8)
+    list.push(mut both, take selected)
+    list.push(mut both, take b)
+    // Each one-byte name pays one word. Column bodies and masks stay shared.
+    let cost = 2 * bytes[Frame] + 4 * (bytes[Column] + 8)
+    let Error(
+        (cap, take back),
+    ) = task.try_spawn_unit(tasks, bytes cost - 1, take both, return_frames) else {
+        return Error("accepted a short frame transfer")
+    }
+    assert(cap.requested == cost && cap.available == cost - 1 && list.capacity(back) == 8)
+    let job = task.spawn_unit(tasks, bytes cost, take back, return_frames)
+    let frames = result.unwrap(task.join(take job))
+    assert(list.capacity(frames) == 2)
+    let joined = result.unwrap(frame_concat(frames))
+    holds(
+        joined,
+        ["n", "s"],
+        [
+            [Signed(1), Chars("first")],
+            [Signed(3), Missing],
+            [Signed(4), Chars("last")],
+            [Signed(5), Chars("first")],
+        ],
+    )?
+    let Error(LengthMismatch(0, 1)) = frame_concat([]) else {
+        return Error("accepted no batches")
+    }
+    let empty = result.unwrap(frame_take(a, []))
+    let renamed = result.unwrap(frame_rename(empty, "s", "other"))
+    let Error(BadColumn("other")) = frame_concat([take joined, take renamed]) else {
+        return Error("ignored a mismatched empty batch")
     }
     Ok(())
 }
@@ -372,22 +421,39 @@ fn partial_refuses_incompatible_or_oversized_merges_atomically() -> Result[(), S
     let Error(LengthMismatch(0, 1)) = merge_groups(x, key) else {
         return Error("mismatched keys")
     }
-    let too_small = result.unwrap(
+    let compact = result.unwrap(result.unwrap(
         bound bytes 1024u64 {
             push_groups(first, x)
         },
-    )
-    let Error(Capacity(_)) = too_small else {
-        return Error("expected bounded merge refusal")
-    }
-    let again = result.unwrap(push_groups(first, x))
-    for fold in [take second, take again] {
+    ))
+    for fold in [take second, take compact] {
         holds(
             result.unwrap(finish_groups(result.unwrap(folded_groups(fold)))),
             ["sum", "mean", "n"],
             [[Signed(12), Real(2.0), Signed(6)]],
         )?
     }
+    // The retained keys alone exceed the same budget.
+    let batch = key_run(0, 256, 0)
+    let seed = result.unwrap(group_fold(batch))
+    let too_small = result.unwrap(
+        bound bytes 1024u64 {
+            push_groups(seed, batch)
+        },
+    )
+    let Error(Capacity(_)) = too_small else {
+        return Error("expected bounded merge refusal")
+    }
+    let retry = result.unwrap(push_groups(seed, batch))
+    let mut expected: List[Row] = []
+    for k in 0i64 .. 256 {
+        list.push(mut expected, [Signed(k), Signed(6 * k), Signed(2)])
+    }
+    holds(
+        result.unwrap(finish_groups(result.unwrap(folded_groups(retry)))),
+        ["k", "v", "n"],
+        expected,
+    )?
     let mut many = whole_ints([0])
     for _ in 0u64 .. 62 {
         many = result.unwrap(merge_groups(many, many))

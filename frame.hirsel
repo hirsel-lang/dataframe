@@ -1,5 +1,5 @@
 /// Columns of equal length and the rows that are left of them. Copies share the columns.
-pub opaque type Frame: shareable + send {
+pub opaque type Frame: shareable + cross {
     cols: List[Column],
     /// A set bit is a row that remains.
     live: Shared[NullMask],
@@ -54,11 +54,15 @@ fn live_rows(f: Frame) -> Rows {
     }
 }
 
-fn gather_column(c: Column, rows: Rows) -> Column {
+fn gather_body(b: Shared[Body], rows: Rows) -> Shared[Body] {
     match rows {
-        All(_) => share_column(c),
-        Listed(rs) => Column(name: clone(c.name), body: shared.new(gather(c.body, rs))),
+        All(_) => shared.share(b),
+        Listed(rs) => shared.new(gather(b, rs)),
     }
+}
+
+fn gather_column(c: Column, rows: Rows) -> Column {
+    Column(name: clone(c.name), body: gather_body(c.body, rows))
 }
 
 /// One column with only the frame's remaining rows.
@@ -100,46 +104,22 @@ fn gather_frame(f: Frame, rows: Rows) -> Frame {
     Frame(cols: take cols, live: shared.new(mask_all_valid(row_total(rows))))
 }
 
-/// A frame that can cross to another task, for a scan worker to return what it kept. Shares the
-/// columns.
-pub opaque type FrameBatch: shareable + cross {
-    cols: Option[Shared[PartLink[Column]]],
-    live: Shared[NullMask],
-}
-
-pub fn frame_batch(f: Frame) -> FrameBatch {
-    let mut cols: List[Column] = list.with_capacity(list.len(f.cols))
-    for c in f.cols {
-        list.push(mut cols, share_column(c))
-    }
-    FrameBatch(cols: links(take cols), live: shared.share(f.live))
-}
-
-fn batch_frame(b: FrameBatch) -> Frame {
-    let mut cols: List[Column] = list.new()
-    for link in parts(b.cols) {
-        list.push(mut cols, share_column(link.head))
-    }
-    Frame(cols: take cols, live: shared.share(b.live))
-}
-
 /// The remaining rows of every batch in order, as one frame. There must be at least one batch,
 /// and column names, order and types must agree. Different dictionaries merge into one.
-pub fn frame_concat(batches: List[FrameBatch]) -> Result[Frame, Fault] {
+pub fn frame_concat(batches: List[Frame]) -> Result[Frame, Fault] {
     settle(isolate(
         fn() -> Result[Frame, Fault] {
             if list.is_empty(batches) {
                 return Error(LengthMismatch(0, 1))
             }
-            let first = batch_frame(batches[0])
+            let first = view batches[0]
             let width = list.len(first.cols)
             let mut rows = 0u64
             let mut pieces: List[List[Shared[Body]]] = list.with_capacity(width)
             for _ in 0u64 .. width {
                 list.push(mut pieces, list.with_capacity(list.len(batches)))
             }
-            for b in batches {
-                let f = batch_frame(b)
+            for f in batches {
                 if list.len(f.cols) != width {
                     return Error(LengthMismatch(width, list.len(f.cols)))
                 }
@@ -152,8 +132,7 @@ pub fn frame_concat(batches: List[FrameBatch]) -> Result[Frame, Fault] {
                 rows += frame_rows(f)
                 let keep = live_rows(f)
                 for i in 0u64 .. width {
-                    let Column(body: take body, ..) = gather_column(f.cols[i], keep)
-                    list.push(mut pieces[i], take body)
+                    list.push(mut pieces[i], gather_body(f.cols[i].body, keep))
                 }
             }
             if rows > MAX_ROWS {

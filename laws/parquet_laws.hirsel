@@ -1582,7 +1582,7 @@ fn first_counts_merge_every_cutoff_tie_like_full_by_key(
         if !list.is_empty(keys) {
             let other = FirstCounts(
                 limit,
-                layout: Some(RunLayout(keys: None, distinct: None, sums: None, mins: None)),
+                layout: Some(shared.new(RunSchema(keys: [], distinct: None, sums: [], mins: []))),
                 rows: new_rows(),
             )
             let Error(DifferentLayout) = merge_first_counts(mut total, take other) else {
@@ -1593,7 +1593,7 @@ fn first_counts_merge_every_cutoff_tie_like_full_by_key(
             fail("merged different limits")
         }
     }
-    let layout = RunLayout(keys: None, distinct: None, sums: None, mins: None)
+    let layout = shared.new(RunSchema(keys: [], distinct: None, sums: [], mins: []))
     let mut full = FirstCounts(
         limit: 1,
         layout: Some(clone(layout)),

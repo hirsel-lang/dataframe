@@ -26,8 +26,9 @@ Seed an empty stream with an empty frame carrying the source schema. Failed merg
 inputs available for retry. A result keeps first-seen group order and the key columns precede
 the aggregates. Key names, aggregate names, source columns, aggregate kinds and types must
 agree across batches. Masks, encodings and dictionaries may differ. `frame_concat(batches)`
-appends visible rows in order for equal column names, order and types. A scan worker returns its
-frame as a `frame_batch(f)`, which crosses tasks without copying values.
+appends visible rows in order for equal column names, order and types. A scan worker can return
+its `Frame` directly. The receiving task owns the list of columns and their names. Column values
+and the live mask remain shared.
 
 ## Many groups
 

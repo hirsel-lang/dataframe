@@ -34,16 +34,18 @@ pub type FrequencyConfig: plain + cross {
     distinct: bool,
 }
 
-type RunField: shareable + cross {
+type RunField: key + shareable + cross {
     name: String,
     dtype: DType,
 }
 
-type RunLayout: shareable + cross {
-    keys: Option[Shared[PartLink[RunField]]],
+type RunLayout = Shared[RunSchema]
+
+type RunSchema: shareable + cross {
+    keys: List[RunField],
     distinct: Option[RunField],
-    sums: Option[Shared[PartLink[RunField]]],
-    mins: Option[Shared[PartLink[RunField]]],
+    sums: List[RunField],
+    mins: List[RunField],
 }
 
 type RowBlock: shareable + cross {
@@ -367,7 +369,7 @@ fn run_fields(
     names: List[String],
     role: FieldUse,
     mut fields: List[RowField],
-) -> Result[Option[Shared[PartLink[RunField]]], Fault] {
+) -> Result[List[RunField], Fault] {
     let mut out: List[RunField] = list.new()
     for name in names {
         let field = find_field(input, name)?
@@ -381,7 +383,7 @@ fn run_fields(
         list.push(mut out, RunField(name: clone(name), dtype))
         list.push(mut fields, take field)
     }
-    Ok(links(take out))
+    Ok(take out)
 }
 
 fn run_layout(
@@ -401,12 +403,13 @@ fn run_layout(
     }
     let totals = run_fields(input, sums, SumUse, mut fields.sums)?
     let least = run_fields(input, mins, MinUse, mut fields.cells)?
-    let layout = RunLayout(
+    let layout = shared
+        .new(RunSchema(
         keys: take key_fields,
         distinct: take suffix,
         sums: take totals,
         mins: take least,
-    )
+    ))
     Ok((take layout, take fields))
 }
 
@@ -1783,33 +1786,8 @@ pub fn feed_frequencies(
     feed_near(feed, layout, s, input, mut fields, row_total(rows))
 }
 
-fn same_run_fields(
-    left: Option[Shared[PartLink[RunField]]],
-    right: Option[Shared[PartLink[RunField]]],
-) -> bool {
-    let a = parts(left)
-    let b = parts(right)
-    if list.len(a) != list.len(b) {
-        return false
-    }
-    for i in 0u64 .. list.len(a) {
-        if a[i].head.name != b[i].head.name || a[i].head.dtype != b[i].head.dtype {
-            return false
-        }
-    }
-    true
-}
-
-fn same_layout(a: RunLayout, b: RunLayout) -> bool {
-    let same_distinct = match (a.distinct, b.distinct) {
-        (None, None) => true,
-        (Some(x), Some(y)) => x.name == y.name && x.dtype == y.dtype,
-        (None, Some(_)) | (Some(_), None) => false,
-    }
-    same_distinct
-        && same_run_fields(a.keys, b.keys)
-        && same_run_fields(a.sums, b.sums)
-        && same_run_fields(a.mins, b.mins)
+fn same_layout(a: RunLayout, b: RunLayout) -> bool noalloc {
+    a.distinct == b.distinct && a.keys == b.keys && a.sums == b.sums && a.mins == b.mins
 }
 
 fn read_text(dtype: DType, rows: RowSet, at: u64) -> parquet.Cell {
@@ -1868,7 +1846,7 @@ fn read_winner(s: Shape, layout: RunLayout, rows: RowSet, at: u64) -> Frequency 
             if rows.words[cell] | rows.words[cell + 1] == 0 {
                 Missing
             } else {
-                read_text(parts(layout.mins)[j].head.dtype, rows, cell)
+                read_text(layout.mins[j].dtype, rows, cell)
             },
         )
     }

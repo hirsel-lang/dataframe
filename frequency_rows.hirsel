@@ -60,8 +60,8 @@ type Shape {
 /// word counts the distinct values, if the layout has that field.
 fn row_shape(layout: RunLayout, pairs: bool) -> Shape {
     let mut dtypes: List[DType] = []
-    for field in parts(layout.keys) {
-        list.push(mut dtypes, field.head.dtype)
+    for field in layout.keys {
+        list.push(mut dtypes, field.dtype)
     }
     let counted = option.is_some(layout.distinct) && !pairs
     if let Some(field) = layout.distinct {
@@ -98,11 +98,11 @@ fn row_shape(layout: RunLayout, pairs: bool) -> Shape {
     }
     let head = at
     let marks = head + 1
-    let totals = parts(layout.sums)
+    let totals = view layout.sums
     at = marks + (list.len(totals) + SUM_MARKS - 1) / SUM_MARKS
     let mut sums: List[SumField] = []
     for field in totals {
-        let wide = field.head.dtype == I64
+        let wide = field.dtype == I64
         list.push(mut sums, SumField(at: at, wide: wide))
         at += if wide {
             2
@@ -111,7 +111,7 @@ fn row_shape(layout: RunLayout, pairs: bool) -> Shape {
         }
     }
     let mut mins: List[TextField] = []
-    for j in 0u64 .. list.len(parts(layout.mins)) {
+    for j in 0u64 .. list.len(layout.mins) {
         let field = TextField(at: at, source: list.len(keys) + j)
         list.push(mut mins, field)
         list.push(mut texts, field)

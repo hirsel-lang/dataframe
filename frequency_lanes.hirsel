@@ -154,7 +154,7 @@ fn rank_near(
     n: u64,
 ) -> Result[(), LaneFault] {
     if let Some(j) = overflowed_sum(s, rows.words, first, n) {
-        return Error(Sum(clone(parts(layout.sums)[j].head.name)))
+        return Error(Sum(clone(layout.sums[j].name)))
     }
     if r.k == 0 {
         return Ok(())

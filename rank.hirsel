@@ -653,7 +653,7 @@ pub fn first_parquet_counts(
     for field in fields {
         list.push(mut columns, field.column)
     }
-    let layout = RunLayout(keys: take projected, distinct: None, sums: None, mins: None)
+    let layout = shared.new(RunSchema(keys: take projected, distinct: None, sums: [], mins: []))
     let s = row_shape(layout, true)
     let mut best: List[CountIndex] = []
     let n = parquet.group_rows(g)
