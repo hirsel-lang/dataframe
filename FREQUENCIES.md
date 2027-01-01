@@ -24,15 +24,23 @@ counts the selected rows by key and their distinct non-null IDs. Use `None`
 to count rows alone or pass several column names for a composite key. The
 result is the same as feeding the selected frame with no sums or minima.
 
-One string or binary column can stay on the decoded page with up to two
-I64, U64 or Micros columns, in any position. The last field may be the
-distinct value. Workers check nulls and the entire key on each hash match.
-Each outgoing block owns its long strings. The lanes combine counts across
-blocks and local hash collisions. Other layouts use the frame feed.
+For sums or computed keys, call
+`feed_parquet_frequencies(feed, g, keys, distinct, sums, columns)`. Read the inputs
+of a computed key with `parquet_column(g, name)`. Each additional column needs a
+fresh name and one value per surviving row in scan order.
 
-For a computed key, use `parquet_column(g, name)` to read just its inputs.
-Pass the new columns to `feed_parquet_counts_with(feed, g, keys, distinct, columns)`.
-Each must have a fresh name and one value per surviving row in scan order.
+A single numeric key without sums uses a histogram when the dictionary fits
+in 1 MiB of counters and has at most as many entries as selected rows.
+Only observed values leave the page. A null count comes from the remaining
+selected rows. Dictionary IDs are local to the page and never reach a lane.
+
+For one or two numeric fields, including the distinct field, the worker
+combines adjacent equal tuples within each block of 1,024 selected rows.
+It adds up to 32 I32 or U32 sums over the same runs, skipping missing values.
+One string or binary key may accompany up to two numeric fields without sums.
+The worker checks the full tuple on a hash match and copies long strings into
+the outgoing block. Other layouts use the frame feed. All paths send the same
+typed values, so lanes can combine groups across encodings and row groups.
 
 - `summary.groups` counts all observed keys, including a null key.
   With no key columns, any nonempty input forms one group. An empty stream has zero groups.

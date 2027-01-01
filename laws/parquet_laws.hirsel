@@ -1635,16 +1635,16 @@ fn compare_computed_page(
     ]))
     let Error(
         Frame(DuplicateName("id")),
-    ) = feed_parquet_counts_with(feeds.0, g, keys, None, [take time]) else {
+    ) = feed_parquet_frequencies(feeds.0, g, keys, None, [], [take time]) else {
         fail("accepted a shadowing computed column")
     }
     let short = result.unwrap(col_i64("minute", [1], None))
     let Error(
         Frame(LengthMismatch(..)),
-    ) = feed_parquet_counts_with(feeds.0, g, keys, None, [take short]) else {
+    ) = feed_parquet_frequencies(feeds.0, g, keys, None, [], [take short]) else {
         fail("accepted an unaligned key")
     }
-    feed_parquet_counts_with(feeds.0, g, keys, None, [take minute])?
+    feed_parquet_frequencies(feeds.0, g, keys, None, [], [take minute])?
     feed_frequencies(feeds.1, reference, keys, None, [], [])
 }
 
@@ -1680,4 +1680,142 @@ fn computed_page_counts_match_selected_frames(_fixtures: Dir, scratch: Dir, task
     assert(actual.io.blocks > 0 && expected.io.blocks == 0)
     assert(actual.groups == expected.groups && expected.groups > 0)
     assert_same_counts(actual.top, expected.top)
+}
+
+fn numeric_page(
+    g: parquet.ColumnGroup,
+    test: (FrequencyFeed, String, bool),
+) -> Result[(), FrequencyError] {
+    assert(is_dict(g, 0) == (parquet.group_index(g) != 0))
+    if test.2 {
+        feed_parquet_frequencies(test.0, g, [clone(test.1)], Some("real"), ["value"], [])
+    } else {
+        feed_parquet_counts(test.0, g, [clone(test.1)], None)
+    }
+}
+
+@test
+fn numeric_pages_match_selected_rows_through_spill(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+    let mut w = result
+        .unwrap(parquet.writer(
+        [
+            parquet.Column(name: "id", kind: Int(64), nullable: true),
+            parquet.Column(name: "real", kind: Double, nullable: true),
+            parquet.Column(name: "value", kind: Int(32), nullable: true),
+            parquet.Column(name: "keep", kind: Int(32), nullable: false),
+        ],
+        Uncompressed,
+        2048,
+    ))
+    let mut rows: List[Row] = []
+    for group in 0u64 .. 3 {
+        for i in 0u64 .. 2048 {
+            let k = if group == 0 {
+                i
+            } else {
+                (i / 9 + group * 11) % 53
+            }
+            let mut row: Row = []
+            if k == 0 {
+                parquet.push_null(mut w)
+                list.push(mut row, Missing)
+            } else {
+                let id = match k {
+                    1 => int.I64_MIN,
+                    2 => int.I64_MAX,
+                    3 => signed_of(NULL_WORD ^ SIGN),
+                    _ => int.narrow(k + group),
+                }
+                parquet.push_i64(mut w, id)
+                list.push(mut row, Signed(id))
+            }
+            if i % 13 == 0 {
+                parquet.push_null(mut w)
+                list.push(mut row, Missing)
+            } else {
+                let x = dict_float(k % 17)
+                parquet.push_f64(mut w, x)
+                list.push(mut row, Real(x))
+            }
+            if k == 3 || i % 7 == 0 {
+                parquet.push_null(mut w)
+                list.push(mut row, Missing)
+            } else {
+                let value = if i % 2 == 0 {
+                    -2147483648i64
+                } else {
+                    2147483647i64
+                }
+                parquet.push_i64(mut w, value)
+                list.push(mut row, Signed(value))
+            }
+            if k % 17 == 9 || i % 19 == 0 {
+                parquet.push_i64(mut w, 0)
+            } else {
+                parquet.push_i64(mut w, 1)
+                list.push(mut rows, take row)
+            }
+        }
+    }
+    let raw = parquet.finish(take w)
+    let l = parquet.limits()
+    let file = result.unwrap(parquet.open(raw, l))
+    let query = parquet.Query(columns: None, groups: None, filter: Some(Eq("keep", Signed(1))))
+    let plan = result.unwrap(parquet.plan(file, query))
+    for (
+        name,
+        col,
+        pairs,
+    ) in [("id", 0u64, false), ("real", 1u64, false), ("id", 0u64, true), ("value", 2u64, false)] {
+        let table = frequency_input(tasks, scratch, 32768, 1, pairs)
+        let checked = result
+            .unwrap(parquet.fold_column_groups(
+            file,
+            plan,
+            raw,
+            [],
+            l,
+            (frequency_feed(table), clone(name), pairs),
+            numeric_page,
+        ))
+        for take answer in take checked {
+            result.unwrap(take answer)
+        }
+        let got = result.unwrap(finish_frequencies(take table, list.len(rows), ByKey))
+        if col == 0 {
+            assert(got.io.blocks > 0)
+        }
+        let sort: List[(u64, bool, bool)] = [(col, false, false)]
+        let mut ids: List[u64] = []
+        for i in 0u64 .. list.len(rows) {
+            list.push(mut ids, i)
+        }
+        list.sort_stable(
+            mut ids,
+            scoped fn(a: u64, b: u64) -> Order {
+                rank_compare(rows[a], rows[b], sort)
+            },
+        )
+        let mut at = 0u64
+        let mut index = 0u64
+        while at < list.len(ids) {
+            let key = clone(rows[ids[at]][col])
+            let item = view got.top[index]
+            assert(cell_order(key, item.key[0]) == Equal)
+            index += 1
+            let mut group: List[Row] = []
+            let mut values: List[parquet.Cell] = []
+            while at < list.len(ids) && cell_order(rows[ids[at]][col], key) == Equal {
+                list.push(mut group, clone(rows[ids[at]]))
+                list.push(mut values, clone(rows[ids[at]][2]))
+                at += 1
+            }
+            assert(!list.is_empty(group) && item.rows == list.len(group))
+            if pairs {
+                assert(same_cell(Signed(int.narrow(item.distinct)), ref_unique(group, 1)))
+                assert(same_cell(item.sums[0], option.unwrap(expected_agg(4, values))))
+            }
+        }
+        assert(index == list.len(got.top) && got.groups == index)
+    }
 }
