@@ -83,6 +83,23 @@ fn missing(row: Row, name: String) -> bool {
     false
 }
 
+fn in_set(cell: parquet.Cell, set: parquet.KeySet) -> bool {
+    for i in 0u64 .. list.len(set.words) * 64 {
+        if (set.words[i / 64] >> (i % 64)) % 2 == 1 {
+            let key = int.checked_add(set.low, int.narrow(i))
+            let matches = match cell {
+                Signed(x) => key == Some(x),
+                Unsigned(x) => option.is_some(key) && key == int.try_narrow(x),
+                Missing | Flag(_) | Real(_) | Chars(_) | Octets(_) => false,
+            }
+            if matches {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn accepts(p: parquet.Pred, row: Row) -> bool {
     match p {
         Eq(name, x) => against(row, name, x) == Some(Equal),
@@ -107,6 +124,14 @@ fn accepts(p: parquet.Pred, row: Row) -> bool {
                         return found
                     }
                     return !found
+                }
+            }
+            false
+        },
+        In(name, set) => {
+            for c in 0u64 .. 4 {
+                if column_name(c) == name {
+                    return in_set(row[c], set)
                 }
             }
             false
@@ -887,6 +912,7 @@ fn typed_columns() -> List[parquet.Column] {
         ("text", Text),
         ("blob", Blob),
         ("micros", Micros),
+        ("f16", Float16),
     ]
     let mut cols: List[parquet.Column] = list.new()
     for (name, kind) in kinds {
@@ -912,6 +938,7 @@ fn typed_cell(c: u64, k: u64) -> parquet.Cell {
         9 => Real(0.5 - float.from_int(big)),
         10 => Real(0.1 * float.from_int(big)),
         11 => Chars("é\(k)"),
+        14 => Real(0.25 * float.from_int(k % 2048) - 256.0),
         _ => {
             let raw: Bytes = [255, int.narrow(k % 256), 0, int.narrow(k / 256)]
             Octets(take raw)
@@ -1038,6 +1065,8 @@ fn every_parquet_type_survives(_fixtures: Dir, scratch: Dir) -> Result[(), Strin
                     Unsigned(x) => parquet.push_u64(mut w, x),
                     Real(x) => if c == 9 {
                         parquet.push_f32(mut w, float.narrow(x))
+                    } else if c == 14 {
+                        parquet.push_f16(mut w, float.narrow64_to16(x))
                     } else {
                         parquet.push_f64(mut w, x)
                     },
