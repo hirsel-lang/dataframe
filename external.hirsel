@@ -805,15 +805,17 @@ fn page_keys(
     Ok((take projected, take columns))
 }
 
-fn number_bits(t: DType, low: u32, high: u64) -> u64 noalloc {
-    match t {
-        I32 => word_i32(int.truncate(low)) ^ SIGN,
-        U32 => word_u32(low) ^ SIGN,
-        I64 | Micros => high ^ SIGN,
-        U64 => high,
-        F32 => float_key(word_f32(float.from_bits32(low))),
-        F64 => float_key(word_f64(float.from_bits64(high))),
-        Bool | Text | Bytes => fail("expected fixed-width number"),
+fn ordered_bits(t: DType, bits: u64) -> u64 noalloc {
+    if t == I32 {
+        word_i32(int.truncate(bits)) ^ SIGN
+    } else if t == U64 {
+        bits
+    } else if t == F32 {
+        float_key(word_f32(float.from_bits32(int.truncate(bits))))
+    } else if t == F64 {
+        float_key(word_f64(float.from_bits64(bits)))
+    } else {
+        bits ^ SIGN
     }
 }
 
@@ -831,6 +833,8 @@ fn count_dictionary(
     }
     let low = parquet.col_dict_u32(g, c)
     let high = parquet.col_dict_u64(g, c)
+    let data = parquet.col_raw_bytes(g, c)
+    let offsets = parquet.col_var_offsets(g, c)
     let t = s.keys[0].dtype
     let mut missing = n
     let mut out = open_block(s, list.len(counts) + 1)
@@ -840,19 +844,36 @@ fn count_dictionary(
             continue
         }
         missing -= count
-        let word = if list.is_empty(low) {
-            number_bits(t, 0, high[i])
+        if s.hashed {
+            let at = list.len(out.words)
+            let (first, second) = placed_text(data, offsets[i] + 4, offsets[i + 1])
+            list.push(mut out.words, mix_pair(text_hash(first, second, data), 0))
+            list.push(mut out.words, first)
+            list.push(mut out.words, second)
+            if text_length(first) > TEXT_INLINE {
+                own_text(s, mut out, at, data)
+            }
         } else {
-            number_bits(t, low[i], 0)
+            let bits = if list.is_empty(low) {
+                high[i]
+            } else {
+                word_u32(low[i])
+            }
+            list.push(mut out.words, ordered_bits(t, bits))
         }
-        list.push(mut out.words, word)
         list.push(mut out.words, count)
-        if list.len(out.words) * 8 >= SEND_BYTES {
+        if list.len(out.words) * 8 + list.len(out.chars) >= SEND_BYTES {
             send_block(feed, layout, s, replace(mut out, open_block(s, list.len(counts) - i)))?
         }
     }
     if missing > 0 {
-        list.push(mut out.words, NULL_WORD)
+        if s.hashed {
+            list.push(mut out.words, mix_pair(text_hash(0, 1, data), 0))
+            list.push(mut out.words, 0)
+            list.push(mut out.words, 1)
+        } else {
+            list.push(mut out.words, NULL_WORD)
+        }
         list.push(mut out.words, missing | (1u64 << COUNT_BITS))
     }
     send_block(feed, layout, s, take out)
@@ -881,26 +902,31 @@ fn page_words(
         } else {
             int.widen(picks[lo + i])
         }
-        if list.is_empty(ids) {
+        let bits = if list.is_empty(ids) {
             if !list.is_empty(valid) && valid[row] == 0 {
                 marks[i] |= bit
                 words[i] = NULL_WORD
-            } else if narrow {
-                words[i] = number_bits(t, list.word_le(raw, row * 4), 0)
+                continue
+            }
+            if narrow {
+                word_u32(list.word_le(raw, row * 4))
             } else {
-                words[i] = number_bits(t, 0, list.word_le(raw, row * 8))
+                list.word_le(raw, row * 8)
             }
         } else {
             let id = ids[row]
             if id == NONE {
                 marks[i] |= bit
                 words[i] = NULL_WORD
-            } else if narrow {
-                words[i] = number_bits(t, low[int.widen(id)], 0)
+                continue
+            }
+            if narrow {
+                word_u32(low[int.widen(id)])
             } else {
-                words[i] = number_bits(t, 0, high[int.widen(id)])
+                high[int.widen(id)]
             }
         }
+        words[i] = ordered_bits(t, bits)
     }
 }
 
@@ -1135,8 +1161,8 @@ pub fn feed_parquet_frequencies(
         return send_block(feed, layout, s, new_rows())
     }
     let numeric = c == list.len(fields)
-    if numeric
-        && s.width == 2
+    if list.len(s.keys) == 1
+        && list.is_empty(measures)
         && is_dict(g, columns[0])
         && parquet.col_dict_entry_count(g, columns[0]) <= order.min(n, SEND_BYTES / 8) {
         return count_dictionary(feed, g, columns[0], layout, s, n)

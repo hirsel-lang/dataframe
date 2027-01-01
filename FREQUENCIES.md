@@ -29,7 +29,7 @@ For sums or computed keys, call
 of a computed key with `parquet_column(g, name)`. Each additional column needs a
 fresh name and one value per surviving row in scan order.
 
-A single numeric key without sums uses a histogram when the dictionary fits
+A single numeric, text or binary key without sums uses a histogram when the dictionary fits
 in 1 MiB of counters and has at most as many entries as selected rows.
 Only observed values leave the page. A null count comes from the remaining
 selected rows. Dictionary IDs are local to the page and never reach a lane.
