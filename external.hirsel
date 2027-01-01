@@ -12,17 +12,16 @@ pub type Frequency {
 pub type Frequencies {
     groups: u64,
     top: List[Frequency],
-    io: spill.Stats,
+    io: FrequencyIo,
 }
 
-pub type FrequencyError = Frame(Fault) | Sort(spill.Fault) | DifferentLayout | NoDistinctColumn
+pub type FrequencyError = Frame(Fault) | Spill(spill.Fault) | DifferentLayout | NoDistinctColumn
 
 /// The lanes share memory_bytes and scratch_bytes. A table with distinct set
 /// accepts only batches with a distinct column, and one without it refuses them.
 pub type FrequencyConfig: plain + cross {
     memory_bytes: u64,
     scratch_bytes: u64,
-    fan_in: u64,
     lanes: u64,
     distinct: bool,
 }
@@ -64,15 +63,14 @@ pub fn frequencies(
     scratch: Dir,
     config: FrequencyConfig,
 ) -> Result[FrequencyTable, FrequencyError] {
-    let FrequencyConfig(memory_bytes, scratch_bytes, fan_in, lanes, distinct) = config
+    let FrequencyConfig(memory_bytes, scratch_bytes, lanes, distinct) = config
     if lanes == 0 || lanes > PARTITIONS {
-        return Error(Sort(InvalidConfig))
+        return Error(Spill(InvalidConfig))
     }
-    let share = scoped fn(quarters: u64) -> spill.Config {
-        spill.Config(
+    let share = scoped fn(quarters: u64) -> LaneBudget {
+        LaneBudget(
             memory_bytes: memory_bytes / 4 * quarters / lanes,
             scratch_bytes: scratch_bytes / 4 * quarters / lanes,
-            fan_in: fan_in,
         )
     }
     if !distinct {
@@ -83,7 +81,7 @@ pub fn frequencies(
     let owners = start_lanes(tasks, scratch, share(1), lanes)?
     for feed in intake.feeds {
         for owner in owners.feeds {
-            conn.send(feed, Route(conn.client(owner))) ?=> |_| Sort(Poisoned)
+            conn.send(feed, Route(conn.client(owner))) ?=> |_| Spill(Poisoned)
         }
     }
     Ok(FrequencyTable(layout: None, distinct, intake: Some(take intake), owners: Some(take owners)))
@@ -340,7 +338,7 @@ fn open_near(s: Shape) -> NearGroups {
     // Wide rows take more, so that one block always fits.
     let memory = order.max(NEAR_BYTES, NEAR_TRIAL * (s.width * 8 + 32))
     NearGroups(
-        table: result.unwrap(open_groups(s, memory, 0, 0, PARTITIONS)),
+        table: result.unwrap(open_groups(s, memory, 0, partition_range(0, PARTITIONS))),
         places: take places,
         seen: 0,
         skip: 0,
@@ -443,7 +441,7 @@ fn find_near_texts(
     for i in 0u64 .. n {
         let row = first + i * s.width
         let hash = t.hashes[i]
-        let (start, _) = int.mul_wide(int.wrapping_sub(hash, t.base), t.scale)
+        let (start, _) = int.mul_wide(int.wrapping_sub(hash, t.range.base), t.scale)
         let mut at = start
         let mut place = next
         while true {
@@ -506,7 +504,7 @@ fn near_rows(
             find_groups(
                 mut near.table.index,
                 mut near.table.rows.words,
-                near.table.base,
+                near.table.range.base,
                 near.table.scale,
                 out.words,
                 first,
@@ -655,7 +653,7 @@ pub fn push_frequencies(
         table.layout = Some(clone(batch.layout))
     }
     let Some(lanes) = view table.intake else {
-        return Error(Sort(Poisoned))
+        return Error(Spill(Poisoned))
     }
     if feed_all(
         lanes,
@@ -667,7 +665,7 @@ pub fn push_frequencies(
     }
     let lanes = option.unwrap(replace(mut table.intake, None))
     let _ = join_lanes(take lanes)?
-    Error(Sort(Poisoned))
+    Error(Spill(Poisoned))
 }
 
 fn read_key(s: Shape, f: u64, rows: RowSet, at: u64) -> parquet.Cell {
@@ -728,26 +726,6 @@ fn read_winner(s: Shape, rows: RowSet, at: u64) -> Frequency {
     )
 }
 
-fn no_io() -> spill.Stats {
-    spill.Stats(
-        rows: 0,
-        groups: 0,
-        runs: 0,
-        passes: 0,
-        bytes_read: 0,
-        bytes_written: 0,
-        peak_scratch_bytes: 0,
-    )
-}
-
-fn add_io(mut a: spill.Stats, b: spill.Stats) {
-    a.runs += b.runs
-    a.passes = order.max(a.passes, b.passes)
-    a.bytes_read += b.bytes_read
-    a.bytes_written += b.bytes_written
-    a.peak_scratch_bytes += b.peak_scratch_bytes
-}
-
 /// k=0 computes exact cardinality without retaining rows.
 pub fn finish_frequencies(
     take input: FrequencyTable,
@@ -764,7 +742,7 @@ pub fn finish_frequencies(
         return Error(NoDistinctColumn)
     }
     let Some(take intake) = take intake else {
-        return Error(Sort(Poisoned))
+        return Error(Spill(Poisoned))
     }
     let finish = scoped fn() -> Delivery {
         Finish(k, by)

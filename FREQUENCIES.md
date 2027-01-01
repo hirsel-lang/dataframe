@@ -7,7 +7,7 @@ returns the number of events and total width in each region.
 
 ```hirsel
 let config = dataframe.FrequencyConfig(
-    memory_bytes: 268435456, scratch_bytes: 1073741824, fan_in: 16, lanes: 4, distinct: true,
+    memory_bytes: 268435456, scratch_bytes: 1073741824, lanes: 4, distinct: true,
 )
 let mut t = result.unwrap(dataframe.frequencies(tasks, scratch, config))
 for part in frames {
@@ -62,11 +62,18 @@ reserve their memory when the table opens.
 ## Memory and I/O
 
 Each lane holds its groups as the same rows, with a hash index that grows
-as groups arrive. If they fit, nothing is sorted and no scratch is used. A lane
-that fills writes its groups as a sorted run and starts again, then merges the runs in a
-[spill sorter](https://github.com/hirsel-lang/collections/tree/main/spill). Three
-quarters of a lane's memory is for its groups and a quarter for the sorter. Half of the
-first part is for strings past 12 bytes, if a key is a string. The lanes divide `memory_bytes` and `scratch_bytes` evenly. Each
+as groups arrive. If they fit, no scratch is used. A lane that fills splits its range
+of hashes into at most 64 smaller ones, appends its rows to a block per range and starts
+again. When the input ends, each range returns to the same table alone, and one that
+still does not fit splits again. Nothing is sorted. Rows keep their form in a block, so
+reading one back costs a copy. A table that fills before it combines half its rows sends
+the next rows, eight times its size, straight to the blocks.
+
+Blocks of all ranges share one unlinked
+[block file](https://github.com/hirsel-lang/collections/tree/main/spill#partition-without-sorting)
+per split. An eighth of a lane's memory, up to 64 MiB, is for blocks under way and the
+rest for its groups. Half of each is for strings past 12 bytes, if a key is a string.
+The lanes divide `memory_bytes` and `scratch_bytes` evenly. Each
 also reserves 32 MiB for messages, outgoing pairs and its winners. The budgets exclude
 the input batches, their grouping scratch and the returned winners. Bound the number of
 in-flight batches as well as their size.
@@ -78,14 +85,15 @@ counted once per group. A full table is added to the batch and starts again, so 
 removes the repeats of clustered keys and never drops a row. If 4,096 rows combine by
 less than one in eight, the next 65,536 pass through as they are. `summary.io.rows` counts records entering the
 first lanes after this reduction. `summary.io.groups` counts distinct tuples including
-the distinct metric when present. Byte and run counters add up both stages and exclude
-filesystem metadata and device write amplification.
+the distinct metric when present. `blocks` and the byte counters add up both stages and
+exclude filesystem metadata and device write amplification. `splits` is the most times
+one row was split off.
 
 ## Tests and measurement
 
 The [differential laws](laws/external_laws.hirsel) use the ordinary resident group-by
 and stable sort as a second implementation. They also verify sums from row arithmetic,
-sparse dictionary lookups, nulls, overflow, failed lanes and multiple merge passes.
+sparse dictionary lookups, nulls, overflow, failed lanes and repeated splits.
 The [DuckDB grouped-distinct tests](https://github.com/duckdb/duckdb/blob/d1dc88f950d456d72493df452dabdcd13aa413dd/test/sql/aggregate/distinct/grouped/partitioned_case.test_slow)
 motivate repeating values across partitions. Keep repeated values, sparse selections
 and almost-unique pairs in the same experiment.
@@ -120,4 +128,4 @@ writing rows, `push` any wait for a full lane, and `finish` the remaining groupi
 merging and selection. `visible`, `records` and `tuples` show the input, lane and
 distinct tuple counts.
 Formatting and output comparison follow the timer. Repeat with a larger workspace
-and compare the final output as well as the run counters.
+and compare the final output as well as the spill counters.

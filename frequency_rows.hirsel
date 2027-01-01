@@ -344,16 +344,28 @@ const FAR_WORDS: u64 = 65536
 
 const SLOT_PLACE: u64 = (1 << 40) - 1
 
+/// The hashes of `parts` steps of 1 << `shift` from `base`.
+type HashRange: plain {
+    base: u64,
+    parts: u64,
+    shift: u64,
+}
+
+fn partition_range(first: u64, stop: u64) -> HashRange noalloc {
+    let shift = 64 - PARTITION_BITS
+    HashRange(base: first << shift, parts: stop - first, shift: shift)
+}
+
 /// Groups in the order they arrived, and a hash index of them. A slot is 0 or
 /// the low 24 hash bits above one more than where the group starts. Slots follow
-/// the top hash bits, so the rows of one partition touch one part of the index.
+/// the hash within the table's range, so the rows of one partition touch one part of
+/// the index.
 type GroupTable {
     rows: RowSet,
     index: List[u64],
     groups: u64,
-    base: u64,
+    range: HashRange,
     scale: u64,
-    partitions: u64,
     max_groups: u64,
     max_slots: u64,
     max_chars: u64,
@@ -361,8 +373,8 @@ type GroupTable {
     places: List[u64],
 }
 
-fn slot_scale(slots: u64, partitions: u64) -> u64 noalloc {
-    slots * PARTITIONS / partitions
+fn slot_scale(slots: u64, r: HashRange) -> u64 noalloc {
+    (slots << (64 - r.shift)) / r.parts
 }
 
 /// Half of a table's memory is for long strings, if a key is a string.
@@ -379,8 +391,7 @@ fn open_groups(
     s: Shape,
     memory: u64,
     max_chars: u64,
-    first: u64,
-    partitions: u64,
+    range: HashRange,
 ) -> Result[GroupTable, spill.Fault] {
     let room = memory - max_chars
     let mut max_slots = 16u64
@@ -409,9 +420,8 @@ fn open_groups(
         rows: take rows,
         index: take index,
         groups: 0,
-        base: first << (64 - PARTITION_BITS),
-        scale: slot_scale(n, partitions),
-        partitions: partitions,
+        range: range,
+        scale: slot_scale(n, range),
         max_groups: max_groups,
         max_slots: max_slots,
         max_chars: max_chars,
@@ -426,6 +436,22 @@ fn clear_groups(mut t: GroupTable) {
     list.clear(mut t.index)
     list.fill(mut t.index, n, 0u64)
     t.groups = 0
+}
+
+/// Empties the table for at most `rows` rows with hashes in `range`.
+fn move_groups(mut t: GroupTable, range: HashRange, rows: u64) -> Result[(), spill.Fault] {
+    let mut n = 16u64
+    while n < t.max_slots && n < rows * 2 {
+        n *= 2
+    }
+    clear_rows(mut t.rows)
+    list.clear(mut t.index)
+    list.try_reserve(mut t.index, n) ?=> |c| Allocation(c)
+    list.fill(mut t.index, n, 0u64)
+    t.groups = 0
+    t.range = range
+    t.scale = slot_scale(n, range)
+    Ok(())
 }
 
 fn mix_column(words: List[u64], at: u64, width: u64, n: u64, mut hashes: List[u64]) noalloc {
@@ -503,14 +529,14 @@ fn grow_groups(s: Shape, mut t: GroupTable) -> Result[(), spill.Fault] {
     list.try_reserve(mut wider, n) ?=> |c| Allocation(c)
     list.fill(mut wider, n, 0u64)
     t.index = take wider
-    t.scale = slot_scale(n, t.partitions)
+    t.scale = slot_scale(n, t.range)
     let mut g = 0u64
     while g < t.groups {
         let count = order.min(PROBE, t.groups - g)
         let at = g * s.width
         hash_rows(s, t.rows.words, at, count, mut t.hashes)
-        prefetch_slots(t.index, t.base, t.scale, t.hashes, count)
-        place_groups(mut t.index, t.base, t.scale, t.hashes, count, at, s.width)
+        prefetch_slots(t.index, t.range.base, t.scale, t.hashes, count)
+        place_groups(mut t.index, t.range.base, t.scale, t.hashes, count, at, s.width)
         g += count
     }
     Ok(())
@@ -599,7 +625,7 @@ fn find_text_groups(
     for i in 0u64 .. n {
         let row = first + i * s.width
         let hash = t.hashes[i]
-        let (start, _) = int.mul_wide(int.wrapping_sub(hash, t.base), t.scale)
+        let (start, _) = int.mul_wide(int.wrapping_sub(hash, t.range.base), t.scale)
         let mut at = start
         let mut place = next
         while true {
@@ -750,8 +776,8 @@ fn seek_rows(
     }
     hash_rows(s, input, first, n, mut t.hashes)
     if list.len(t.rows.words) > FAR_WORDS {
-        prefetch_slots(t.index, t.base, t.scale, t.hashes, n)
-        prefetch_groups(t.index, t.rows.words, t.base, t.scale, t.hashes, n)
+        prefetch_slots(t.index, t.range.base, t.scale, t.hashes, n)
+        prefetch_groups(t.index, t.rows.words, t.range.base, t.scale, t.hashes, n)
     }
     let end = list.len(t.rows.words)
     list.fill(mut t.rows.words, n * s.width, 0u64)
@@ -789,7 +815,7 @@ fn reduce_rows(
             find_groups(
                 mut t.index,
                 mut t.rows.words,
-                t.base,
+                t.range.base,
                 t.scale,
                 input.words,
                 first,
@@ -868,60 +894,4 @@ fn partition_rows(s: Shape, take set: RowSet) -> RunRows {
     }
     let RowSet(words: _, chars: take chars) = take set
     RunRows(set: RowSet(words: take words, chars: take chars), bounds: take bounds)
-}
-
-// A spilled key is its words without the places of long strings, its null
-// marks, then the long strings. Equal keys are equal bytes.
-fn push_spilled(
-    s: Shape,
-    mut sorter: spill.Sorter,
-    set: RowSet,
-    at: u64,
-    mut key: Bytes,
-    mut value: Bytes,
-) -> Result[(), spill.Fault] {
-    list.clear(mut key)
-    list.clear(mut value)
-    for i in 0u64 .. s.head {
-        list.put_word_le(mut key, set.words[at + i])
-    }
-    list.put_word_le(mut key, int.truncate::[u64, u16](set.words[at + s.head] >> COUNT_BITS))
-    for f in s.keys {
-        if f.text {
-            let n = text_length(set.words[at + f.at])
-            if n > TEXT_INLINE {
-                let start = set.words[at + f.at + 1]
-                list.set_word_le(mut key, (f.at + 1) * 8, 0u64)
-                list.append(mut key, list.slice(set.chars, start, start + n))
-            }
-        }
-    }
-    list.put_word_le(mut value, set.words[at + s.head] & COUNT_MASK)
-    for i in s.head + 1 .. s.width {
-        list.put_word_le(mut value, set.words[at + i])
-    }
-    spill.push(mut sorter, key, value)
-}
-
-fn read_spilled(s: Shape, mut out: RowSet, key: Bytes, value: Bytes) {
-    clear_rows(mut out)
-    for i in 0u64 .. s.head {
-        list.push(mut out.words, list.word_le::[u64](key, i * 8))
-    }
-    let marks: u64 = int.widen(list.word_le::[u16](key, s.head * 8))
-    for i in 0u64 .. s.width - s.head {
-        list.push(mut out.words, list.word_le::[u64](value, i * 8))
-    }
-    out.words[s.head] = out.words[s.head] | marks << COUNT_BITS
-    let mut at = s.head * 8 + 2
-    for f in s.keys {
-        if f.text {
-            let n = text_length(out.words[f.at])
-            if n > TEXT_INLINE {
-                out.words[f.at + 1] = list.len(out.chars)
-                list.append(mut out.chars, list.slice(key, at, at + n))
-                at += n
-            }
-        }
-    }
 }

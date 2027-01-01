@@ -12,12 +12,10 @@ fn frequency_once(
     let config = dataframe.FrequencyConfig(
         memory_bytes: budget,
         scratch_bytes: 64u64 << 30,
-        fan_in: 16,
         lanes: lanes,
         distinct: option.is_some(distinct),
     )
-    let mut groups = dataframe.frequencies(tasks, root, config)
-        ?=> |_| "workspace refused"
+    let mut groups = dataframe.frequencies(tasks, root, config) ?=> |_| "workspace refused"
     let mut prepare = 0u64
     let mut push = 0u64
     for batch in parts {
@@ -142,7 +140,7 @@ pub fn frequency_bench(
         if repeats > 0 {
             let io = result.io
             stdout.write(
-                out, "query \(ns) runs \(io.runs) passes \(io.passes) write \(io.bytes_written) read \(io.bytes_read) peak \(io.peak_scratch_bytes) prepare \(prepare) push \(push) finish \(finish) visible \(visible) records \(io.rows) tuples \(io.groups) digest \(digest)\n",
+                out, "query \(ns) blocks \(io.blocks) splits \(io.splits) write \(io.bytes_written) read \(io.bytes_read) peak \(io.peak_scratch_bytes) prepare \(prepare) push \(push) finish \(finish) visible \(visible) records \(io.rows) tuples \(io.groups) digest \(digest)\n",
             )
                 ?=> |_| "write"
         }

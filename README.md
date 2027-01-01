@@ -2,7 +2,7 @@
 
 `hirsel.ai/dataframe@1` filters, joins, groups and sorts typed columns. A frame fits in memory.
 For a larger dataset, stream batches through the same column operations, merge partial results
-or spill sorted runs to a scratch directory on the same host. The library reads and writes
+or spill to a scratch directory on the same host. The library reads and writes
 Parquet through [hirsel.ai/parquet@3](https://github.com/hirsel-lang/parquet).
 
 ```hirsel

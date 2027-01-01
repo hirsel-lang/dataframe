@@ -1,0 +1,319 @@
+/// What the lanes of a table read and wrote. `rows` entered the first lanes and
+/// made `groups` tuples of them. `splits` is the most times one row was split off.
+pub type FrequencyIo: plain + cross {
+    rows: u64,
+    groups: u64,
+    blocks: u64,
+    splits: u64,
+    bytes_read: u64,
+    bytes_written: u64,
+    peak_scratch_bytes: u64,
+}
+
+fn no_io() -> FrequencyIo noalloc {
+    FrequencyIo(
+        rows: 0,
+        groups: 0,
+        blocks: 0,
+        splits: 0,
+        bytes_read: 0,
+        bytes_written: 0,
+        peak_scratch_bytes: 0,
+    )
+}
+
+fn add_io(mut a: FrequencyIo, b: FrequencyIo) noalloc {
+    a.blocks += b.blocks
+    a.splits = order.max(a.splits, b.splits)
+    a.bytes_read += b.bytes_read
+    a.bytes_written += b.bytes_written
+    a.peak_scratch_bytes += b.peak_scratch_bytes
+}
+
+const MAX_WAYS: u64 = 64
+
+const MIN_WAYS: u64 = 4
+
+// Ranges split further only while the top half of a hash tells them apart.
+const MIN_RANGE_SHIFT: u64 = 32
+
+/// The shape of a block under way: up to `most` rows, then from `text_at` up to
+/// `texts` bytes of their long strings.
+type BlockShape: plain {
+    ways: u64,
+    size: u64,
+    most: u64,
+    text_at: u64,
+    texts: u64,
+}
+
+/// The memory for blocks under way, out of all the memory of a lane.
+fn block_share(memory: u64) -> u64 noalloc {
+    order.min(memory / 8, MAX_WAYS << 20)
+}
+
+fn block_shape(s: Shape, share: u64) -> Result[BlockShape, spill.Fault] noalloc {
+    let ways = order.clamp(share >> 16, MIN_WAYS, MAX_WAYS)
+    let size = share / ways
+    let texts = text_share(s, size)
+    let most = (size - texts) / (s.width * 8)
+    if most == 0 {
+        return Error(InvalidConfig)
+    }
+    Ok(BlockShape(ways: ways, size: size, most: most, text_at: size - texts, texts: texts))
+}
+
+/// A block in a file: rows with places in the strings that follow them.
+type Extent: plain {
+    at: u64,
+    rows: u64,
+    chars: u64,
+}
+
+/// Rows a lane had no room for, in no order, apart by range of their hash.
+/// Part p has `rows[p]` rows and `chars[p]` bytes under way.
+type Split {
+    file: spill.BlockFile,
+    base: u64,
+    shift: u64,
+    rows: List[u64],
+    chars: List[u64],
+    extents: List[List[Extent]],
+}
+
+fn open_split(
+    scratch: Dir,
+    scratch_bytes: u64,
+    r: HashRange,
+    ways: u64,
+) -> Result[Split, spill.Fault] {
+    let mut count = r.parts
+    let mut shift = r.shift
+    while count > ways {
+        count = (count + 1) / 2
+        shift += 1
+    }
+    while count * 2 <= ways {
+        count *= 2
+        shift -= 1
+    }
+    if shift < MIN_RANGE_SHIFT {
+        return Error(RecordLimit(0))
+    }
+    let mut extents: List[List[Extent]] = []
+    for _ in 0u64 .. count {
+        list.push(mut extents, [])
+    }
+    Ok(Split(
+        file: spill.open_blocks(scratch, scratch_bytes)?,
+        base: r.base,
+        shift: shift,
+        rows: list.filled(count, 0u64),
+        chars: list.filled(count, 0u64),
+        extents: take extents,
+    ))
+}
+
+fn part_range(p: Split, part: u64) -> HashRange noalloc {
+    HashRange(base: p.base + (part << p.shift), parts: 1, shift: p.shift)
+}
+
+fn flush_part(
+    s: Shape,
+    b: BlockShape,
+    pending: Bytes,
+    mut p: Split,
+    part: u64,
+) -> Result[(), spill.Fault] {
+    let rows = p.rows[part]
+    if rows == 0 {
+        return Ok(())
+    }
+    let chars = p.chars[part]
+    let from = part * b.size
+    let text = from + b.text_at
+    let at = spill.append_block(mut p.file, list.slice(pending, from, from + rows * s.width * 8))?
+    if chars > 0 {
+        let _ = spill.append_block(mut p.file, list.slice(pending, text, text + chars))?
+    }
+    list.push(mut p.extents[part], Extent(at: at, rows: rows, chars: chars))
+    p.rows[part] = 0
+    p.chars[part] = 0
+    Ok(())
+}
+
+/// Puts rows `from .. n` after word `first` in the blocks of their parts. Returns
+/// the first row whose block is full.
+fn scatter_parts(
+    words: List[u64],
+    first: u64,
+    from: u64,
+    n: u64,
+    width: u64,
+    hashes: List[u64],
+    base: u64,
+    shift: u64,
+    size: u64,
+    most: u64,
+    mut rows: List[u64],
+    mut pending: Bytes,
+) -> u64 noalloc {
+    for i in from .. n {
+        let part = int.wrapping_sub(hashes[i], base) >> shift
+        let k = rows[part]
+        if k == most {
+            return i
+        }
+        rows[part] = k + 1
+        let to = part * size + k * width * 8
+        let row = first + i * width
+        list.set_word_le(mut pending, to, words[row])
+        if width > 1 {
+            list.set_word_le(mut pending, to + 8, words[row + 1])
+        }
+        if width > 2 {
+            for j in 2u64 .. width {
+                list.set_word_le(mut pending, to + j * 8, words[row + j])
+            }
+        }
+    }
+    n
+}
+
+/// A row whose strings are longer than a block has room for.
+fn split_alone(
+    s: Shape,
+    mut p: Split,
+    part: u64,
+    input: RowSet,
+    row: u64,
+) -> Result[(), spill.Fault] {
+    let mut alone = new_rows()
+    append_row(s, mut alone, input, row)
+    let mut raw: Bytes = []
+    for word in alone.words {
+        list.put_word_le(mut raw, word)
+    }
+    list.append(mut raw, alone.chars)
+    let at = spill.append_block(mut p.file, raw)?
+    list.push(mut p.extents[part], Extent(at: at, rows: 1, chars: list.len(alone.chars)))
+    Ok(())
+}
+
+/// `scatter_parts` for rows with long strings.
+fn split_texts(
+    s: Shape,
+    b: BlockShape,
+    hashes: List[u64],
+    mut pending: Bytes,
+    mut p: Split,
+    input: RowSet,
+    first: u64,
+    n: u64,
+) -> Result[(), spill.Fault] {
+    for i in 0u64 .. n {
+        let row = first + i * s.width
+        let part = int.wrapping_sub(hashes[i], p.base) >> p.shift
+        let long = long_bytes(s, input.words, row, 1)
+        if long > b.texts {
+            split_alone(s, mut p, part, input, row)?
+            continue
+        }
+        if p.rows[part] == b.most || long > b.texts - p.chars[part] {
+            flush_part(s, b, pending, mut p, part)?
+        }
+        let to = part * b.size + p.rows[part] * s.width * 8
+        for j in 0u64 .. s.width {
+            list.set_word_le(mut pending, to + j * 8, input.words[row + j])
+        }
+        p.rows[part] = p.rows[part] + 1
+        if long == 0 {
+            continue
+        }
+        for key in s.keys {
+            if key.text {
+                let size = text_length(input.words[row + key.at])
+                if size > TEXT_INLINE {
+                    let start = input.words[row + key.at + 1]
+                    let place = p.chars[part]
+                    list.set_word_le(mut pending, to + (key.at + 1) * 8, place)
+                    list.copy_from_slice(
+                        mut pending,
+                        part * b.size + b.text_at + place,
+                        list.slice(input.chars, start, start + size),
+                    )
+                    p.chars[part] = place + size
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn split_rows(
+    s: Shape,
+    b: BlockShape,
+    mut hashes: List[u64],
+    mut pending: Bytes,
+    mut p: Split,
+    input: RowSet,
+    from: u64,
+    to: u64,
+) -> Result[(), spill.Fault] {
+    let mut lo = from
+    while lo < to {
+        let n = order.min(PROBE, to - lo)
+        let first = lo * s.width
+        hash_rows(s, input.words, first, n, mut hashes)
+        if !list.is_empty(input.chars) {
+            split_texts(s, b, hashes, mut pending, mut p, input, first, n)?
+            lo += n
+            continue
+        }
+        let mut done = 0u64
+        while done < n {
+            done = scatter_parts(
+                input.words,
+                first,
+                done,
+                n,
+                s.width,
+                hashes,
+                p.base,
+                p.shift,
+                b.size,
+                b.most,
+                mut p.rows,
+                mut pending,
+            )
+            if done < n {
+                let part = int.wrapping_sub(hashes[done], p.base) >> p.shift
+                flush_part(s, b, pending, mut p, part)?
+            }
+        }
+        lo += n
+    }
+    Ok(())
+}
+
+fn load_words(raw: Bytes, n: u64, mut words: List[u64]) noalloc {
+    for i in 0u64 .. n {
+        words[i] = list.word_le(raw, i * 8)
+    }
+}
+
+fn read_extent(
+    s: Shape,
+    mut p: Split,
+    e: Extent,
+    mut raw: Bytes,
+    mut out: RowSet,
+) -> Result[(), spill.Fault] {
+    let n = e.rows * s.width
+    spill.read_block(mut p.file, e.at, n * 8 + e.chars, mut raw)?
+    clear_rows(mut out)
+    list.fill(mut out.words, n, 0u64)
+    load_words(raw, n, mut out.words)
+    list.append(mut out.chars, list.slice(raw, n * 8, n * 8 + e.chars))
+    Ok(())
+}
