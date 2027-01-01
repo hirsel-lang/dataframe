@@ -85,6 +85,11 @@ A key with k distinct predecessors in one part already has k predecessors
 globally. Every winning key therefore appears in every local prefix where
 it occurs, including ties on its leading fields.
 
+`first_count_bound(total)` gives the leading value of the last key once all k
+places are taken. Return it from the merge of `parquet.scan_files_top` ordered by
+the leading key, and later row groups read only rows that can still win. Counts
+stay exact: a winning key is at or below every earlier bound.
+
 The scan retains at most k row positions per group. Only the selected keys
 and their counts cross the worker boundary. Merging rejects different limits,
 key names or types, and reports count overflow. This operation does not

@@ -765,6 +765,22 @@ pub fn merge_first_counts(
     Ok(())
 }
 
+/// The leading value of the last key kept, once there is one for every place. No key with a
+/// greater one can win any more, and rows at or below it still count. A null bounds nothing.
+pub fn first_count_bound(counts: FirstCounts) -> Option[parquet.Cell] {
+    let layout = view counts.layout?
+    let s = row_shape(layout, true)
+    let end = list.len(counts.rows.words)
+    if end == 0 || end / s.width < counts.limit || list.is_empty(s.keys) {
+        return None
+    }
+    let at = end - s.width
+    if key_missing(s, 0, counts.rows.words, at) {
+        return None
+    }
+    Some(read_key(s, 0, counts.rows, at))
+}
+
 pub fn first_count_rows(counts: FirstCounts) -> List[Frequency] {
     let mut rows: List[Frequency] = []
     if let Some(layout) = view counts.layout {

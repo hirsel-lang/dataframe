@@ -1519,6 +1519,13 @@ fn check_count_prefix(
     Ok(first_parquet_counts(g, ctx.1, ctx.2) ?=> |e| Frame(take e))
 }
 
+fn bounded_prefix(
+    g: parquet.ColumnGroup,
+    ctx: (List[String], u64),
+) -> Result[FirstCounts, FrequencyError] {
+    Ok(first_parquet_counts(g, ctx.0, ctx.1) ?=> |e| Frame(take e))
+}
+
 fn assert_same_counts(actual: List[Frequency], expected: List[Frequency]) {
     assert(list.len(actual) == list.len(expected))
     for i in 0u64 .. list.len(expected) {
@@ -1557,7 +1564,37 @@ fn first_counts_merge_every_cutoff_tie_like_full_by_key(
     for (keys, limit) in cases {
         let table = frequency_input(tasks, scratch, 32768, 2, false)
         let mut total = first_counts(limit)
+        let mut bounded = first_counts(limit)
         for filter in filters {
+            let mut wanted: List[parquet.Pred] = []
+            if let Some(given) = filter {
+                list.push(mut wanted, clone(given))
+            }
+            if let Some(take bound) = first_count_bound(bounded) {
+                list.push(mut wanted, Le(clone(keys[0]), take bound))
+            }
+            let fewer = parquet.Query(
+                columns: None,
+                groups: None,
+                filter: if list.is_empty(wanted) {
+                    None
+                } else {
+                    Some(And(take wanted))
+                },
+            )
+            let mut near = result
+                .unwrap(parquet.fold_column_groups(
+                file,
+                result.unwrap(parquet.plan(file, fewer)),
+                raw,
+                [],
+                l,
+                (clone(keys), limit),
+                bounded_prefix,
+            ))
+            while let Some(take part) = list.pop(mut near) {
+                result.unwrap(merge_first_counts(mut bounded, result.unwrap(take part)))
+            }
             let query = parquet.Query(columns: None, groups: None, filter: clone(filter))
             let plan = result.unwrap(parquet.plan(file, query))
             let mut parts = result
@@ -1579,6 +1616,7 @@ fn first_counts_merge_every_cutoff_tie_like_full_by_key(
         let expected = result.unwrap(finish_frequencies(take table, limit, ByKey))
         assert(expected.groups > 0)
         assert_same_counts(first_count_rows(total), expected.top)
+        assert_same_counts(first_count_rows(bounded), expected.top)
         if !list.is_empty(keys) {
             let other = FirstCounts(
                 limit,
