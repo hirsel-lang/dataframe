@@ -624,7 +624,7 @@ fn send_rows_of(
     sources: List[KeySource],
     mut out: OutRows,
 ) -> Result[(), FrequencyError] {
-    let mut rows = partition_words(s, out.words)
+    let mut rows = partition_words(s, out.words, out.texts)
     for p in 0u64 .. PARTITIONS {
         let at = rows.bounds[p]
         let n = rows.bounds[p + 1] - at
@@ -829,7 +829,7 @@ fn send_page(
     mut out: OutRows,
     chars: Bytes,
 ) -> Result[(), FrequencyError] {
-    let mut rows = partition_words(s, out.words)
+    let mut rows = partition_words(s, out.words, out.texts)
     own_partitions(s, mut rows, chars)
     list.clear(mut out.words)
     out.texts = 0
@@ -1174,7 +1174,7 @@ pub fn feed_parquet_frequencies(
     // An empty selection can leave the columns undecoded. Still send the
     // layout so an incompatible or stopped lane reports its usual error.
     if n == 0 {
-        return send_block(feed, layout, partition_words(s, []))
+        return send_block(feed, layout, partition_words(s, [], 0))
     }
     let numeric = c == list.len(fields)
     if list.len(s.keys) == 1

@@ -456,7 +456,9 @@ type Emitter {
 }
 
 fn send_rows(out: Emitter, set: RowSet) -> Result[(), LaneFault] {
-    let mut rows = partition_words(out.shape, set.words)
+    let n = list.len(set.words) / out.shape.width
+    let text_bytes = long_bytes(out.shape, set.words, 0, n)
+    let mut rows = partition_words(out.shape, set.words, text_bytes)
     own_partitions(out.shape, mut rows, set.chars)
     conn.send(out.owners, Records(RowBlock(layout: clone(out.layout), rows: shared.new(take rows))))
         ?=> |_| Abandoned

@@ -973,8 +973,8 @@ type RunRows: shareable + cross {
 }
 
 /// Puts rows in the order of their partitions. Their long strings stay where they are
-/// until `own_partitions` or a loop like it copies them.
-fn partition_words(s: Shape, words: List[u64]) -> RunRows {
+/// until `own_partitions` or a loop like it copies them. `text_bytes` counts every retained span.
+fn partition_words(s: Shape, words: List[u64], text_bytes: u64) -> RunRows {
     let n = list.len(words) / s.width
     let mut bounds: List[u64] = list.filled(PARTITIONS + 1, 0u64)
     let mut hashes: List[u64] = list.filled(PROBE, 0u64)
@@ -999,7 +999,7 @@ fn partition_words(s: Shape, words: List[u64]) -> RunRows {
         scatter_rows(words, lo * s.width, count, s.width, hashes, mut next, mut out.words)
         lo += count
     }
-    list.reserve(mut out.chars, long_bytes(s, out.words, 0, n))
+    list.reserve(mut out.chars, text_bytes)
     RunRows(set: take out, bounds: take bounds, texts: list.filled(PARTITIONS + 1, 0u64))
 }
 
