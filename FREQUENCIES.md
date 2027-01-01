@@ -24,12 +24,15 @@ counts the selected rows by key and their distinct non-null IDs. Use `None`
 to count rows alone or pass several column names for a composite key. The
 result is the same as feeding the selected frame with no sums or minima.
 
-One string or binary column can stay on the decoded page, alone or with an
-I64, U64 or Micros column in either position. The second field can be another
-key or the distinct value. Workers combine matches after checking nulls and
-the entire key. Each outgoing block owns its long strings. The lanes combine
-counts across blocks and local hash collisions. Other layouts use the frame
-feed.
+One string or binary column can stay on the decoded page with up to two
+I64, U64 or Micros columns, in any position. The last field may be the
+distinct value. Workers check nulls and the entire key on each hash match.
+Each outgoing block owns its long strings. The lanes combine counts across
+blocks and local hash collisions. Other layouts use the frame feed.
+
+For a computed key, use `parquet_column(g, name)` to read just its inputs.
+Pass the new columns to `feed_parquet_counts_with(feed, g, keys, distinct, columns)`.
+Each must have a fresh name and one value per surviving row in scan order.
 
 - `summary.groups` counts all observed keys, including a null key.
   With no key columns, any nonempty input forms one group. An empty stream has zero groups.
@@ -54,6 +57,23 @@ feed.
 - A feed may move to another unit. Give each unit that decodes input its own, as the
   `context` of a Parquet scan can, and finish once they have all returned. Then a
   decoded frame never waits for the unit that reads the answer.
+
+## When only the first keys are needed
+
+For counts ordered by key with a small limit, a scan can return
+`first_parquet_counts(g, keys, k)` for each selected group. Start the
+reduction with `first_counts(k)`, combine parts using
+`merge_first_counts(mut total, take part)`, and read `first_count_rows(total)`.
+The result contains at most k ascending keys, nulls last, with exact row counts.
+A key with k distinct predecessors in one part already has k predecessors
+globally. Every winning key therefore appears in every local prefix where
+it occurs, including ties on its leading fields.
+
+The scan retains at most k row positions per group. Only the selected keys
+and their counts cross the worker boundary. Merging rejects different limits,
+key names or types, and reports count overflow. This operation does not
+compute cardinality. Use `finish_frequencies(..., ByKey)` for the total
+number of groups, distinct counts, sums or minima.
 
 ## Lanes
 

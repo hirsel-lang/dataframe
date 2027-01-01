@@ -469,3 +469,297 @@ pub fn frame_take(f: Frame, indices: List[u64]) -> Result[Frame, Fault] {
         },
     ))
 }
+
+/// Only the first k keys and their exact counts. Full cardinality, distinct
+/// counts, and measures belong to FrequencyTable.
+pub opaque type FirstCounts: cross {
+    limit: u64,
+    layout: Option[RunLayout],
+    rows: RowSet,
+}
+
+pub fn first_counts(k: u64) -> FirstCounts {
+    FirstCounts(limit: k, layout: None, rows: new_rows())
+}
+
+type CountIndex: plain {
+    row: u64,
+    count: u64,
+}
+
+/// The largest key in the prefix can only decrease. A discarded key
+/// already has k distinct predecessors, so it can never need its count.
+fn offer_count(mut best: List[CountIndex], k: u64, row: u64, cmp: scoped fn(u64, u64) -> Order) {
+    let n = list.len(best)
+    if n == k && cmp(row, best[n - 1].row) == Greater {
+        return
+    }
+    let mut lo = 0u64
+    let mut hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match cmp(row, best[mid].row) {
+            Equal => {
+                best[mid].count += 1
+                return
+            },
+            Less => {
+                hi = mid
+            },
+            Greater => {
+                lo = mid + 1
+            },
+        }
+    }
+    if n < k {
+        list.push(mut best, CountIndex(row, count: 1))
+    }
+    let end = list.len(best) - 1
+    if lo < end {
+        list.copy_within(mut best, lo, lo + 1, end - lo)
+    }
+    best[lo] = CountIndex(row, count: 1)
+}
+
+fn page_number(g: parquet.ColumnGroup, c: u64, row: u64, t: DType) -> Option[u64] {
+    match parquet.col_cell(g, c, row) {
+        Missing => None,
+        Flag(b) => Some(
+            if b {
+                1
+            } else {
+                0
+            },
+        ),
+        Signed(n) => Some(bits_of(n) ^ SIGN),
+        Unsigned(n) => Some(
+            if t == U32 {
+                n ^ SIGN
+            } else {
+                n
+            },
+        ),
+        Real(x) => Some(float_key(float.to_bits64(x))),
+        Chars(_) | Octets(_) => fail("expected numeric key"),
+    }
+}
+
+fn page_string_missing(g: parquet.ColumnGroup, c: u64, row: u64) -> bool {
+    let ids = parquet.col_dict_ids(g, c)
+    if !list.is_empty(ids) {
+        return ids[row] == NONE
+    }
+    let valid = parquet.col_valid(g, c)
+    !list.is_empty(valid) && valid[row] == 0
+}
+
+fn page_key_order(g: parquet.ColumnGroup, columns: List[u64], s: Shape, a: u64, b: u64) -> Order {
+    for f in 0u64 .. list.len(columns) {
+        let c = columns[f]
+        let key = s.keys[f]
+        if key.text {
+            let x = page_string_missing(g, c, a)
+            let y = page_string_missing(g, c, b)
+            if x != y {
+                return null_order(x, NullsLast)
+            }
+            if !x {
+                let found = list.compare_bytes(
+                    parquet.col_var_at(g, c, a),
+                    parquet.col_var_at(g, c, b),
+                )
+                if found != Equal {
+                    return found
+                }
+            }
+        } else {
+            match (page_number(g, c, a, key.dtype), page_number(g, c, b, key.dtype)) {
+                (Some(x), Some(y)) => if x != y {
+                    return order.compare(x, y)
+                },
+                (None, Some(_)) => return Greater,
+                (Some(_), None) => return Less,
+                (None, None) => {},
+            }
+        }
+    }
+    Equal
+}
+
+/// With a 64-bit leading column the current last group supplies a cheap
+/// upper bound. Equality still needs the entire key, including every tie.
+fn leading_counts(
+    g: parquet.ColumnGroup,
+    c: u64,
+    t: DType,
+    k: u64,
+    mut best: List[CountIndex],
+    cmp: scoped fn(u64, u64) -> Order,
+) {
+    let mask = parquet.group_row_mask(g)
+    let raw = parquet.col_raw_bytes(g, c)
+    let dict = parquet.col_dict_u64(g, c)
+    let ids = parquet.col_dict_ids(g, c)
+    let valid = parquet.col_valid(g, c)
+    let flip = if t == U64 {
+        0u64
+    } else {
+        SIGN
+    }
+    let mut bound = int.U64_MAX
+    for row in 0u64 .. parquet.group_rows(g) {
+        if !list.is_empty(mask) && mask[row] == 0 {
+            continue
+        }
+        let word = if list.is_empty(ids) {
+            if !list.is_empty(valid) && valid[row] == 0 {
+                int.U64_MAX
+            } else {
+                list.word_le::[u64](raw, row * 8) ^ flip
+            }
+        } else if ids[row] == NONE {
+            int.U64_MAX
+        } else {
+            dict[int.widen(ids[row])] ^ flip
+        }
+        if word <= bound {
+            offer_count(mut best, k, row, cmp)
+            if list.len(best) == k {
+                if let Some(top) = page_number(g, c, best[k - 1].row, t) {
+                    bound = top
+                }
+            }
+        }
+    }
+}
+
+/// Keep row numbers until the page is complete. Only winning keys need
+/// owned bytes, even when a group has a long common prefix with the cutoff.
+pub fn first_parquet_counts(
+    g: parquet.ColumnGroup,
+    keys: List[String],
+    k: u64,
+) -> Result[FirstCounts, Fault] {
+    let (take projected, take columns) = page_keys(g, keys, [])?
+    let layout = RunLayout(keys: links(take projected), distinct: None, sums: None, mins: None)
+    let s = row_shape(layout, true)
+    let mut best: List[CountIndex] = []
+    let n = parquet.group_rows(g)
+    if n > MAX_ROWS {
+        return Error(LengthMismatch(n, MAX_ROWS))
+    }
+    if k > 0 && parquet.group_surviving_rows(g) > 0 {
+        list.try_reserve(mut best, order.min(k, parquet.group_surviving_rows(g)))
+            ?=> |c| Capacity(c)
+        let mask = parquet.group_row_mask(g)
+        let cmp = scoped fn(a: u64, b: u64) -> Order {
+            page_key_order(g, columns, s, a, b)
+        }
+        if !list.is_empty(columns)
+            && (s.keys[0].dtype == I64 || s.keys[0].dtype == U64 || s.keys[0].dtype == Micros) {
+            leading_counts(g, columns[0], s.keys[0].dtype, k, mut best, cmp)
+        } else {
+            for row in 0u64 .. n {
+                if list.is_empty(mask) || mask[row] != 0 {
+                    offer_count(mut best, k, row, cmp)
+                }
+            }
+        }
+    }
+    let mut rows = new_rows()
+    for entry in best {
+        let at = list.len(rows.words)
+        list.fill(mut rows.words, s.width, 0u64)
+        rows.words[at + s.head] = entry.count
+        for f in 0u64 .. list.len(columns) {
+            let c = columns[f]
+            let key = s.keys[f]
+            if key.text {
+                if page_string_missing(g, c, entry.row) {
+                    mark_missing(s, f, mut rows.words, at)
+                    continue
+                }
+                let raw = parquet.col_var_at(g, c, entry.row)
+                let (word, short) = text_words(raw, 0, list.len(raw))
+                rows.words[at + key.at] = word
+                if list.len(raw) > TEXT_INLINE {
+                    rows.words[at + key.at + 1] = list.len(rows.chars)
+                    list.append(mut rows.chars, raw)
+                } else {
+                    rows.words[at + key.at + 1] = short
+                }
+            } else if let Some(word) = page_number(g, c, entry.row, key.dtype) {
+                rows.words[at + key.at] = word
+            } else {
+                mark_missing(s, f, mut rows.words, at)
+            }
+        }
+    }
+    Ok(FirstCounts(limit: k, layout: Some(take layout), rows: take rows))
+}
+
+/// A global winning key is a local winner everywhere it occurs. Merge
+/// sorted prefixes, adding both counts on equal keys before truncating.
+pub fn merge_first_counts(
+    mut total: FirstCounts,
+    take part: FirstCounts,
+) -> Result[(), FrequencyError] {
+    if total.limit != part.limit {
+        return Error(DifferentLayout)
+    }
+    let Some(layout) = view total.layout else {
+        total = take part
+        return Ok(())
+    }
+    let Some(other) = view part.layout else {
+        return Ok(())
+    }
+    if !same_layout(layout, other) {
+        return Error(DifferentLayout)
+    }
+    let s = row_shape(layout, true)
+    let mut a = 0u64
+    let mut b = 0u64
+    let mut out = new_rows()
+    let left = list.len(total.rows.words)
+    let right = list.len(part.rows.words)
+    while (a < left || b < right) && list.len(out.words) / s.width < total.limit {
+        let which = if a == left {
+            Greater
+        } else if b == right {
+            Less
+        } else {
+            key_order(s, total.rows, a, part.rows, b)
+        }
+        let at = list.len(out.words)
+        if which == Greater {
+            append_row(s, mut out, part.rows, b)
+        } else {
+            append_row(s, mut out, total.rows, a)
+            a += s.width
+        }
+        if which == Equal {
+            let add = part.rows.words[b + s.head] & COUNT_MASK
+            if (out.words[at + s.head] & COUNT_MASK) > COUNT_MASK - add {
+                return Error(Frame(SumOverflow("count")))
+            }
+            out.words[at + s.head] += add
+        }
+        if which != Less {
+            b += s.width
+        }
+    }
+    total.rows = take out
+    Ok(())
+}
+
+pub fn first_count_rows(counts: FirstCounts) -> List[Frequency] {
+    let mut rows: List[Frequency] = []
+    if let Some(layout) = view counts.layout {
+        let s = row_shape(layout, true)
+        for i in 0u64 .. list.len(counts.rows.words) / s.width {
+            list.push(mut rows, read_winner(s, layout, counts.rows, i * s.width))
+        }
+    }
+    take rows
+}

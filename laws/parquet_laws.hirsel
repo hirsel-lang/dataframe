@@ -1396,8 +1396,7 @@ fn compare_page_keys(g: parquet.ColumnGroup, test: PageComparison) -> Result[(),
     feed_frequencies(test.frame, f, test.keys, test.distinct, [], [])
 }
 
-@test
-fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+fn count_pages() -> Bytes {
     let mut w = result
         .unwrap(parquet.writer(
         [
@@ -1446,7 +1445,12 @@ fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks
             },
         )
     }
-    let raw = parquet.finish(take w)
+    parquet.finish(take w)
+}
+
+@test
+fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+    let raw = count_pages()
     let l = parquet.limits()
     let file = result.unwrap(parquet.open(raw, l))
     let cases: List[
@@ -1458,6 +1462,9 @@ fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks
         (["key"], Some("id")),
         (["u"], Some("key")),
         (["bucket", "key"], None),
+        (["key", "id"], Some("u")),
+        (["u", "key", "id"], None),
+        (["id", "u", "key"], None),
     ]
     let filters: List[
         Option[parquet.Pred],
@@ -1465,7 +1472,12 @@ fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks
     for (keys, distinct) in cases {
         let pairs = option.is_some(distinct)
         let page = frequency_input(tasks, scratch, 32768, 2, pairs)
-        let frame = frequency_input(tasks, scratch, 12582912, 1, pairs)
+        let reference_budget: u64 = if pairs {
+            12582912
+        } else {
+            16777216
+        }
+        let frame = frequency_input(tasks, scratch, reference_budget, 1, pairs)
         for filter in filters {
             let query = parquet.Query(columns: None, groups: None, filter: clone(filter))
             let plan = result.unwrap(parquet.plan(file, query))
@@ -1501,4 +1513,171 @@ fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks
             }
         }
     }
+}
+
+fn check_count_prefix(
+    g: parquet.ColumnGroup,
+    ctx: (FrequencyFeed, List[String], u64),
+) -> Result[FirstCounts, FrequencyError] {
+    let f = from_parquet_group(g) ?=> |e| Frame(take e)
+    feed_frequencies(ctx.0, f, ctx.1, None, [], [])?
+    let Error(BadColumn("absent")) = first_parquet_counts(g, ["absent"], 0) else {
+        fail("missing key at a zero limit")
+    }
+    Ok(first_parquet_counts(g, ctx.1, ctx.2) ?=> |e| Frame(take e))
+}
+
+fn assert_same_counts(actual: List[Frequency], expected: List[Frequency]) {
+    assert(list.len(actual) == list.len(expected))
+    for i in 0u64 .. list.len(expected) {
+        assert(actual[i].rows == expected[i].rows)
+        assert(list.len(actual[i].key) == list.len(expected[i].key))
+        for j in 0u64 .. list.len(expected[i].key) {
+            assert(same_cell(actual[i].key[j], expected[i].key[j]))
+        }
+    }
+}
+
+@test
+fn first_counts_merge_every_cutoff_tie_like_full_by_key(
+    _fixtures: Dir,
+    scratch: Dir,
+    tasks: Tasks,
+) {
+    let raw = count_pages()
+    let l = parquet.limits()
+    let file = result.unwrap(parquet.open(raw, l))
+    let cases: List[
+        (List[String], u64),
+    ] = [
+        (["id", "key"], 0),
+        (["id", "key"], 1),
+        (["id", "key"], 10),
+        (["u", "key"], 13),
+        (["key", "id"], 27),
+        (["bucket", "id", "key"], 19),
+        (["id", "key"], 8192),
+        ([], 1),
+    ]
+    let filters: List[
+        Option[parquet.Pred],
+    ] = [None, Some(Eq("bucket", Signed(0))), Some(Eq("bucket", Signed(1)))]
+    for (keys, limit) in cases {
+        let table = frequency_input(tasks, scratch, 32768, 2, false)
+        let mut total = first_counts(limit)
+        for filter in filters {
+            let query = parquet.Query(columns: None, groups: None, filter: clone(filter))
+            let plan = result.unwrap(parquet.plan(file, query))
+            let mut parts = result
+                .unwrap(parquet.fold_column_groups(
+                file,
+                plan,
+                raw,
+                [],
+                l,
+                (frequency_feed(table), clone(keys), limit),
+                check_count_prefix,
+            ))
+            let mut partial = first_counts(limit)
+            while let Some(take part) = list.pop(mut parts) {
+                result.unwrap(merge_first_counts(mut partial, result.unwrap(take part)))
+            }
+            result.unwrap(merge_first_counts(mut total, take partial))
+        }
+        let expected = result.unwrap(finish_frequencies(take table, limit, ByKey))
+        assert(expected.groups > 0)
+        assert_same_counts(first_count_rows(total), expected.top)
+        if !list.is_empty(keys) {
+            let other = FirstCounts(
+                limit,
+                layout: Some(RunLayout(keys: None, distinct: None, sums: None, mins: None)),
+                rows: new_rows(),
+            )
+            let Error(DifferentLayout) = merge_first_counts(mut total, take other) else {
+                fail("merged different keys")
+            }
+        }
+        let Error(DifferentLayout) = merge_first_counts(mut total, first_counts(limit + 1)) else {
+            fail("merged different limits")
+        }
+    }
+    let layout = RunLayout(keys: None, distinct: None, sums: None, mins: None)
+    let mut full = FirstCounts(
+        limit: 1,
+        layout: Some(clone(layout)),
+        rows: RowSet(words: [COUNT_MASK], chars: []),
+    )
+    let one = FirstCounts(limit: 1, layout: Some(take layout), rows: RowSet(words: [1], chars: []))
+    let Error(Frame(SumOverflow("count"))) = merge_first_counts(mut full, take one) else {
+        fail("count overflow changed a null flag")
+    }
+    assert(first_count_rows(full)[0].rows == COUNT_MASK)
+}
+
+fn compare_computed_page(
+    g: parquet.ColumnGroup,
+    feeds: (FrequencyFeed, FrequencyFeed),
+) -> Result[(), FrequencyError] {
+    let f = result.unwrap(from_parquet_group(g))
+    let time = result.unwrap(parquet_column(g, "id"))
+    let minute = result.unwrap(col_minute(time, "minute"))
+    let got = result.unwrap(parquet_column(g, "key"))
+    let key = result.unwrap(frame_column(f, "key"))
+    for i in 0u64 .. col_len(key) {
+        assert(same_cell(col_cell(got, i), col_cell(key, i)))
+    }
+    let keys: List[String] = ["u", "minute", "key"]
+    let reference = result
+        .unwrap(frame_new([
+        result.unwrap(frame_column(f, "u")),
+        result.unwrap(col_minute(result.unwrap(frame_column(f, "id")), "minute")),
+        take key,
+    ]))
+    let Error(
+        Frame(DuplicateName("id")),
+    ) = feed_parquet_counts_with(feeds.0, g, keys, None, [take time]) else {
+        fail("accepted a shadowing computed column")
+    }
+    let short = result.unwrap(col_i64("minute", [1], None))
+    let Error(
+        Frame(LengthMismatch(..)),
+    ) = feed_parquet_counts_with(feeds.0, g, keys, None, [take short]) else {
+        fail("accepted an unaligned key")
+    }
+    feed_parquet_counts_with(feeds.0, g, keys, None, [take minute])?
+    feed_frequencies(feeds.1, reference, keys, None, [], [])
+}
+
+@test
+fn computed_page_counts_match_selected_frames(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+    let raw = count_pages()
+    let l = parquet.limits()
+    let file = result.unwrap(parquet.open(raw, l))
+    let page = frequency_input(tasks, scratch, 32768, 2, false)
+    let frame = frequency_input(tasks, scratch, 16777216, 1, false)
+    let filters: List[
+        Option[parquet.Pred],
+    ] = [None, Some(Eq("bucket", Signed(0))), Some(Eq("bucket", Signed(1)))]
+    for filter in filters {
+        let query = parquet.Query(columns: None, groups: None, filter: clone(filter))
+        let plan = result.unwrap(parquet.plan(file, query))
+        let checked = result
+            .unwrap(parquet.fold_column_groups(
+            file,
+            plan,
+            raw,
+            [],
+            l,
+            (frequency_feed(page), frequency_feed(frame)),
+            compare_computed_page,
+        ))
+        for take answer in take checked {
+            result.unwrap(take answer)
+        }
+    }
+    let actual = result.unwrap(finish_frequencies(take page, 8192, MostRows))
+    let expected = result.unwrap(finish_frequencies(take frame, 8192, MostRows))
+    assert(actual.io.blocks > 0 && expected.io.blocks == 0)
+    assert(actual.groups == expected.groups && expected.groups > 0)
+    assert_same_counts(actual.top, expected.top)
 }

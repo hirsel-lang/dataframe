@@ -760,6 +760,7 @@ fn append_group(
     rows: u64,
     alone: bool,
     lengths: List[bool],
+    only: Option[u64],
 ) -> Result[(), Fault] {
     let kept = parquet.group_surviving_rows(g)
     let most = order.max(parquet.group_rows(g), into.rows + kept)
@@ -777,10 +778,14 @@ fn append_group(
     } else {
         valid_rows(mask_from_byte_flags(parquet.group_row_mask(g)))
     }
-    for c in 0u64 .. list.len(types) {
-        let t = types[c]
-        if !list.is_empty(lengths) && lengths[c] {
-            list.push(mut into.cols[c], group_lengths(g, c, picks))
+    for i in 0u64 .. list.len(types) {
+        let c = match only {
+            Some(index) => index,
+            None => i
+        }
+        let t = types[i]
+        if !list.is_empty(lengths) && lengths[i] {
+            list.push(mut into.cols[i], group_lengths(g, c, picks))
             continue
         }
         if is_dict(g, c) {
@@ -789,30 +794,30 @@ fn append_group(
             } else {
                 coded_group(g, c, t, picks)
             }
-            append_part(mut into.cols[c], take part, rows)
+            append_part(mut into.cols[i], take part, rows)
             continue
         }
         if !all && parquet.col_layout(g, c) == VarLayout {
-            make_plain(mut into.cols[c], t, kept)
-            append_selected_strings(mut into.cols[c][0], g, c, picks)
+            make_plain(mut into.cols[i], t, kept)
+            append_selected_strings(mut into.cols[i][0], g, c, picks)
             continue
         }
         if all {
-            make_plain(mut into.cols[c], t, rows)
-            let mut res = into.reserved[c]
-            if c < list.len(hints) {
-                append_group_plain(mut into.cols[c][0], g, c, rows, hints[c], mut res)
+            make_plain(mut into.cols[i], t, rows)
+            let mut res = into.reserved[i]
+            if i < list.len(hints) {
+                append_group_plain(mut into.cols[i][0], g, c, rows, hints[i], mut res)
             } else {
-                append_group_plain(mut into.cols[c][0], g, c, rows, no_hint(), mut res)
+                append_group_plain(mut into.cols[i][0], g, c, rows, no_hint(), mut res)
             }
-            into.reserved[c] = res
+            into.reserved[i] = res
             continue
         }
         let n = parquet.group_rows(g)
         let mut b = full_body(t, 0, empty_data(t, n))
         let mut res = true
         append_group_plain(mut b, g, c, n, no_hint(), mut res)
-        append_part(mut into.cols[c], gather_dense(b, picks), rows)
+        append_part(mut into.cols[i], gather_dense(b, picks), rows)
     }
     Ok(())
 }
@@ -838,6 +843,40 @@ fn loaded_frame(
         c += 1
     }
     frame_new(take cols)
+}
+
+/// Materialize just one selected column for a computation on a decoded
+/// group. Other columns remain on the page.
+pub fn parquet_column(g: parquet.ColumnGroup, name: String) -> Result[Column, Fault] {
+    settle(isolate(
+        fn() -> Result[Column, Fault] {
+            let fields = parquet.group_fields(g)
+            for c in 0u64 .. list.len(fields) {
+                if fields[c].name == name {
+                    let Some(kind) = fields[c].kind else {
+                        return Error(Parquet(Unsupported(clone(name))))
+                    }
+                    let dtype = type_of_kind(kind)
+                    let mut loaded = loaded_none(1)
+                    append_group(
+                        mut loaded,
+                        g,
+                        [dtype],
+                        [],
+                        parquet.group_rows(g),
+                        true,
+                        [],
+                        Some(c),
+                    )?
+                    return Ok(column(
+                        clone(name),
+                        joined(option.unwrap(list.pop(mut loaded.cols)), dtype),
+                    ))
+                }
+            }
+            Error(BadColumn(clone(name)))
+        },
+    ))
 }
 
 /// The columns of a decoded row group, without the rows that its plan's filter dropped.
@@ -895,6 +934,7 @@ pub fn from_parquet_group_lengths(
                 parquet.group_rows(g),
                 true,
                 replace_lengths,
+                None,
             )?
             loaded_frame(take loaded, names, types)
         },
@@ -911,7 +951,7 @@ type Target {
 
 fn append_to_target(g: parquet.ColumnGroup, to: Target) -> Result[(), Fault] {
     let mut loaded = cell.replace(to.loaded, loaded_none(0))
-    append_group(mut loaded, g, to.types, to.hints, to.rows, false, [])?
+    append_group(mut loaded, g, to.types, to.hints, to.rows, false, [], None)?
     cell.set(to.loaded, take loaded)
     Ok(())
 }
