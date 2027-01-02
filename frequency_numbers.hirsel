@@ -487,9 +487,9 @@ type NumberSet {
     places: List[u64],
 }
 
-/// The slots of a set for `rows` rows.
+/// The slots of a set for `rows` rows, which are looked at four at a time.
 fn set_slots(rows: u64) -> u64 noalloc {
-    rows * 8 / 5 + 1
+    rows * 8 / 5 + 4
 }
 
 /// A set for parts of at most `rows` rows.
@@ -546,24 +546,30 @@ fn put_numbers(
     n: u64,
 ) -> (u64, u64) noalloc {
     let end = list.len(slots)
+    let zero: Simd[u64, 4] = simd.splat(0u64)
     let mut fresh = 0u64
     let mut full = 1u64
     for i in 0u64 .. n {
         let word = words[first + i] ^ flip
         full &= order.min(word, 1)
+        let wanted: Simd[u64, 4] = simd.splat(word)
         let mut at = places[i]
         while true {
-            let old = slots[at]
-            let apart = order.min(old ^ word, 1)
-            if order.min(old, 1) & apart == 0 {
-                slots[at] = word
-                fresh += apart
-                break
-            }
-            at += 1
-            if at == end {
+            if at + 4 > end {
                 at = 0
             }
+            // How far a number is from its first slot follows no pattern, but it is hardly
+            // ever more than a few.
+            let old: Simd[u64, 4] = list.lanes(slots, at)
+            let same = simd.bitmask(simd.eq(old, wanted))
+            let fit = same | simd.bitmask(simd.eq(old, zero))
+            if fit != 0 {
+                let k: u64 = int.widen(int.trailing_zeros(fit))
+                slots[at + k] = word
+                fresh += (int.widen(same) >> k & 1) ^ 1
+                break
+            }
+            at += 4
         }
     }
     (fresh, full ^ 1)
