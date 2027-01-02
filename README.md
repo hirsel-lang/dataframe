@@ -27,6 +27,7 @@ The [consumer example](examples/consumer/main.hirsel) is the whole program.
 | Select the first K rows or compute a window | [Ranking and windows](RANK.md) | Selected rows for top K, ordered rows for windows |
 | Compute a column, filter substrings, transform bytes or group by time | [Column expressions](EXPRESSIONS.md) | Visible rows or encoded entries |
 | Keep columns in a Store table or another byte store | [column_bytes and column_from_bytes](#columns-and-frames) | The column and its bytes |
+| Skip stored batches that a filter cannot match | [frame_bounds and could_match](#columns-and-frames) | One `Bounds` per column of a batch |
 
 Each guide includes executable tests and a benchmark mode. The same [benchmark driver](bench/main.hirsel)
 accepts a Parquet input and a repeat count so a profile can cover several identical operations.
@@ -47,6 +48,11 @@ a filter hid. `frame_hide` also hides rows, by a bit per row. A frame has at mos
 `frame_from_rows` builds a frame from a list of records, one column per field. `column_bytes`
 writes a column's values as compact bytes and `column_from_bytes` reads them back. The reader
 does not check text again, so give it only bytes that `column_bytes` returned.
+
+`frame_bounds` takes the least and greatest value of each column and whether it holds a null.
+Keep that next to a stored batch, and `could_match` tells from it whether a filter could keep a
+row, without reading the batch. It answers true when it cannot tell, and when the filter could
+report a fault. Text longer than 16 bytes is bounded by its first 16.
 
 ## Rules for null, zero and NaN
 
