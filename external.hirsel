@@ -711,15 +711,14 @@ type KeyColumn {
 }
 
 /// A block of rows by column, of which only the new ones are written. Adjacent rows with the
-/// same key combine first: row i is in run `runs[i]`, whose last row is `lasts[runs[i]]`, and
-/// all else here is by run. Run i goes to word `to[i]` of the outgoing block. Without `slots`,
+/// same key combine first: the last row of run i is `lasts[i]`, and all else here is by run.
+/// Run i goes to word `to[i]` of the outgoing block. Without `slots`,
 /// only adjacent rows combine and nothing is hashed. `leads` are the hashes of all key fields
 /// but the last, if anything needs them.
 type NearRows {
     slots: List[u64],
     leads: List[u64],
     keys: List[KeyColumn],
-    runs: List[u64],
     lasts: List[u64],
     heads: List[u64],
     hashes: List[u64],
@@ -765,7 +764,6 @@ fn open_near(s: Shape, leads: bool) -> NearRows {
         slots: take slots,
         leads: column(leads),
         keys: take keys,
-        runs: column(true),
         lasts: column(true),
         heads: column(true),
         hashes: column(true),
@@ -816,13 +814,11 @@ fn note_moves(places: List[u32], mut steps: List[u64]) noalloc {
     }
 }
 
-/// Numbers the runs of rows without a step and lists the last row of each. Returns how many
-/// there are.
-fn find_runs(steps: List[u64], n: u64, mut runs: List[u64], mut lasts: List[u64]) -> u64 noalloc {
+/// Lists the last row of each run of rows without a step. Returns how many there are.
+fn find_runs(steps: List[u64], n: u64, mut lasts: List[u64]) -> u64 noalloc {
     let mut run = 0u64
     for i in 0u64 .. n {
         run += order.min(steps[i], 1)
-        runs[i] = run
         lasts[run] = i
     }
     run + 1
@@ -852,12 +848,21 @@ fn pick_places(mut places: List[u32], rows: List[u64], n: u64) noalloc {
     list.truncate(mut places, n)
 }
 
+/// Makes each row a run.
+fn part_rows(rows: u64, mut lasts: List[u64]) -> u64 noalloc {
+    for i in 0u64 .. rows {
+        lasts[i] = i
+    }
+    rows
+}
+
 /// Finds the runs of equal rows and their heads. Strings that each have a place of their own
-/// form none. Returns how many there are.
+/// form none, and where hardly a row repeats, combining costs more than it saves. Returns how
+/// many there are.
 fn combine_runs(s: Shape, fields: RowFields, rows: u64, mut near: NearRows) -> u64 {
     for f in 0u64 .. list.len(s.keys) {
         if s.keys[f].text && option.is_none(fields.cells[f].entries) {
-            return rows
+            return part_rows(rows, mut near.lasts)
         }
     }
     list.fill_slice(mut near.apart, 0, rows, 0u64)
@@ -872,10 +877,11 @@ fn combine_runs(s: Shape, fields: RowFields, rows: u64, mut near: NearRows) -> u
             note_steps(near.keys[f].marks, rows, mut near.apart)
         }
     }
-    let n = find_runs(near.apart, rows, mut near.runs, mut near.lasts)
-    if n < rows {
-        count_runs(near.lasts, n, mut near.heads)
+    let n = find_runs(near.apart, rows, mut near.lasts)
+    if n * 8 > rows * 7 {
+        return part_rows(rows, mut near.lasts)
     }
+    count_runs(near.lasts, n, mut near.heads)
     n
 }
 
@@ -1064,6 +1070,46 @@ fn count_repeats(
     count
 }
 
+/// Leaves each run the sum of its numbers, and a mark if it has none. The numbers of a block
+/// fit 32 bits, so this does too. Runs are too short to loop over each.
+fn fold_numbers(
+    lasts: List[u64],
+    runs: u64,
+    rows: u64,
+    mut words: List[u64],
+    mut missing: List[u64],
+) noalloc {
+    let mut total = 0u64
+    let mut some = 0u64
+    for i in 0u64 .. rows {
+        let (word, one) = if missing[i] == 0 {
+            (words[i] ^ SIGN, 1u64)
+        } else {
+            (0u64, 0u64)
+        }
+        total = int.wrapping_add(total, word)
+        some += one
+        words[i] = total
+        missing[i] = some
+    }
+    total = 0
+    some = 0
+    for i in 0u64 .. runs {
+        let last = lasts[i]
+        let word = words[last]
+        let one = missing[last]
+        words[i] = int.wrapping_sub(word, total) ^ SIGN
+        missing[i] = if one == some {
+            1
+        } else {
+            0
+        }
+        total = word
+        some = one
+    }
+}
+
+/// Adds run i of numbers of up to 32 bits to the group at `to[i]`.
 fn add_numbers(
     words: List[u64],
     missing: List[u64],
@@ -1089,57 +1135,70 @@ fn add_numbers(
     }
 }
 
+/// Adds run i of numbers of 64 bits to the group at `to[i]`.
 fn add_wide_numbers(
     words: List[u64],
     missing: List[u64],
+    lasts: List[u64],
     to: List[u64],
-    n: u64,
+    runs: u64,
     mut out: List[u64],
     field: u64,
     mark: u64,
     seen: u64,
 ) noalloc {
-    for i in 0u64 .. n {
-        if missing[i] == 0 {
-            let at = to[i]
-            let word = words[i] ^ SIGN
-            let low = int.wrapping_add(out[at + field], word)
-            let carry: u64 = if low < word {
-                1
-            } else {
-                0
+    let mut from = 0u64
+    for r in 0u64 .. runs {
+        let at = to[r]
+        let end = lasts[r] + 1
+        for i in from .. end {
+            if missing[i] == 0 {
+                let word = words[i] ^ SIGN
+                let low = int.wrapping_add(out[at + field], word)
+                let carry: u64 = if low < word {
+                    1
+                } else {
+                    0
+                }
+                let high = int.wrapping_add(bits_of(signed_of(word) >> 63), carry)
+                out[at + field] = low
+                out[at + field + 1] = int.wrapping_add(out[at + field + 1], high)
+                out[at + mark] = out[at + mark] | seen
             }
-            let high = int.wrapping_add(bits_of(signed_of(word) >> 63), carry)
-            out[at + field] = low
-            out[at + field + 1] = int.wrapping_add(out[at + field + 1], high)
-            out[at + mark] = out[at + mark] | seen
         }
+        from = end
     }
 }
 
-/// Keeps the least string of each row. One of zero words is missing.
+/// Keeps the least string of each run. One of zero words is missing.
 fn take_least(
     first: List[u64],
     second: List[u64],
     chars: List[u8],
+    lasts: List[u64],
     to: List[u64],
-    n: u64,
+    runs: u64,
     mut words: List[u64],
     field: u64,
     mut texts: u64,
 ) noalloc {
-    for i in 0u64 .. n {
-        let at = to[i] + field
-        let x = words[at]
-        let y = words[at + 1]
-        if first[i] | second[i] == 0 || (first[i] == x && second[i] == y) {
-            continue
+    let mut from = 0u64
+    for r in 0u64 .. runs {
+        let at = to[r] + field
+        let end = lasts[r] + 1
+        for i in from .. end {
+            let x = words[at]
+            let y = words[at + 1]
+            if first[i] | second[i] == 0 || (first[i] == x && second[i] == y) {
+                continue
+            }
+            if x | y == 0 || text_order(first[i], second[i], chars, x, y, chars) == Less {
+                words[at] = first[i]
+                words[at + 1] = second[i]
+                texts = texts + long_length(first[i]) - long_length(x)
+            }
         }
-        if x | y == 0 || text_order(first[i], second[i], chars, x, y, chars) == Less {
-            words[at] = first[i]
-            words[at + 1] = second[i]
-            texts = texts + long_length(first[i]) - long_length(x)
-        }
+        from = end
     }
 }
 
@@ -1160,21 +1219,6 @@ fn write_numbers(
         out[to] = first[i]
         out[to + head] = heads[i]
         to += width
-    }
-}
-
-/// Gives each of `n` rows the place of its run.
-fn spread_places(runs: List[u64], n: u64, mut to: List[u64]) noalloc {
-    for i in 0u64 .. n {
-        let row = n - 1 - i
-        to[row] = to[runs[row]]
-    }
-}
-
-/// `spread_places` for runs that follow one another from word `at`.
-fn number_places(runs: List[u64], n: u64, at: u64, width: u64, mut to: List[u64]) noalloc {
-    for i in 0u64 .. n {
-        to[i] = at + runs[i] * width
     }
 }
 
@@ -1668,7 +1712,6 @@ fn feed_near(
                 lead_hashes(keys, near.leads, runs, mut near.hashes)
             }
         }
-        let by_row = !list.is_empty(s.sums) || !list.is_empty(s.mins)
         if list.is_empty(near.slots) {
             let end = list.len(out.words)
             list.fill(mut out.words, runs * s.width, 0u64)
@@ -1682,14 +1725,11 @@ fn feed_near(
                 s.head,
                 s.width,
             )
-            if by_row {
-                number_places(near.runs, count, end, s.width, mut near.to)
+            for i in 0u64 .. runs {
+                near.to[i] = end + i * s.width
             }
         } else {
             place_keys(s, input, fields, mut near, mut out, runs)
-            if by_row && runs < count {
-                spread_places(near.runs, count, mut near.to)
-            }
         }
         for j in 0u64 .. list.len(fields.sums) {
             let sum = s.sums[j]
@@ -1701,19 +1741,23 @@ fn feed_near(
                 add_wide_numbers(
                     near.first,
                     near.marks,
+                    near.lasts,
                     near.to,
-                    count,
+                    runs,
                     mut out.words,
                     sum.at,
                     mark,
                     seen,
                 )
             } else {
+                if runs < count {
+                    fold_numbers(near.lasts, runs, count, mut near.first, mut near.marks)
+                }
                 add_numbers(
                     near.first,
                     near.marks,
                     near.to,
-                    count,
+                    runs,
                     mut out.words,
                     sum.at,
                     mark,
@@ -1731,8 +1775,9 @@ fn feed_near(
                 near.first,
                 near.second,
                 text_chars(input, field.column),
+                near.lasts,
                 near.to,
-                count,
+                runs,
                 mut out.words,
                 text.at,
                 mut out.texts,
