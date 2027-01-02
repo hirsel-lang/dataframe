@@ -53,7 +53,6 @@ fn open_sieve(s: Shape, mut v: Sieve, rows: u64, free: u64) -> Result[bool, spil
     list.try_reserve(mut v.marks, rows) ?=> |c| Allocation(c)
     list.fill(mut v.marks, rows, 0u32)
     list.fill(mut v.keys, PROBE * s.width, 0u64)
-    put_all(mut v.keys, s.head, s.width, 1, PROBE)
     v.bytes = size
     Ok(true)
 }

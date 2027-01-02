@@ -284,7 +284,7 @@ fn part_number_rows(words: List[u64], n: u64, width: u64, mut codes: List[u8]) -
     list.fill(mut out.words, n * width, 0u64)
     let packing = if width == 1 {
         place_singles(words, n, codes, mut next, mut out.words)
-        Packed(packed_plan([int.U64_MAX]))
+        Packed(packed_plan([int.U64_MAX]), false)
     } else {
         place_counted(words, n, codes, mut next, mut out.words)
         Whole

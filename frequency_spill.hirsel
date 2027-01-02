@@ -216,13 +216,17 @@ fn kept_for(
     chars: u64,
 ) -> Result[Option[u64], spill.Fault] {
     let count = list.len(p.kept)
+    // Only rows that can be their own groups must all be in one place.
+    let together = stays(s) && packing == Whole
+    let mut first = true
     for i in 0u64 .. count {
-        // Only rows that can be their own groups must all be in one place.
-        let mut free = 0u64
-        if stays(s) {
-            free = p.memory
+        let free = if together {
+            p.memory
+        } else {
+            0
         }
         if p.kept[i].packing == packing {
+            first = false
             if let Some(more) = extend_kept(mut p.kept[i], words, chars, free)? {
                 p.memory -= more
                 p.held += more
@@ -231,9 +235,9 @@ fn kept_for(
         }
     }
     // With a third of the memory to start with, both lists can double.
-    let most = if !stays(s) {
+    let most = if !together {
         order.min(p.memory / 16, MAX_KEPT)
-    } else if count == 0 {
+    } else if first {
         p.memory / 3
     } else {
         return Ok(None)
@@ -280,7 +284,7 @@ fn keep_rows(s: Shape, mut p: Split, rows: RunRows, stop: u64) -> Result[bool, s
     let end = rows.texts[stop]
     let width = match rows.packing {
         Whole => s.width,
-        Packed(plan) => packed_shape(s, plan).width,
+        Packed(plan, counted) => packed_shape(s, plan, counted).width,
     }
     let Some(at) = kept_for(s, mut p, rows.packing, (to - from) * width, end - start)? else {
         return Ok(false)

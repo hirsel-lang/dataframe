@@ -1410,6 +1410,10 @@ fn send_rows_of(
 ) -> Result[(), FrequencyError] {
     for take part in partition_words(s, out.words, out.texts) {
         let mut rows = take part
+        if rows.packing != Whole {
+            send_block(feed, layout, hot, take rows)?
+            continue
+        }
         for p in 0u64 .. PARTITIONS {
             let at = rows.bounds[p]
             let n = rows.bounds[p + 1] - at

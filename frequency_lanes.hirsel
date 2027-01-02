@@ -395,7 +395,7 @@ fn feed_rows(
 ) -> Result[(), spill.Fault] {
     let packed = match packing {
         Whole => return feed_lane(s, mut l, words, chars, from, to),
-        Packed(plan) => packed_shape(s, plan),
+        Packed(plan, counted) => packed_shape(s, plan, counted),
     }
     let mut whole = replace(mut l.whole, [])
     let mut at = from
@@ -458,7 +458,7 @@ fn close_split(s: Shape, mut l: LaneTable) -> Result[Split, spill.Fault] {
 /// Whether the lane kept all rows that are not in blocks in one place, and has the memory to
 /// index every part. Then it makes room after them for the blocks of any part.
 fn kept_whole(s: Shape, mut l: LaneTable, mut p: Split) -> Result[bool, spill.Fault] {
-    if !stays(s) || list.len(p.kept) != 1 {
+    if !stays(s) || list.len(p.kept) != 1 || p.kept[0].packing != Whole {
         return Ok(false)
     }
     let mut words = 0u64
@@ -571,14 +571,14 @@ fn weigh_run(
 ) {
     let packed = match packing {
         Whole => None,
-        Packed(plan) => Some(packed_shape(s, plan)),
+        Packed(plan, counted) => Some(packed_shape(s, plan, counted)),
     }
     let mut lo = from
     while lo < to {
         let n = order.min(to - lo, PROBE)
         let mark = at + lo - from
         if let Some(shape) = view packed {
-            unpack_fields(s, shape, list.len(s.keys), words, lo, n, mut v.keys)
+            unpack_keys(s, shape, words, lo, n, mut v.keys)
             hash_rows(s, v.keys, 0, n, mut hashes)
             weigh_rows(b, v.keys, 0, s.width, hashes, n, mut v.counts, mut v.marks, mark)
         } else {
@@ -666,7 +666,7 @@ fn feed_sifted(
 ) -> Result[u64, spill.Fault] {
     let width = match packing {
         Whole => s.width,
-        Packed(plan) => packed_shape(s, plan).width,
+        Packed(plan, counted) => packed_shape(s, plan, counted).width,
     }
     let end = at + to - from
     let mut done = next
@@ -774,7 +774,7 @@ fn fill_set(
             Held(i, from, to) => {
                 let width: u64 = match p.kept[i].packing {
                     Whole => 2,
-                    Packed(_) => 1,
+                    Packed(_, _) => 1,
                 }
                 add_to_set(mut t, p.kept[i].rows.words, width, from, to)
             },
