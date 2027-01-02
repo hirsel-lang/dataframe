@@ -814,6 +814,40 @@ fn note_moves(places: List[u32], mut steps: List[u64]) noalloc {
     }
 }
 
+/// `note_moves` for strings that each have a place of their own. Their bytes matter only where
+/// nothing else differs, so lengths come first.
+fn note_others(
+    chars: List[u8],
+    offsets: List[u64],
+    lead: u64,
+    places: List[u32],
+    mut steps: List[u64],
+) noalloc {
+    let mut old = 0u64
+    let mut size = 0u64
+    for i in 0u64 .. list.len(places) {
+        let before = old
+        let length = size
+        if places[i] == NONE {
+            old = 0
+            size = int.U64_MAX
+        } else {
+            let place: u64 = int.widen(places[i])
+            old = offsets[place] + lead
+            size = offsets[place + 1] - old
+        }
+        if steps[i] | (size ^ length) != 0 {
+            steps[i] = 1
+            continue
+        }
+        if size != 0
+            && old != before
+            && list.slice(chars, old, old + size) != list.slice(chars, before, before + size) {
+            steps[i] = 1
+        }
+    }
+}
+
 /// Lists the last row of each run of rows without a step. Returns how many there are.
 fn find_runs(steps: List[u64], n: u64, mut lasts: List[u64]) -> u64 noalloc {
     let mut run = 0u64
@@ -856,20 +890,22 @@ fn part_rows(rows: u64, mut lasts: List[u64]) -> u64 noalloc {
     rows
 }
 
-/// Finds the runs of equal rows and their heads. Strings that each have a place of their own
-/// form none, and where hardly a row repeats, combining costs more than it saves. Returns how
-/// many there are.
-fn combine_runs(s: Shape, fields: RowFields, rows: u64, mut near: NearRows) -> u64 {
-    for f in 0u64 .. list.len(s.keys) {
-        if s.keys[f].text && option.is_none(fields.cells[f].entries) {
-            return part_rows(rows, mut near.lasts)
-        }
-    }
+/// Finds the runs of equal rows and their heads. Where hardly a row repeats, combining costs
+/// more than it saves, so there each row is a run. Returns how many there are.
+fn combine_runs(
+    s: Shape,
+    input: RowInput,
+    fields: RowFields,
+    rows: u64,
+    mut near: NearRows,
+) -> u64 {
     list.fill_slice(mut near.apart, 0, rows, 0u64)
     note_steps(near.heads, rows, mut near.apart)
     for f in 0u64 .. list.len(s.keys) {
         if s.keys[f].text {
-            note_moves(near.keys[f].places, mut near.apart)
+            if option.is_some(fields.cells[f].entries) {
+                note_moves(near.keys[f].places, mut near.apart)
+            }
             continue
         }
         note_steps(near.keys[f].first, rows, mut near.apart)
@@ -877,6 +913,20 @@ fn combine_runs(s: Shape, fields: RowFields, rows: u64, mut near: NearRows) -> u
             note_steps(near.keys[f].marks, rows, mut near.apart)
         }
     }
+    for f in 0u64 .. list.len(s.keys) {
+        if s.keys[f].text && option.is_none(fields.cells[f].entries) {
+            let c = fields.cells[f].column
+            note_others(
+                text_chars(input, c),
+                text_offsets(input, c),
+                text_lead(input, c),
+                near.keys[f].places,
+                mut near.apart,
+            )
+        }
+    }
+    // The first row starts a run whatever it is compared with.
+    near.apart[0] = 0
     let n = find_runs(near.apart, rows, mut near.lasts)
     if n * 8 > rows * 7 {
         return part_rows(rows, mut near.lasts)
@@ -921,7 +971,7 @@ fn load_keys(
             list.copy_from_slice(mut near.keys[f].marks, 0, list.slice(near.marks, 0, rows))
         }
     }
-    let n = combine_runs(s, fields, rows, mut near)
+    let n = combine_runs(s, input, fields, rows, mut near)
     list.fill_slice(mut near.hashes, 0, n, 0u64)
     for f in 0u64 .. list.len(s.keys) {
         if f + 1 == list.len(s.keys) && !list.is_empty(near.leads) {
