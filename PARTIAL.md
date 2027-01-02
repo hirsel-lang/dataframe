@@ -85,8 +85,8 @@ state instead of every partial, but merges on one core.
 - `Count` counts rows. `CountValid` and `CountDistinct` ignore nulls. Distinct equality follows key
   equality, so both signed zeros compare equal and NaNs compare equal. An empty whole-frame
   group has zero counts and null sums, means and extrema.
-- Integer sums keep two words until finalization, allowing opposite overflowing subtotals to
-  cancel. A final total outside the result type returns `SumOverflow`. A mean uses its input
+- Integer sums keep one word per group while every subtotal stays within 2^62, and two words
+  from then on, so opposite overflowing subtotals cancel. A final total outside the result type returns `SumOverflow`. A mean uses its input
   count and total. Floating-point addition can round differently if batch boundaries change.
 - A partial stores one key tuple and aggregate state per group. Exact distinct counting also
   stores one representative per unique non-null group and value pair. This can grow as large
