@@ -18,8 +18,8 @@ jobs:
     with:
       seed: bootstrap-de549aea
       seed-sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
-      tests: . --grant Fs
-      floors: '{". --grant Fs": 9}'
+      tests: . --grant ReadOnlyDir=laws/fixtures --grant Dir=.
+      floors: '{". --grant ReadOnlyDir=laws/fixtures --grant Dir=.": 11}'
       required: |-
         hirsel.ai/dataframe@1/dataframe/masks_agree_with_a_list_of_booleans
         hirsel.ai/dataframe@1/dataframe/filters_agree_with_rows_under_every_encoding
@@ -30,23 +30,25 @@ jobs:
         hirsel.ai/dataframe@1/dataframe/frames_survive_parquet
         hirsel.ai/dataframe@1/dataframe/every_parquet_type_survives
         hirsel.ai/dataframe@1/dataframe/a_memory_bound_refuses_or_changes_nothing
+        hirsel.ai/dataframe@1/dataframe/stored_columns_reject_corrupt_inputs
+        hirsel.ai/dataframe@1/dataframe/stored_columns_survive_corrupted_bytes_fuzz
 
   consumer:
     name: packed consumer
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           path: source
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: hirsel-lang/testing
           ref: eb90442fdafff90cfb9e037da84718cd3e2e4bae
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7fbceed651772e4141ac75a70dead862bcbb3f34
         with:
           seed: bootstrap-de549aea
           sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c

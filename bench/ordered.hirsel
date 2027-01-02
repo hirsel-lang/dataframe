@@ -60,10 +60,7 @@ pub fn ordered_bench(
             let stats = dataframe.drain_order(
                 take rows,
                 mut answer,
-                scoped fn(
-                    mut a: OrderedAnswer,
-                    row: List[parquet.Cell],
-                ) -> Result[(), String] {
+                scoped fn(mut a: OrderedAnswer, row: List[parquet.Cell]) -> Result[(), String] {
                     ordered_answer(mut a, row[0], row[1])
                 },
             )

@@ -139,9 +139,280 @@ fn stored_columns_hold_the_rows_they_came_from() -> Result[(), String] {
                             return Error("\(names[c]): a cut column was read")
                         }
                     }
+                    let mut extra = clone(raw)
+                    list.push(mut extra, 0u8)
+                    if option.is_some(result.ok(column_from_bytes(names[c], extra))) {
+                        return Error("\(names[c]): trailing byte was read")
+                    }
                 }
             }
         }
     }
     Ok(())
+}
+
+fn raw_head(form: u8, dtype: u8, width: u8, nulls: u8, len: u64, base: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, form)
+    list.push(mut out, dtype)
+    list.push(mut out, width)
+    list.push(mut out, nulls)
+    list.put_word_le(mut out, 0u32)
+    list.put_word_le(mut out, len)
+    list.put_word_le(mut out, base)
+    take out
+}
+
+fn must_reject(label: String, raw: Bytes) -> Result[(), String] {
+    if option.is_some(result.ok(column_from_bytes("x", raw))) {
+        Error("accepted corrupt stored column: \(label)")
+    } else {
+        Ok(())
+    }
+}
+
+/// Rejects corrupt headers, mismatched RAW widths, non-monotonic or non-UTF-8 SPANS,
+/// nested or out-of-range WORDS dictionaries, and trailing bytes.
+@test
+fn stored_columns_reject_corrupt_inputs() -> Result[(), String] {
+    // Invalid widths on PACKED, RAW, SPANS, WORDS.
+    for bad_w in [3u8, 5u8, 6u8, 7u8, 9u8, 255u8] {
+        let mut packed = raw_head(PACKED, 2, bad_w, 0, 2, 0)
+        for _ in 0u64 .. int.widen(bad_w) * 2 {
+            list.push(mut packed, 0u8)
+        }
+        must_reject("packed width \(bad_w)", packed)?
+    }
+    // PACKED I32 cannot use width 8.
+    let mut packed_i32_w8 = raw_head(PACKED, 1, 8, 0, 1, 0)
+    list.put_word_le(mut packed_i32_w8, 0u64)
+    must_reject("packed i32 width 8", packed_i32_w8)?
+
+    // RAW dtype/width mismatches and invalid bool byte.
+    let mut raw_f32_w1 = raw_head(RAW, 5, 1, 0, 1, 0)
+    list.push(mut raw_f32_w1, 0u8)
+    must_reject("raw f32 width 1", raw_f32_w1)?
+
+    let mut raw_f64_w4 = raw_head(RAW, 6, 4, 0, 1, 0)
+    list.put_word_le(mut raw_f64_w4, 0u32)
+    must_reject("raw f64 width 4", raw_f64_w4)?
+
+    let mut raw_bool_w4 = raw_head(RAW, 0, 4, 0, 1, 0)
+    list.put_word_le(mut raw_bool_w4, 0u32)
+    must_reject("raw bool width 4", raw_bool_w4)?
+
+    let mut raw_bool_bad = raw_head(RAW, 0, 1, 0, 1, 0)
+    list.push(mut raw_bool_bad, 2u8)
+    must_reject("raw bool byte 2", raw_bool_bad)?
+
+    // SPANS: offsets[0] != 0.
+    let mut spans_nz = raw_head(SPANS, 8, 4, 0, 1, 0)
+    list.put_word_le(mut spans_nz, 1u32)
+    list.put_word_le(mut spans_nz, 2u32)
+    list.append(mut spans_nz, [b'a', b'b'])
+    must_reject("spans offsets[0] != 0", spans_nz)?
+
+    // SPANS: non-monotonic offsets.
+    let mut spans_desc = raw_head(SPANS, 8, 4, 0, 2, 0)
+    list.put_word_le(mut spans_desc, 0u32)
+    list.put_word_le(mut spans_desc, 2u32)
+    list.put_word_le(mut spans_desc, 1u32)
+    list.push(mut spans_desc, b'a')
+    must_reject("spans descending offsets", spans_desc)?
+
+    // SPANS: offset past payload / overflow boundary.
+    let mut spans_oob = raw_head(SPANS, 7, 4, 0, 1, 0)
+    list.put_word_le(mut spans_oob, 0u32)
+    list.put_word_le(mut spans_oob, 0xffffffffu32)
+    must_reject("spans oob offset", spans_oob)?
+
+    // SPANS: invalid UTF-8 on Text.
+    let mut spans_bad_utf8 = raw_head(SPANS, 8, 4, 0, 1, 0)
+    list.put_word_le(mut spans_bad_utf8, 0u32)
+    list.put_word_le(mut spans_bad_utf8, 2u32)
+    list.append(mut spans_bad_utf8, [0xffu8, 0xfeu8])
+    must_reject("spans invalid utf8", spans_bad_utf8)?
+
+    // SPANS: offset splits multi-byte UTF-8 character.
+    let mut spans_mid_utf8 = raw_head(SPANS, 8, 4, 0, 2, 0)
+    list.put_word_le(mut spans_mid_utf8, 0u32)
+    list.put_word_le(mut spans_mid_utf8, 1u32)
+    list.put_word_le(mut spans_mid_utf8, 2u32)
+    list.append(mut spans_mid_utf8, [0xc3u8, 0xa9u8])
+    must_reject("spans mid-codepoint utf8", spans_mid_utf8)?
+
+    // SPANS: non-var dtype rejected.
+    let mut spans_i64 = raw_head(SPANS, 2, 4, 0, 0, 0)
+    list.put_word_le(mut spans_i64, 0u32)
+    must_reject("spans i64 dtype", spans_i64)?
+
+    // WORDS: valid inner SPANS entries ("a") for testing WORDS faults.
+    let mut inner = raw_head(SPANS, 8, 4, 0, 1, 0)
+    list.put_word_le(mut inner, 0u32)
+    list.put_word_le(mut inner, 1u32)
+    list.push(mut inner, b'a')
+
+    // WORDS: nested WORDS recursion rejected.
+    let mut words_once = raw_head(WORDS, 8, 1, 0, 1, list.len(inner))
+    list.append(mut words_once, inner)
+    list.push(mut words_once, 0u8)
+    let mut words_nested = raw_head(WORDS, 8, 1, 0, 1, list.len(words_once))
+    list.append(mut words_nested, words_once)
+    list.push(mut words_nested, 0u8)
+    must_reject("nested words", words_nested)?
+
+    // WORDS: out-of-range code (>= entries.len).
+    let mut words_oob = raw_head(WORDS, 8, 1, 0, 1, list.len(inner))
+    list.append(mut words_oob, inner)
+    list.push(mut words_oob, 1u8)
+    must_reject("words code >= entries.len", words_oob)?
+
+    // WORDS: valid row with NONE8 code rejected.
+    let mut words_none = raw_head(WORDS, 8, 1, 0, 1, list.len(inner))
+    list.append(mut words_none, inner)
+    list.push(mut words_none, NONE8)
+    must_reject("words valid row with NONE8", words_none)?
+
+    // WORDS: invalid code width (0 and 8).
+    let mut words_w0 = raw_head(WORDS, 8, 0, 0, 1, list.len(inner))
+    list.append(mut words_w0, inner)
+    must_reject("words width 0", words_w0)?
+
+    let mut words_w8 = raw_head(WORDS, 8, 8, 0, 1, list.len(inner))
+    list.append(mut words_w8, inner)
+    list.put_word_le(mut words_w8, 0u64)
+    must_reject("words width 8", words_w8)?
+
+    // WORDS: trailing byte rejected.
+    let mut words_extra = raw_head(WORDS, 8, 1, 0, 1, list.len(inner))
+    list.append(mut words_extra, inner)
+    list.append(mut words_extra, [0u8, 0u8])
+    must_reject("words trailing byte", words_extra)?
+
+    Ok(())
+}
+
+type StoredFuzzCase {
+    kind: u64,
+    bits: u64,
+    rows: u64,
+    seed: u64,
+    edits: List[(u64, u8)],
+    trim: u64,
+    extra: Bytes,
+    raw: Bytes,
+}
+
+fn stored_fuzz_gen() -> std.prop.Gen[StoredFuzzCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> StoredFuzzCase {
+            let kind = std.prop.below(mut s, 3)
+            let bit_choices: List[u64] = [0, 1, 8, 16, 32, 64]
+            let bits = bit_choices[std.prop.below(mut s, 6)]
+            let rows = std.prop.below(mut s, 40)
+            let seed = std.prop.below(mut s, 1000000)
+            let mut edits: List[(u64, u8)] = list.new()
+            for _ in 0u64 .. 1 + std.prop.below(mut s, 6) {
+                let pos = std.prop.below(mut s, 96)
+                let val: u8 = int.truncate(std.prop.below(mut s, 256))
+                list.push(mut edits, (pos, val))
+            }
+            let trim = std.prop.below(mut s, 12)
+            let mut extra: Bytes = list.new()
+            for _ in 0u64 .. std.prop.below(mut s, 6) {
+                list.push(mut extra, int.truncate(std.prop.below(mut s, 256)))
+            }
+            let mut raw: Bytes = list.new()
+            for _ in 0u64 .. std.prop.below(mut s, 96) {
+                list.push(mut raw, int.truncate(std.prop.below(mut s, 256)))
+            }
+            StoredFuzzCase(
+                kind,
+                bits,
+                rows,
+                seed,
+                edits: take edits,
+                trim,
+                extra: take extra,
+                raw: take raw,
+            )
+        },
+        fn(c: StoredFuzzCase, mut out: String) {
+            string.push(mut out, "kind=\(c.kind) bits=\(c.bits) rows=\(c.rows) seed=\(c.seed)")
+        },
+    )
+}
+
+fn verify_decoded(col: Column) -> Result[(), String] {
+    let n = col_len(col)
+    let raw = match column_bytes(share_column(col)) {
+        Ok(take b) => take b,
+        Error(_) => return Error("accepted column failed to re-encode"),
+    }
+    let back = match column_from_bytes("x", raw) {
+        Ok(take c) => take c,
+        Error(_) => return Error("re-encoded column failed to decode"),
+    }
+    if col_len(back) != n || col_dtype(back) != col_dtype(col) {
+        return Error("re-encoded column changed shape")
+    }
+    for i in 0u64 .. n {
+        if !same_cell(col_cell(col, i), col_cell(back, i)) {
+            return Error("re-encoded column changed cell \(i)")
+        }
+    }
+    Ok(())
+}
+
+fn stored_fuzz_holds(c: StoredFuzzCase) -> Result[(), String] {
+    if c.kind == 0 {
+        if let Ok(col) = column_from_bytes("x", c.raw) {
+            verify_decoded(col)?
+        }
+        return Ok(())
+    }
+    let mut seed = c.seed + 1
+    let mut rows: List[StoredRow] = list.new()
+    for _ in 0u64 .. c.rows {
+        list.push(mut rows, stored_row(mut seed, c.bits, 4))
+    }
+    let frame = result.unwrap(frame_from_rows(rows))
+    let names = frame_names(frame)
+    let pick = c.seed % list.len(names)
+    let col = result.unwrap(frame_column(frame, names[pick]))
+    let mut buf = result.unwrap(column_bytes(encoded(take col, c.seed % 3)))
+    if c.kind == 1 {
+        let n = list.len(buf)
+        if n > 0 {
+            for (pos, val) in c.edits {
+                buf[pos % n] = val
+            }
+        }
+        if c.trim > 0 && c.trim <= list.len(buf) {
+            list.truncate(mut buf, list.len(buf) - c.trim)
+        }
+    } else {
+        if list.is_empty(c.extra) {
+            list.push(mut buf, 0u8)
+        } else {
+            list.append(mut buf, c.extra)
+        }
+        if option.is_some(result.ok(column_from_bytes("x", buf))) {
+            return Error("appended trailing bytes were accepted")
+        }
+        return Ok(())
+    }
+    if let Ok(decoded_col) = column_from_bytes("x", buf) {
+        verify_decoded(decoded_col)?
+    }
+    Ok(())
+}
+
+/// Mutated and arbitrary stored-column payloads never trap, and every accepted payload
+/// satisfies column invariants and round-trips cleanly.
+@test
+fn stored_columns_survive_corrupted_bytes_fuzz() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 200
+    result_of(std.prop.check(cfg, stored_fuzz_gen(), stored_fuzz_holds))
 }

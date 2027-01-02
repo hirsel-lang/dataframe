@@ -24,7 +24,7 @@ fn scalar_dtype(s: description.Scalar) -> Option[DType] {
             F64 => F64,
             Str => Text,
             Octets => Bytes,
-            Char | F16 | BF16 | F8E4M3 | F8E5M2 => return None,
+            Char | F16 => return None,
         },
     )
 }

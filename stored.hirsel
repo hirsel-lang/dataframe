@@ -495,6 +495,8 @@ fn offset_at(raw: Bytes, width: u64, i: u64) -> u64 noalloc {
     }
 }
 
+const MAX_WORDS_DEPTH: u64 = 1
+
 fn need(raw: Bytes, n: u64) -> Result[(), Fault] {
     if list.len(raw) < n {
         Error(LengthMismatch(list.len(raw), n))
@@ -503,19 +505,36 @@ fn need(raw: Bytes, n: u64) -> Result[(), Fault] {
     }
 }
 
-fn read_body(raw: Bytes) -> Result[Body, Fault] {
+fn exact(raw: Bytes, n: u64) -> Result[(), Fault] {
+    if list.len(raw) != n {
+        Error(LengthMismatch(list.len(raw), n))
+    } else {
+        Ok(())
+    }
+}
+
+fn valid_width(width: u64) -> bool noalloc {
+    width == 0 || width == 1 || width == 2 || width == 4 || width == 8
+}
+
+fn read_body_at(raw: Bytes, depth: u64) -> Result[Body, Fault] {
     need(raw, HEAD)?
     let Some(dtype) = dtype_of_code(raw[1]) else {
         return Error(InvalidBitmap)
     }
     let width: u64 = int.widen(raw[2])
+    let has_nulls = raw[3]
+    let reserved: u32 = list.word_le(raw, 4)
+    if !valid_width(width) || has_nulls > 1 || reserved != 0 {
+        return Error(InvalidBitmap)
+    }
     let len: u64 = list.word_le(raw, 8)
     let base: u64 = list.word_le(raw, 16)
-    if len > MAX_ROWS || width > 8 {
+    if len > MAX_ROWS {
         return Error(LengthMismatch(len, MAX_ROWS))
     }
     let mut at = HEAD
-    let nulls = if raw[3] == 0 {
+    let nulls = if has_nulls == 0 {
         mask_all_valid(len)
     } else {
         let n = word_count(len)
@@ -527,7 +546,14 @@ fn read_body(raw: Bytes) -> Result[Body, Fault] {
     let rest = list.slice(raw, at, list.len(raw))
     let form = raw[0]
     if form == PACKED {
-        need(rest, len * width)?
+        match dtype {
+            I32 | U32 => if width == 8 {
+                return Error(InvalidBitmap)
+            },
+            I64 | U64 | Micros => {},
+            Bool | F32 | F64 | Bytes | Text => return Error(TypeMismatch(I64, dtype)),
+        }
+        exact(rest, len * width)?
         let data = match dtype {
             I32 => I32s(unpack_i32(rest, width, int.truncate(base), len)),
             U32 => U32s(unpack_u32(rest, width, int.truncate(base), len)),
@@ -538,14 +564,32 @@ fn read_body(raw: Bytes) -> Result[Body, Fault] {
         return Ok(Body(dtype, len, nulls: take nulls, data: take data))
     }
     if form == RAW {
-        need(rest, len * width)?
+        let expected = match dtype {
+            Bool => 1u64,
+            F32 => 4u64,
+            F64 => 8u64,
+            I32 | I64 | U32 | U64 | Bytes | Text | Micros => {
+                return Error(TypeMismatch(F64, dtype))
+            },
+        }
+        if width != expected {
+            return Error(InvalidBitmap)
+        }
+        exact(rest, len * width)?
         let mut data = empty_data(dtype, len)
         match dtype {
-            Bool => if let Flags(mut xs) = data {
-                list.append(mut xs, list.slice(rest, 0, len))
+            Bool => {
+                for b in rest {
+                    if b > 1 {
+                        return Error(InvalidBitmap)
+                    }
+                }
+                if let Flags(mut xs) = data {
+                    list.append(mut xs, rest)
+                }
             },
-            F32 => append_words32(mut data, list.slice(rest, 0, len * 4)),
-            F64 => append_words64(mut data, list.slice(rest, 0, len * 8)),
+            F32 => append_words32(mut data, rest),
+            F64 => append_words64(mut data, rest),
             I32 | I64 | U32 | U64 | Bytes | Text | Micros => {
                 return Error(TypeMismatch(F64, dtype))
             },
@@ -553,31 +597,88 @@ fn read_body(raw: Bytes) -> Result[Body, Fault] {
         return Ok(Body(dtype, len, nulls: take nulls, data: take data))
     }
     if form == SPANS {
+        if dtype != Bytes && dtype != Text {
+            return Error(TypeMismatch(Text, dtype))
+        }
+        if width != 4 {
+            return Error(InvalidBitmap)
+        }
         let from = (len + 1) * 4
         need(rest, from)?
         let offsets = unpack_u64(list.slice(rest, 0, from), 4, 0, len + 1)
+        if offsets[0] != 0 {
+            return Error(LengthMismatch(offsets[0], 0))
+        }
+        let avail = list.len(rest) - from
+        let mut last = 0u64
+        for at_off in offsets {
+            if at_off < last || at_off > avail {
+                return Error(LengthMismatch(at_off, avail))
+            }
+            last = at_off
+        }
         let size = offsets[len]
-        need(rest, from + size)?
-        return Ok(Body(
-            dtype,
-            len,
-            nulls: take nulls,
-            data: Vars(take offsets, clone(list.slice(rest, from, from + size))),
-        ))
+        if size != avail {
+            return Error(LengthMismatch(avail, size))
+        }
+        let chars = list.slice(rest, from, from + size)
+        if dtype == Text {
+            for at_off in offsets {
+                if at_off < size && (chars[at_off] & 0xc0) == 0x80 {
+                    return Error(TypeMismatch(Text, Bytes))
+                }
+            }
+            if !string.is_utf8(chars) {
+                return Error(TypeMismatch(Text, Bytes))
+            }
+        }
+        return Ok(Body(dtype, len, nulls: take nulls, data: Vars(take offsets, clone(chars))))
     }
     if form != WORDS {
         return Error(InvalidBitmap)
     }
+    if depth >= MAX_WORDS_DEPTH {
+        return Error(InvalidBitmap)
+    }
+    if width != 1 && width != 2 && width != 4 {
+        return Error(InvalidBitmap)
+    }
     need(rest, base)?
-    let entries = shared.new(read_body(list.slice(rest, 0, base))?)
+    let entries = shared.new(read_body_at(list.slice(rest, 0, base), depth + 1)?)
+    if entries.dtype != dtype {
+        return Error(TypeMismatch(dtype, entries.dtype))
+    }
+    if entries.nulls.nulls != 0 {
+        return Error(InvalidBitmap)
+    }
+    if width == 1 && entries.len > 255 {
+        return Error(InvalidBitmap)
+    }
+    if width == 2 && entries.len > 65535 {
+        return Error(InvalidBitmap)
+    }
     let tail = list.slice(rest, base, list.len(rest))
-    need(tail, len * width)?
+    exact(tail, len * width)?
     let codes = match width {
-        1 => Codes8(clone(list.slice(tail, 0, len))),
+        1 => Codes8(clone(tail)),
         2 => Codes16(unpack_u16(tail, len)),
         _ => Codes32(unpack_u32(tail, 4, 0, len)),
     }
+    for i in 0u64 .. len {
+        let c = code_at(codes, i)
+        if mask_is_valid(nulls, i) {
+            if c == NONE || int.widen(c) >= entries.len {
+                return Error(InvalidDictCode(c))
+            }
+        } else if c != NONE {
+            return Error(InvalidDictCode(c))
+        }
+    }
     Ok(coded_with_nulls(take codes, take entries, take nulls))
+}
+
+fn read_body(raw: Bytes) -> Result[Body, Fault] {
+    read_body_at(raw, 0)
 }
 
 fn unpack_u16(raw: Bytes, n: u64) -> List[u16] {
@@ -595,8 +696,9 @@ fn unpack_u16(raw: Bytes, n: u64) -> List[u16] {
     take out
 }
 
-/// The column `column_bytes` wrote, under `name`. Bytes that are cut short or name no form
-/// fail. Text is not checked again, so the bytes must be ones that `column_bytes` returned.
+/// The column `column_bytes` wrote, under `name`. Rejects truncated or trailing bytes,
+/// invalid headers or widths, malformed span offsets or non-UTF-8 text, nested dictionaries,
+/// and out-of-range dictionary codes.
 pub fn column_from_bytes(name: String, raw: View[Bytes]) -> Result[Column, Fault] {
     settle(isolate(
         fn() -> Result[Column, Fault] {

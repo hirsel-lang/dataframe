@@ -43,10 +43,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/parquet",
                     major: 3,
-                    root: "sha256:d15ba3c0ab095c945efe0ad8c636bd12a9974ddb4d0adb8ce381077f0ea15b1f",
+                    root: "sha256:904124b3a81fd3e09fe22fdd4e202ffc0ff8853f257cb9a821a6296f1f97d0b5",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/parquet",
-                        rev: "b2f397c38817d3f112e25e7466d0874906787445",
+                        rev: "53f234d2168dd3ed56b08b8000519c3f4674cbc5",
                     ),
                     authority: [Tasks],
                 ),
@@ -56,10 +56,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/collections",
                     major: 1,
-                    root: "sha256:ecc248d4753da489732216cb177779e162471cc7d4774fd37ef1fadc1e5fd31c",
+                    root: "sha256:57232e8fe1cafe0fff09bf1f1809716aa393b503dad01a51ec9b7c2c39a5fb5d",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/collections",
-                        rev: "cb04a16d936caae9db034bbdc1e82bd9f0956cbb",
+                        rev: "e43740c87224cabeb23c634c1108900747d5380f",
                     ),
                     authority: [Tasks, Cores],
                 ),
@@ -69,10 +69,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/spill",
                     major: 1,
-                    root: "sha256:fe8ba4cf0c72c38826049acca0ee120938f6eced139f5542b0502ec1d42d50f3",
+                    root: "sha256:8eecafec2eb46d26b1b0911d9318cc78ab37c8eeecb5bb6065a94816a136c362",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/collections",
-                        rev: "f2dbbfb29e64fcb3e1983f4105500bb0ba169a94",
+                        rev: "e43740c87224cabeb23c634c1108900747d5380f",
                         dir: Some("spill"),
                     ),
                     authority: [Dir],
