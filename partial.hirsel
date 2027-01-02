@@ -1,7 +1,9 @@
 /// One reduction per group. Only the distinct aggregate needs to remember the
-/// values themselves, and then only one copy per (group, non-null value).
+/// values themselves, and then only one copy per (group, non-null value). `Short` sums are of
+/// groups that all have a value.
 type Reduction: shareable + cross =
     PerGroup(Shared[Body])
+    | Short(List[i64])
     | Running(List[Total])
     | UniqueValues(Shared[Body], List[u32])
 
@@ -156,13 +158,29 @@ fn measure(b: Shared[Body], rows: Rows, live: NullMask, groups: Groups, a: Agg) 
             }
             PerGroup(shared.new(gather(b, best_rows(b, rows, groups, most))))
         },
-        Sum(_) | Mean(_) => Running(totals(b, rows, groups)),
+        Sum(_) => if let Some(take sums) = short_sums(b, rows, groups) {
+            Short(take sums)
+        } else {
+            Running(totals(b, rows, groups))
+        },
+        Mean(_) => Running(totals(b, rows, groups)),
     }
 }
 
 fn complete_measure(state: Reduction, a: Agg, dtype: DType, n: u64) -> Result[Shared[Body], Fault] {
     match state {
         PerGroup(b) => Ok(shared.share(b)),
+        Short(xs) => Ok(shared.new(
+            if dtype == U64 {
+                let mut words: List[u64] = list.with_capacity(n)
+                for x in xs {
+                    list.push(mut words, bits_of(x))
+                }
+                full_body(U64, n, U64s(take words))
+            } else {
+                full_body(I64, n, I64s(clone(xs)))
+            },
+        )),
         Running(ts) => if let Sum(name) = a {
             Ok(shared.new(sums(name, dtype, ts)?))
         } else {
@@ -184,6 +202,7 @@ fn complete_measure(state: Reduction, a: Agg, dtype: DType, n: u64) -> Result[Sh
 fn plain_measure(b: Shared[Body], rows: Rows, live: NullMask, groups: Groups, a: Agg) -> Reduction {
     match measure(b, rows, live, groups, a) {
         PerGroup(take b) => PerGroup(decoded(b)),
+        Short(take xs) => Short(take xs),
         Running(take ts) => Running(take ts),
         UniqueValues(take b, take gs) => UniqueValues(take b, take gs),
     }
@@ -426,6 +445,32 @@ fn merge_totals(a: List[Total], b: List[Total], g: Groups) -> Reduction {
     Running(take out)
 }
 
+fn widened(sums: List[i64]) -> List[Total] {
+    let mut out: List[Total] = list.with_capacity(list.len(sums))
+    for x in sums {
+        list.push(mut out, total_from_i64(x, 1))
+    }
+    take out
+}
+
+/// Short sums as long as all of them stay so.
+fn merge_short(a: List[i64], b: List[i64], g: Groups) -> Reduction {
+    let mut out: List[i64] = list.with_capacity(g.count)
+    list.append(mut out, a)
+    list.fill(mut out, g.count - list.len(a), 0i64)
+    let mut over = 0i64
+    for i in 0u64 .. list.len(b) {
+        let j = right_group(g, list.len(a), i)
+        let sum = int.wrapping_add(out[j], b[i])
+        over |= (sum ^ out[j]) & (sum ^ b[i])
+        out[j] = sum
+    }
+    if over < 0 {
+        return merge_totals(widened(a), widened(b), g)
+    }
+    Short(take out)
+}
+
 fn merge_counts(a: List[i64], b: List[i64], g: Groups) -> Reduction {
     let mut out: List[i64] = list.with_capacity(g.count)
     list.append(mut out, a)
@@ -501,6 +546,9 @@ fn merge_string_extrema(x: Shared[Body], y: Shared[Body], g: Groups, most: bool)
 fn merge_measure(a: Measure, b: Measure, left: u64, g: Groups) -> Result[Measure, Fault] {
     same_measure(a, b)?
     let state = match (a.state, b.state) {
+        (Short(xs), Short(ys)) => merge_short(xs, ys, g),
+        (Short(xs), Running(ys)) => merge_totals(widened(xs), ys, g),
+        (Running(xs), Short(ys)) => merge_totals(xs, widened(ys), g),
         (Running(xs), Running(ys)) => merge_totals(xs, ys, g),
         (UniqueValues(x, xs), UniqueValues(y, ys)) => merge_distinct(x, xs, y, ys, left, g)?,
         (PerGroup(x), PerGroup(y)) => match a.agg {
@@ -1028,11 +1076,15 @@ fn share_rows(of: ShareList, s: u64) -> List[u32] {
     take rows
 }
 
-/// Appends the keys of share `s`, which ranges hold next to each other.
-fn append_share_keys(mut onto: Body, b: Body, of: ShareList, s: u64) {
+/// Appends the values of share `s`, which a range of keys holds next to each other.
+fn append_share(mut onto: Body, b: Body, of: ShareList, s: u64) {
     let (lo, hi) = (of.ends[s], of.ends[s + 1])
     if !list.is_empty(of.rows) {
         append_plain(mut onto, gather_dense(b, list.slice(of.rows, lo, hi)))
+        return
+    }
+    if b.nulls.nulls != 0 {
+        append_plain(mut onto, gather_dense(b, share_rows(of, s)))
         return
     }
     match onto.data {
@@ -1048,13 +1100,16 @@ fn append_share_keys(mut onto: Body, b: Body, of: ShareList, s: u64) {
         U64s(mut xs) => if let U64s(ys) = b.data {
             list.append(mut xs, list.slice(ys, lo, hi))
         },
-        Flags(..) | F32s(..) | F64s(..) | Vars(..) | Coded(..) | Runs(..) => {},
+        Flags(..) | F32s(..) | F64s(..) | Vars(..) | Coded(..) | Runs(..) => {
+            append_plain(mut onto, gather_dense(b, share_rows(of, s)))
+            return
+        },
     }
     append_nulls(mut onto.nulls, mask_all_valid(hi - lo))
     onto.len += hi - lo
 }
 
-fn append_share_totals(mut onto: List[Total], ts: List[Total], of: ShareList, s: u64) {
+fn append_share_items[T: plain](mut onto: List[T], ts: List[T], of: ShareList, s: u64) {
     let (lo, hi) = (of.ends[s], of.ends[s + 1])
     if list.is_empty(of.rows) {
         list.append(mut onto, list.slice(ts, lo, hi))
@@ -1066,6 +1121,24 @@ fn append_share_totals(mut onto: List[Total], ts: List[Total], of: ShareList, s:
         }
         list.push(mut onto, ts[int.widen(of.rows[i])])
     }
+}
+
+/// The sums of a share, unless one partial's are not short.
+fn short_share(
+    partials: List[GroupPartial],
+    splits: List[Shared[PartSplit]],
+    s: u64,
+    at: u64,
+    held: u64,
+) -> Option[List[i64]] {
+    let mut all: List[i64] = list.with_capacity(held)
+    for i in 0u64 .. list.len(partials) {
+        let Short(xs) = view partials[i].data.metrics[at].state else {
+            return None
+        }
+        append_share_items(mut all, xs, splits[i].groups, s)
+    }
+    Some(take all)
 }
 
 /// One aggregate of a share: every partial's states, merged by `g`.
@@ -1080,11 +1153,27 @@ fn merge_states(
     let first = view partials[0].data.metrics
     let m = view first[at]
     match m.state {
-        Running(_) => {
+        Short(_) | Running(_) => {
+            if let Some(take all) = short_share(partials, splits, s, at, held) {
+                return Ok(
+                    if g.count == held {
+                        Short(take all)
+                    } else {
+                        merge_short([], all, g)
+                    },
+                )
+            }
             let mut all: List[Total] = list.with_capacity(held)
             for i in 0u64 .. list.len(partials) {
-                if let Running(ts) = view partials[i].data.metrics[at].state {
-                    append_share_totals(mut all, ts, splits[i].groups, s)
+                let of = view splits[i].groups
+                match partials[i].data.metrics[at].state {
+                    Running(ts) => append_share_items(mut all, ts, of, s),
+                    Short(xs) => {
+                        let mut some: List[i64] = list.with_capacity(share_size(of, s))
+                        append_share_items(mut some, xs, of, s)
+                        list.append(mut all, widened(some))
+                    },
+                    PerGroup(_) | UniqueValues(..) => {},
                 }
             }
             Ok(merge_totals([], all, g))
@@ -1133,7 +1222,7 @@ fn merge_states(
             let mut all = full_body(b.dtype, 0, empty_data(b.dtype, held))
             for i in 0u64 .. list.len(partials) {
                 if let PerGroup(more) = view partials[i].data.metrics[at].state {
-                    append_plain(mut all, gather_dense(more, share_rows(splits[i].groups, s)))
+                    append_share(mut all, more, splits[i].groups, s)
                 }
             }
             match m.agg {
@@ -1150,6 +1239,9 @@ fn merge_states(
                 Count(_) | CountValid(_) | CountDistinct(_) | Sum(_) | Mean(_) => {
                     let I64s(ns) = view all.data else {
                         return Error(BadColumn(clone(m.name)))
+                    }
+                    if g.count == held {
+                        return Ok(PerGroup(shared.new(take all)))
                     }
                     Ok(merge_counts([], ns, g))
                 },
@@ -1178,7 +1270,7 @@ fn merge_share(
         let t = key.body.dtype
         let mut all = full_body(t, 0, empty_data(t, held))
         for i in 0u64 .. list.len(partials) {
-            append_share_keys(mut all, partials[i].data.keys[at].body, splits[i].groups, s)
+            append_share(mut all, partials[i].data.keys[at].body, splits[i].groups, s)
         }
         list.push(mut keys, column(clone(key.name), take all))
         at += 1

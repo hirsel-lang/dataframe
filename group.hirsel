@@ -797,6 +797,78 @@ fn clear_tallies(mut ts: List[Tally], spread: bool, mut out: List[Total]) noallo
     }
 }
 
+/// Every one of these integers is in `-2^k .. 2^k` for the returned `k`, which is 64 for unsigned
+/// words above `I64_MAX`.
+fn word_width(w: List[u64], f: Family) -> u64 noalloc {
+    if f == Signed {
+        return signed_width(w)
+    }
+    let mut all = 0u64
+    for x in w {
+        all |= x
+    }
+    64 - int.widen(int.leading_zeros(all))
+}
+
+/// Adds rows of ascending groups to a running total, which it leaves at each group's last row.
+fn run_totals(mut sums: List[i64], ids: View[List[u32]], w: List[u64], start: i64) -> i64 noalloc {
+    let mut total = start
+    for i in 0u64 .. list.len(w) {
+        total = int.wrapping_add(total, signed_of(w[i]))
+        sums[int.widen(ids[i])] = total
+    }
+    total
+}
+
+/// The integer sums of many groups, if every group has a value and no sum can reach `SMALL_SUM`.
+fn short_sums(b: Body, rows: Rows, groups: Groups) -> Option[List[i64]] {
+    let f = family(b.dtype)
+    if f == Real || groups.whole || groups.count <= FEW_GROUPS || b.nulls.nulls != 0 {
+        return None
+    }
+    let n = row_total(rows)
+    let mut sums = list.filled(groups.count, 0i64)
+    let mut reach = 0u64
+    let mut total = 0i64
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(lo + BLOCK, n)
+        load(b, rows, lo, hi, mut w, mut known)
+        if !all_known(known, hi - lo) {
+            return None
+        }
+        let width = word_width(w, f)
+        if width > 50 {
+            return None
+        }
+        reach += (hi - lo) << width
+        if reach >= SMALL_SUM {
+            return None
+        }
+        let ids = list.slice(groups.ids, lo, hi)
+        if groups.ascending {
+            total = run_totals(mut sums, ids, w, total)
+        } else {
+            for i in 0u64 .. list.len(w) {
+                let at: u64 = int.widen(ids[i])
+                sums[at] = int.wrapping_add(sums[at], signed_of(w[i]))
+            }
+        }
+        lo = hi
+    }
+    if groups.ascending {
+        let mut before = 0i64
+        for g in 0u64 .. groups.count {
+            let upto = sums[g]
+            sums[g] = int.wrapping_sub(upto, before)
+            before = upto
+        }
+    }
+    Some(take sums)
+}
+
 /// Integer totals of many groups. Blocks of small values add up in one word for each group.
 fn grouped_totals(b: Body, rows: Rows, groups: Groups, f: Family, mut out: List[Total]) {
     let n = row_total(rows)
@@ -811,7 +883,7 @@ fn grouped_totals(b: Body, rows: Rows, groups: Groups, f: Family, mut out: List[
         load(b, rows, lo, hi, mut w, mut known)
         let ids = list.slice(groups.ids, lo, hi)
         let width = if all_known(known, hi - lo) {
-            signed_width(w)
+            word_width(w, f)
         } else {
             63
         }

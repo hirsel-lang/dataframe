@@ -238,6 +238,18 @@ fn check_ranges(c: SplitCase, rows: List[Row], aggs: List[(String, Agg)]) -> Res
     check_shares(by_first_key(all), 3, cuts, names, ref_split_groups(sorted, [key]))
 }
 
+fn in_shares(all: List[GroupPartial], shares: u64, cuts: List[u64]) -> Result[Frame, Fault] {
+    let mut splits: List[Shared[PartSplit]] = list.new()
+    for p in all {
+        list.push(mut splits, shared.new(split_partial(p, shares, cuts)))
+    }
+    let mut frames: List[Frame] = list.new()
+    for s in 0u64 .. shares {
+        list.push(mut frames, merge_share(all, splits, s)?)
+    }
+    frame_concat(frames)
+}
+
 /// The groups of `all` merged by key share, whose order between shares is free.
 fn check_shares(
     all: List[GroupPartial],
@@ -246,16 +258,7 @@ fn check_shares(
     names: List[String],
     expected: List[Row],
 ) -> Result[(), String] {
-    let mut splits: List[Shared[PartSplit]] = list.new()
-    for p in all {
-        list.push(mut splits, shared.new(split_partial(p, shares, cuts)))
-    }
-    let mut frames: List[Frame] = list.new()
-    for s in 0u64 .. shares {
-        let some = result.unwrap(merge_share(all, splits, s))
-        list.push(mut frames, take some)
-    }
-    let got = result.unwrap(frame_concat(frames))
+    let got = result.unwrap(in_shares(all, shares, cuts))
     if shares == 1 {
         return by_cells(got, names, expected)
     }
@@ -862,6 +865,227 @@ fn whole_sum(h: Halves) -> Option[i64] {
         return None
     }
     Some(high * 4294967296 + (h.low & 4294967295))
+}
+
+type SumCase {
+    seed: u64,
+    rows: u64,
+    groups: u64,
+    /// Bits of the random part of a value.
+    bits: u64,
+    unsigned: bool,
+    /// Added to every value, and then none is negative.
+    base: u64,
+    encoding: u64,
+    nulls: bool,
+    /// Keys in order, and then also whether each batch holds a range of them.
+    sorted: bool,
+    apart: bool,
+    /// Most rows have the first key.
+    heavy: bool,
+}
+
+fn sum_cases() -> std.prop.Gen[SumCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> SumCase {
+            let widths: List[u64] = [7, 40, 50, 51, 53, 60, 62, 64]
+            let sizes: List[u64] = [3, 300, 1200]
+            let size = sizes[std.prop.below(mut s, 3)]
+            let bits = widths[std.prop.below(mut s, 8)]
+            let unsigned = std.prop.weighted(mut s, 1, 2)
+            let top = unsigned && std.prop.weighted(mut s, 1, 3)
+            SumCase(
+                seed: std.prop.word(mut s),
+                rows: 1 + std.prop.below(mut s, 4000),
+                groups: 1 + std.prop.below(mut s, size),
+                bits,
+                unsigned,
+                base: if top {
+                    int.U64_MAX - (int.U64_MAX >> (64 - bits))
+                } else {
+                    0
+                },
+                encoding: std.prop.below(mut s, 4),
+                nulls: std.prop.weighted(mut s, 1, 2),
+                sorted: std.prop.weighted(mut s, 1, 2),
+                apart: std.prop.weighted(mut s, 1, 2),
+                heavy: std.prop.weighted(mut s, 1, 4),
+            )
+        },
+        fn(c: SumCase, mut out: String) {
+            string.push(
+                mut out, "seed \(c.seed) rows \(c.rows) groups \(c.groups) bits \(c.bits) unsigned \(c.unsigned) base \(c.base) encoding \(c.encoding) nulls \(c.nulls) sorted \(c.sorted) apart \(c.apart) heavy \(c.heavy)",
+            )
+        },
+    )
+}
+
+fn add_word_half(mut h: Halves, w: u64) {
+    h.high += int.narrow(w >> 32)
+    h.low += int.narrow(w & 4294967295)
+}
+
+fn check_sums(c: SumCase) -> Result[(), String] {
+    let mut seed = c.seed
+    let mut keys: List[List[i64]] = [[], [], []]
+    let mut words: List[List[u64]] = [[], [], []]
+    let mut valid: List[Bytes] = [[], [], []]
+    let mut sums: List[Halves] = list.filled(c.groups, Halves(high: 0, low: 0))
+    let mut rows: List[i64] = list.filled(c.groups, 0i64)
+    let mut seen: List[u64] = list.filled(c.groups, 0u64)
+    let mut least: List[u64] = list.filled(c.groups, 0u64)
+    let flip = if c.unsigned {
+        0
+    } else {
+        SIGN
+    }
+    for i in 0u64 .. c.rows {
+        let key = if c.sorted {
+            i * c.groups / c.rows
+        } else if c.heavy && i % 8 != 0 {
+            0
+        } else {
+            next(mut seed) % c.groups
+        }
+        let part = if c.apart {
+            i * 3 / c.rows
+        } else {
+            i % 3
+        }
+        let mut word = ((next(mut seed) << 31) ^ next(mut seed)) >> (64 - c.bits)
+        if !c.unsigned && c.base == 0 && c.bits < 64 && next(mut seed) % 2 == 0 {
+            word = int.wrapping_neg(word)
+        }
+        word += c.base
+        let known = !c.nulls || next(mut seed) % 3 != 0
+        list.push(mut keys[part], int.narrow(key))
+        list.push(mut words[part], word)
+        list.push(
+            mut valid[part],
+            if known {
+                1
+            } else {
+                0
+            },
+        )
+        rows[key] += 1
+        if known {
+            if seen[key] == 0 || word ^ flip < least[key] ^ flip {
+                least[key] = word
+            }
+            seen[key] += 1
+            if c.unsigned {
+                add_word_half(mut sums[key], word)
+            } else {
+                add_half(mut sums[key], signed_of(word))
+            }
+        }
+    }
+    let mut expected: List[Row] = list.new()
+    let mut over = false
+    for g in 0u64 .. c.groups {
+        if rows[g] == 0 {
+            continue
+        }
+        let sum: parquet.Cell = if seen[g] == 0 {
+            Missing
+        } else if c.unsigned {
+            let h = sums[g]
+            let high = h.high + (h.low >> 32)
+            over = over || high > 4294967295
+            Unsigned((bits_of(high) << 32) | bits_of(h.low & 4294967295))
+        } else if let Some(x) = whole_sum(sums[g]) {
+            Signed(x)
+        } else {
+            over = true
+            Missing
+        }
+        let low: parquet.Cell = if seen[g] == 0 {
+            Missing
+        } else if c.unsigned {
+            Unsigned(least[g])
+        } else {
+            Signed(signed_of(least[g]))
+        }
+        list.push(mut expected, [Signed(int.narrow(g)), take sum, Signed(rows[g]), take low])
+    }
+    let mut all: List[GroupPartial] = list.new()
+    for part in 0u64 .. 3 {
+        let n = list.len(words[part])
+        let mut signed: List[i64] = list.with_capacity(n)
+        for w in words[part] {
+            list.push(mut signed, signed_of(w))
+        }
+        let mask = mask_from_byte_flags(valid[part])
+        let v = if c.unsigned {
+            column("v", Body(dtype: U64, len: n, nulls: take mask, data: U64s(clone(words[part]))))
+        } else {
+            encoded(result.unwrap(col_i64("v", take signed, Some(take mask))), c.encoding)
+        }
+        let f = result.unwrap(frame_new([signed_column("k", clone(keys[part])), take v]))
+        let p = result
+            .unwrap(partial_group_by(
+            f,
+            ["k"],
+            [("s", Sum("v")), ("n", Count("v")), ("low", Min("v"))],
+        ))
+        list.push(mut all, take p)
+    }
+    let pair = result.unwrap(merge_groups(all[0], all[1]))
+    let mut got: List[
+        Result[Frame, Fault],
+    ] = [
+        finish_groups(result.unwrap(merge_groups(pair, all[2]))),
+        in_shares(all, 1, []),
+        in_shares(all, 3, []),
+    ]
+    if c.sorted {
+        let (a, b) = (c.groups / 3, c.groups / 2)
+        list.push(mut got, in_shares(all, 3, [a ^ SIGN, b ^ SIGN]))
+    }
+    for take answer in got {
+        if let Error(SumOverflow("v")) = answer {
+            if !over {
+                return Error("an overflow that is none")
+            }
+            continue
+        }
+        if over {
+            return Error("missed an overflow")
+        }
+        let f = result.unwrap(frame_sort(result.unwrap(take answer), [("k", false, NullsLast)]))
+        holds(f, ["k", "s", "n", "low"], expected)?
+    }
+    Ok(())
+}
+
+/// Catches a compact sum that is kept when it may not fit, a large unsigned value that is taken
+/// for a negative one, a group without values that gets a sum, a merge that drops a carry,
+/// and a share that forgets which groups have no least value.
+@test
+fn merged_sums_are_exact_or_refused() -> Result[(), String] {
+    // Values just below 2^50. First each batch's greatest sum fits but all three together do
+    // not, and then a batch alone passes 2^64.
+    for rows in [12000u64, 57000u64] {
+        check_sums(SumCase(
+            seed: 7,
+            rows,
+            groups: 600,
+            bits: 20,
+            unsigned: false,
+            base: (1u64 << 50) - (1u64 << 20),
+            encoding: 0,
+            nulls: false,
+            sorted: false,
+            apart: true,
+            heavy: true,
+        ))?
+    }
+    let mut cfg = std.prop.config()
+    cfg.cases = 600
+    cfg.case_bytes = 16 * 1024 * 1024
+    cfg.case_steps = 30000000
+    result_of(std.prop.check(cfg, sum_cases(), check_sums))
 }
 
 type FewGroup {
