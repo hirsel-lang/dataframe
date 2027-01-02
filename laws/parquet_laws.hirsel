@@ -1838,13 +1838,14 @@ fn parts_and_sizes_of_page_strings_match_copied_columns(
 
 fn numeric_page(
     g: parquet.ColumnGroup,
-    test: (FrequencyFeed, String, bool),
+    test: (FrequencyFeed, FrequencyFeed, String, bool),
 ) -> Result[(), FrequencyError] {
     assert(is_dict(g, 0) == (parquet.group_index(g) != 0))
-    if test.2 {
-        feed_parquet_frequencies(test.0, g, [clone(test.1)], Some("real"), ["value"], [], [])
+    if test.3 {
+        feed_parquet_frequencies(test.0, g, [clone(test.2)], Some("real"), ["value"], [], [])
     } else {
-        feed_parquet_counts(test.0, g, [clone(test.1)], None)
+        feed_parquet_counts(test.0, g, [clone(test.2)], None)?
+        feed_parquet_counts(test.1, g, [clone(test.2)], None)
     }
 }
 
@@ -1878,6 +1879,8 @@ fn numeric_pages_match_selected_rows_through_spill(_fixtures: Dir, scratch: Dir,
                     1 => int.I64_MIN,
                     2 => int.I64_MAX,
                     3 => signed_of(NULL_WORD ^ SIGN),
+                    // None of these passes the filter.
+                    9 | 26 | 43 => int.narrow(k + group * 5000),
                     _ => int.narrow(k + group),
                 }
                 parquet.push_i64(mut w, id)
@@ -1922,6 +1925,7 @@ fn numeric_pages_match_selected_rows_through_spill(_fixtures: Dir, scratch: Dir,
         pairs,
     ) in [("id", 0u64, false), ("real", 1u64, false), ("id", 0u64, true), ("value", 2u64, false)] {
         let table = frequency_input(tasks, scratch, 32768, 1, row_counts(pairs))
+        let alone = frequency_input(tasks, scratch, 32768, 1, GroupsAlone)
         let checked = result
             .unwrap(parquet.fold_column_groups(
             file,
@@ -1929,13 +1933,15 @@ fn numeric_pages_match_selected_rows_through_spill(_fixtures: Dir, scratch: Dir,
             raw,
             [],
             l,
-            (frequency_feed(table), clone(name), pairs),
+            (frequency_feed(table), frequency_feed(alone), clone(name), pairs),
             numeric_page,
         ))
         for take answer in take checked {
             result.unwrap(take answer)
         }
         let got = result.unwrap(finish_frequencies(take table, list.len(rows), ByKey))
+        let (groups, _) = result.unwrap(count_frequencies(take alone))
+        assert(pairs || groups == list.len(got.top))
         if col == 0 {
             assert(got.io.blocks > 0)
         }

@@ -837,6 +837,12 @@ fn external_groups_count_more_numbers_than_one_delivery_holds(
     for i in 0u64 .. 140000 {
         list.push(mut numbers, int.narrow(i))
     }
+    // Without repeats a set gets as full as it can. Squares also crowd it here and there.
+    let mut squares: List[i64] = []
+    for i in 0u64 .. 140000 {
+        list.push(mut squares, int.narrow(i * i))
+    }
+    let once = result.unwrap(frame_new([result.unwrap(col_i64("n", take squares, None))]))
     for i in 0u64 .. 140000 {
         list.push(mut numbers, int.narrow(i / 2))
     }
@@ -857,20 +863,27 @@ fn external_groups_count_more_numbers_than_one_delivery_holds(
     result.unwrap(feed_frequencies(frequency_feed(pairs), f, [], Some("n"), [], []))
     let all = result.unwrap(finish_frequencies(take pairs, 1, MostRows))
     assert(list.len(all.top) == 1 && all.top[0].rows == 280000 && all.top[0].distinct == 140000)
-    // No row and the least number are groups too. The least budget holds no part at once.
-    let few: List[i64] = [0, int.I64_MIN, 0, int.I64_MIN, int.I64_MAX]
-    let odd = result.unwrap(col_i64("n", take few, Some(mask_from_byte_flags([1, 1, 0, 1, 1]))))
+    // No number, the word in its place and the least number are groups too. The least budget holds no part at once.
+    let odd_one = signed_of(NULL_WORD ^ SIGN)
+    let few: List[i64] = [0, int.I64_MIN, 0, int.I64_MIN, int.I64_MAX, odd_one]
+    let odd = result.unwrap(col_i64("n", take few, Some(mask_from_byte_flags([1, 1, 0, 1, 1, 1]))))
     let others = result.unwrap(frame_new([take odd]))
     for (
         budget,
         counts,
-    ) in [(1048576u64, GroupsAlone), (1048576u64, GroupRows), (16384u64, GroupsAlone)] {
+        many,
+    ) in [
+        (1048576u64, GroupsAlone, clone(f)),
+        (1048576u64, GroupRows, clone(f)),
+        (16384u64, GroupsAlone, clone(f)),
+        (1048576u64, GroupsAlone, clone(once)),
+    ] {
         let t = frequency_input(tasks, scratch, budget, 2, counts)
-        for part in [clone(f), clone(others)] {
+        for part in [clone(many), clone(others)] {
             result.unwrap(feed_frequencies(frequency_feed(t), part, ["n"], None, [], []))
         }
         let (groups, _) = result.unwrap(count_frequencies(take t))
-        assert(groups == 140003)
+        assert(groups == 140004)
     }
 }
 
