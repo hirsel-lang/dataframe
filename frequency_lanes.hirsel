@@ -866,20 +866,27 @@ type Emitter {
     shape: Shape,
     table: GroupTable,
     block: List[u64],
+    parts: PartitionRoom,
 }
 
-fn send_rows(out: Emitter, set: RowSet) -> Result[(), LaneFault] {
-    for take part in partition_rows(out.shape, rows_by_column(out.shape, set)) {
+fn send_rows(
+    layout: RunLayout,
+    owners: Client[Delivery],
+    s: Shape,
+    set: RowSet,
+    mut room: PartitionRoom,
+) -> Result[(), LaneFault] {
+    for take part in partition_rows(s, rows_by_column(s, set), mut room) {
         let mut rows = take part
-        own_partitions(out.shape, mut rows, set.chars)
-        let block = RowBlock(layout: clone(out.layout), hot: None, rows: shared.new(take rows))
-        conn.send(out.owners, Records(take block)) ?=> |_| Abandoned
+        own_partitions(s, mut rows, set.chars)
+        let block = RowBlock(layout: clone(layout), hot: None, rows: shared.new(take rows))
+        conn.send(owners, Records(take block)) ?=> |_| Abandoned
     }
     Ok(())
 }
 
 fn send_groups(mut out: Emitter) -> Result[(), LaneFault] {
-    send_rows(out, out.table.rows)?
+    send_rows(out.layout, out.owners, out.shape, out.table.rows, mut out.parts)?
     clear_groups(out.shape, mut out.table) ?=> |e| Reduce(take e)
     Ok(())
 }
@@ -893,7 +900,7 @@ fn group_pairs(mut out: Emitter, chars: Bytes) -> Result[(), LaneFault] {
             if out.table.groups == 0 {
                 let mut alone = new_rows()
                 append_row(out.shape, mut alone, out.block, chars, at * out.shape.width)
-                send_rows(out, alone)?
+                send_rows(out.layout, out.owners, out.shape, alone, mut out.parts)?
                 at += 1
             } else {
                 send_groups(mut out)?
@@ -1194,6 +1201,7 @@ fn run_lane(take job: LaneJob) -> Result[LaneAnswer, LaneFault] {
             shape: clone(keyed),
             table: take groups,
             block: [],
+            parts: open_parts(),
         )
         let mut sink = PairSink(out: take out, best: take best)
         let pairs = key_view(shape)

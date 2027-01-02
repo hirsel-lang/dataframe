@@ -1,6 +1,6 @@
 /// Rows for a block by column: column w has word w of every row. Their long strings stay
 /// where they are until the block leaves, and take `texts` bytes there.
-type OutRows {
+type OutRows: cross {
     columns: List[List[u64]],
     rows: u64,
     texts: u64,
@@ -437,13 +437,24 @@ fn place_words(
     }
 }
 
-type PartitionRoom {
+type PartitionRoom: cross {
     hashes: List[u64],
     rest: List[u64],
     from: List[u64],
     to: List[u64],
     codes: List[u16],
     counts: List[u64],
+}
+
+fn open_parts() -> PartitionRoom {
+    PartitionRoom(
+        hashes: list.filled(PROBE, 0u64),
+        rest: list.filled(PROBE, 0u64),
+        from: list.filled(PROBE, 0u64),
+        to: list.filled(PROBE, 0u64),
+        codes: [],
+        counts: list.filled(PARTITIONS * 4, 0u64),
+    )
 }
 
 /// The rows with codes that `mask` turns into `want`, in the order of their partitions.
@@ -470,7 +481,7 @@ fn gather_rows(
     }
     let mut out = new_rows()
     list.fill(mut out.words, bounds[PARTITIONS] * packed.width, 0u64)
-    let n = list.len(room.codes)
+    let n = rows.rows
     let mut lo = 0u64
     while lo < n {
         let wanted = order.min(PROBE, n - lo)
@@ -563,16 +574,12 @@ fn hash_columns(s: Shape, rows: OutRows, lo: u64, n: u64, mut hashes: List[u64])
 
 /// Puts rows in the order of their partitions, packed ones apart if most are. Their long
 /// strings stay where they are until `own_partitions` or a loop like it copies them.
-fn partition_rows(s: Shape, rows: OutRows) -> List[RunRows] {
+fn partition_rows(s: Shape, rows: OutRows, mut room: PartitionRoom) -> List[RunRows] {
     let n = rows.rows
-    let mut room = PartitionRoom(
-        hashes: list.filled(PROBE, 0u64),
-        rest: list.filled(PROBE, 0u64),
-        from: list.filled(PROBE, 0u64),
-        to: list.filled(PROBE, 0u64),
-        codes: list.filled(n, 0u16),
-        counts: list.filled(PARTITIONS * 4, 0u64),
-    )
+    list.fill_slice(mut room.counts, 0, PARTITIONS * 4, 0u64)
+    if list.len(room.codes) < n {
+        list.fill(mut room.codes, n - list.len(room.codes), 0u16)
+    }
     let mut fields: List[PackedField] = []
     if s.packs {
         fields = packed_fields(s, true)

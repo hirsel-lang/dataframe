@@ -14,7 +14,7 @@ fn only_number(s: Shape) -> bool noalloc {
 /// Rows on their way to the lanes: the first `alone` numbers of `singles`, and whole rows in
 /// the first `many` words of `counted`. The block that comes next is in `words` and `marks`,
 /// and its runs start at `starts`. `bare` rows need not tell how many they stand for.
-type NumberRows {
+type NumberRows: cross {
     singles: List[u64],
     alone: u64,
     counted: List[u64],
@@ -26,20 +26,18 @@ type NumberRows {
     bare: bool,
 }
 
-/// Room for blocks of at most `n` rows together before they all have to leave.
-fn open_number_rows(feed: FrequencyFeed, n: u64) -> NumberRows {
-    let singles = order.min(n, NUMBER_BYTES / 8) + BLOCK
-    let counted = order.min(n * 2, NUMBER_BYTES / 8) + BLOCK * 2
+fn open_number_rows(bare: bool) -> NumberRows {
+    let singles = NUMBER_BYTES / 8 + BLOCK
     NumberRows(
         singles: list.filled(singles, 0u64),
         alone: 0,
-        counted: list.filled(counted, 0u64),
+        counted: list.filled(singles + BLOCK, 0u64),
         many: 0,
         words: [],
         marks: list.filled(BLOCK, 0u64),
         starts: list.filled(BLOCK + 1, 0u64),
         codes: list.filled(singles, 0u8),
-        bare: feed.counts == GroupsAlone,
+        bare,
     )
 }
 
@@ -299,17 +297,17 @@ fn part_number_rows(words: List[u64], n: u64, width: u64, mut codes: List[u8]) -
 
 /// Sends the rows of each kind that take `least` bytes or more.
 fn send_number_rows(
-    feed: FrequencyFeed,
+    gate: FeedGate,
     layout: RunLayout,
     mut t: NumberRows,
     least: u64,
 ) -> Result[(), FrequencyError] {
     if t.alone * 8 >= least {
-        send_block(feed, layout, None, part_number_rows(t.singles, t.alone, 1, mut t.codes))?
+        send_block(gate, layout, None, part_number_rows(t.singles, t.alone, 1, mut t.codes))?
         t.alone = 0
     }
     if t.many * 8 >= least {
-        send_block(feed, layout, None, part_number_rows(t.counted, t.many / 2, 2, mut t.codes))?
+        send_block(gate, layout, None, part_number_rows(t.counted, t.many / 2, 2, mut t.codes))?
         t.many = 0
     }
     Ok(())
@@ -317,14 +315,14 @@ fn send_number_rows(
 
 /// Sends `n` rows of the number at `field`.
 fn feed_number_rows(
-    feed: FrequencyFeed,
+    gate: FeedGate,
     layout: RunLayout,
     input: RowInput,
     field: RowField,
     n: u64,
+    mut room: LoadRoom,
+    mut t: NumberRows,
 ) -> Result[(), FrequencyError] {
-    let mut t = open_number_rows(feed, n)
-    let mut room = open_room()
     let mut lo = 0u64
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
@@ -332,26 +330,26 @@ fn feed_number_rows(
         load_numbers(input, field, lo, hi, mut room, mut t.words, mut t.marks, 1 << COUNT_BITS)
         let runs = list_runs(t.words, t.marks, hi - lo, mut t.starts)
         put_runs(mut t, runs)
-        send_number_rows(feed, layout, mut t, NUMBER_BYTES)?
+        send_number_rows(gate, layout, mut t, NUMBER_BYTES)?
         lo = hi
     }
-    send_number_rows(feed, layout, mut t, 1)
+    send_number_rows(gate, layout, mut t, 1)
 }
 
 /// Sends the numbers in a dictionary that `counts` of `n` rows have.
 fn feed_entries(
-    feed: FrequencyFeed,
+    gate: FeedGate,
     layout: RunLayout,
     g: parquet.ColumnGroup,
     c: u64,
     t: DType,
     counts: List[u64],
     n: u64,
+    mut out: NumberRows,
 ) -> Result[(), FrequencyError] {
     let low = parquet.col_dict_u32(g, c)
     let high = parquet.col_dict_u64(g, c)
     let size = list.len(counts)
-    let mut out = open_number_rows(feed, size + 1)
     let mut lo = 0u64
     while lo < size {
         let count = order.min(BLOCK, size - lo)
@@ -359,14 +357,14 @@ fn feed_entries(
         list.fill(mut out.words, count, 0u64)
         load_dictionary(low, high, t, lo, mut out.words)
         put_entries(mut out, counts, lo, count)
-        send_number_rows(feed, layout, mut out, NUMBER_BYTES)?
+        send_number_rows(gate, layout, mut out, NUMBER_BYTES)?
         lo += count
     }
     let missing = n - total_count(counts)
     if missing > 0 {
         put_missing(mut out, missing)
     }
-    send_number_rows(feed, layout, mut out, 1)
+    send_number_rows(gate, layout, mut out, 1)
 }
 
 // A lane keeps groups of one number without an index. `rows` of its table are the slots, and

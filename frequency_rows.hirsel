@@ -44,7 +44,7 @@ type TextField: plain {
     source: u64,
 }
 
-type Shape {
+type Shape: cross {
     keys: List[KeyField],
     texts: List[TextField],
     hashed: bool,

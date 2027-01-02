@@ -59,11 +59,59 @@ pub opaque type FrequencyTable {
     router: Option[Router],
 }
 
-/// Adds rows to one table. Each unit that reads input takes its own.
+/// Adds rows to one table. Each unit that reads input takes its own, and a feed that takes
+/// many inputs uses its working memory again.
 pub opaque type FrequencyFeed: cross {
+    gate: FeedGate,
+    desk: Option[FeedDesk],
+}
+
+/// The way to the lanes.
+type FeedGate: cross {
     counts: FrequencyCounts,
     lanes: Client[Delivery],
     router: Option[Client[Route]],
+}
+
+/// What a feed works with while its inputs have one layout. Nothing in it outlives an input
+/// but the keys that all feeds of a table agree are hot.
+type FeedDesk: cross {
+    layout: RunLayout,
+    shape: Shape,
+    routes: bool,
+    hot: Option[Shared[List[u64]]],
+    room: LoadRoom,
+    rows: DeskRows,
+}
+
+type DeskRows: cross = Numbers(NumberRows) | Mixed(NearRows, OutRows, PartitionRoom)
+
+fn open_desk(gate: FeedGate, layout: RunLayout) -> FeedDesk {
+    let s = row_shape(layout, true)
+    let routes = routes_keys(s, layout)
+    let rows = if only_number(s) {
+        Numbers(open_number_rows(gate.counts == GroupsAlone))
+    } else {
+        Mixed(open_near(s, routes), open_rows(s, SEND_BYTES / 8 / s.width + BLOCK), open_parts())
+    }
+    FeedDesk(
+        layout: clone(layout),
+        shape: take s,
+        routes,
+        hot: None,
+        room: open_room(),
+        rows: take rows,
+    )
+}
+
+/// The desk of a feed for inputs of this layout.
+fn take_desk(mut feed: FrequencyFeed, layout: RunLayout) -> FeedDesk {
+    if let Some(take desk) = replace(mut feed.desk, None) {
+        if same_layout(desk.layout, layout) {
+            return desk
+        }
+    }
+    open_desk(feed.gate, layout)
 }
 
 /// Starts the lanes. Each takes an equal share of the memory and scratch. With
@@ -100,7 +148,7 @@ pub fn frequencies(
 }
 
 pub fn frequency_feed(table: FrequencyTable) -> FrequencyFeed {
-    FrequencyFeed(
+    let gate = FeedGate(
         counts: table.counts,
         lanes: conn.client(table.intake.entry),
         router: match table.router {
@@ -108,6 +156,7 @@ pub fn frequency_feed(table: FrequencyTable) -> FrequencyFeed {
             None => None,
         },
     )
+    FrequencyFeed(gate: take gate, desk: None)
 }
 
 /// A column computed from the fields of a Parquet group. `Computed` has a value per
@@ -434,7 +483,7 @@ fn put_all(mut out: List[u64], at: u64, width: u64, word: u64, n: u64) noalloc {
 }
 
 /// Room for what a block of rows reads on the way.
-type LoadRoom {
+type LoadRoom: cross {
     known: List[u64],
     places: List[u32],
 }
@@ -703,7 +752,7 @@ const NEAR_SLOTS: u64 = 8192
 
 /// The key words of a block of rows. Only strings have places and a second word, and only
 /// keys past HEAD_FLAGS have marks of their own.
-type KeyColumn {
+type KeyColumn: cross {
     places: List[u32],
     first: List[u64],
     second: List[u64],
@@ -715,7 +764,7 @@ type KeyColumn {
 /// Run i goes to word `to[i]` of the outgoing block. Without `slots`,
 /// only adjacent rows combine and nothing is hashed. `leads` are the hashes of all key fields
 /// but the last, if anything needs them.
-type NearRows {
+type NearRows: cross {
     slots: List[u64],
     leads: List[u64],
     keys: List[KeyColumn],
@@ -758,7 +807,6 @@ fn open_near(s: Shape, leads: bool) -> NearRows {
     let mut slots: List[u64] = []
     if s.hashed || list.is_empty(s.keys) || list.len(s.keys) > 2 {
         slots = list.filled(NEAR_SLOTS * 2, 0u64)
-        forget_rows(mut slots)
     }
     NearRows(
         slots: take slots,
@@ -1326,30 +1374,25 @@ fn place_keys(
 // frame.
 const SEND_BYTES: u64 = 1048576
 
-/// Rows for a block, of which `left` at most are still to come.
-fn open_block(s: Shape, left: u64) -> OutRows {
-    open_rows(s, order.min(left, SEND_BYTES / 8 / s.width + BLOCK))
-}
-
 fn block_full(s: Shape, out: OutRows) -> bool noalloc {
     out.rows * s.width * 8 + out.texts >= SEND_BYTES
 }
 
 fn send_block(
-    feed: FrequencyFeed,
+    gate: FeedGate,
     layout: RunLayout,
     hot: Option[Shared[List[u64]]],
     take rows: RunRows,
 ) -> Result[(), FrequencyError] {
     let block = RowBlock(layout: clone(layout), hot: clone(hot), rows: shared.new(take rows))
-    conn.send(feed.lanes, Records(take block)) ?=> |_| Stopped
+    conn.send(gate.lanes, Records(take block)) ?=> |_| Stopped
     Ok(())
 }
 
 /// Sends the layout alone.
-fn send_none(feed: FrequencyFeed, layout: RunLayout) -> Result[(), FrequencyError] {
+fn send_none(gate: FeedGate, layout: RunLayout) -> Result[(), FrequencyError] {
     send_block(
-        feed,
+        gate,
         layout,
         None,
         RunRows(
@@ -1363,18 +1406,19 @@ fn send_none(feed: FrequencyFeed, layout: RunLayout) -> Result[(), FrequencyErro
 
 /// Sends rows whose long strings are in the columns they came from.
 fn send_rows_of(
-    feed: FrequencyFeed,
+    gate: FeedGate,
     layout: RunLayout,
     hot: Option[Shared[List[u64]]],
     s: Shape,
     input: RowInput,
     fields: RowFields,
     mut out: OutRows,
+    mut parts: PartitionRoom,
 ) -> Result[(), FrequencyError] {
-    for take part in partition_rows(s, out) {
+    for take part in partition_rows(s, out, mut parts) {
         let mut rows = take part
         if rows.packing != Whole {
-            send_block(feed, layout, hot, take rows)?
+            send_block(gate, layout, hot, take rows)?
             continue
         }
         for p in 0u64 .. PARTITIONS {
@@ -1386,7 +1430,7 @@ fn send_rows_of(
             }
             rows.texts[p + 1] = list.len(rows.set.chars)
         }
-        send_block(feed, layout, hot, take rows)?
+        send_block(gate, layout, hot, take rows)?
     }
     clear_out(mut out)
     Ok(())
@@ -1421,7 +1465,7 @@ fn ordered_sum(t: DType) -> Option[(u64, u64)] noalloc {
 
 /// Sends the strings in a dictionary that `counts` of `n` rows have.
 fn feed_words(
-    feed: FrequencyFeed,
+    gate: FeedGate,
     layout: RunLayout,
     s: Shape,
     input: RowInput,
@@ -1429,12 +1473,13 @@ fn feed_words(
     g: parquet.ColumnGroup,
     counts: List[u64],
     n: u64,
+    mut out: OutRows,
+    mut parts: PartitionRoom,
 ) -> Result[(), FrequencyError] {
     let c = fields.cells[0].column
     let data = parquet.col_raw_bytes(g, c)
     let offsets = parquet.col_var_offsets(g, c)
     let mut missing = n
-    let mut out = open_block(s, list.len(counts) + 1)
     for i in 0u64 .. list.len(counts) {
         let count = counts[i]
         if count == 0 {
@@ -1447,13 +1492,13 @@ fn feed_words(
             out.texts += text_length(first)
         }
         if block_full(s, out) {
-            send_rows_of(feed, layout, None, s, input, fields, mut out)?
+            send_rows_of(gate, layout, None, s, input, fields, mut out, mut parts)?
         }
     }
     if missing > 0 {
         put_word(mut out, 0, 1, text_hash(0, 1, data), missing | (1u64 << COUNT_BITS))
     }
-    send_rows_of(feed, layout, None, s, input, fields, mut out)
+    send_rows_of(gate, layout, None, s, input, fields, mut out, mut parts)
 }
 
 fn put_word(mut out: OutRows, first: u64, second: u64, hash: u64, head: u64) {
@@ -1673,10 +1718,10 @@ fn lead_hashes(hot: List[u64], leads: List[u64], n: u64, mut hashes: List[u64]) 
 }
 
 fn agree_hot(
-    feed: FrequencyFeed,
+    gate: FeedGate,
     take offer: List[u64],
 ) -> Result[Option[Shared[List[u64]]], FrequencyError] {
-    let Some(router) = view feed.router else {
+    let Some(router) = view gate.router else {
         return Ok(None)
     }
     let (
@@ -1690,40 +1735,36 @@ fn agree_hot(
 
 /// Folds any rows into equal ones near them before they travel.
 fn feed_near(
-    feed: FrequencyFeed,
+    gate: FeedGate,
     layout: RunLayout,
     s: Shape,
     input: RowInput,
     mut fields: RowFields,
     n: u64,
+    routes: bool,
+    mut hot: Option[Shared[List[u64]]],
+    mut room: LoadRoom,
+    mut near: NearRows,
+    mut out: OutRows,
+    mut parts: PartitionRoom,
 ) -> Result[(), FrequencyError] {
-    if n == 0 {
-        return send_none(feed, layout)
-    }
-    if only_number(s) {
-        return feed_number_rows(feed, layout, input, fields.cells[0], n)
-    }
     for text in s.texts {
         let entries = text_entries(input, fields.cells[text.source], n)
         fields.cells[text.source].entries = take entries
     }
-    let mut out = open_block(s, n)
-    let routes = routes_keys(s, layout)
-    let mut hot: Option[Shared[List[u64]]] = None
-    let mut near = open_near(s, routes)
-    let mut room = open_room()
+    forget_rows(mut near.slots)
     let mut lo = 0u64
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
         let count = hi - lo
         if block_full(s, out) {
-            send_rows_of(feed, layout, hot, s, input, fields, mut out)?
+            send_rows_of(gate, layout, hot, s, input, fields, mut out, mut parts)?
             forget_rows(mut near.slots)
         }
         let runs = load_keys(s, input, fields, lo, hi, mut room, mut near)
         if routes {
-            if lo == 0 {
-                hot = agree_hot(feed, hot_keys(near.leads, near.hashes, runs))?
+            if option.is_none(hot) {
+                hot = agree_hot(gate, hot_keys(near.leads, near.hashes, runs))?
             }
             if let Some(keys) = view hot {
                 lead_hashes(keys, near.leads, runs, mut near.hashes)
@@ -1788,7 +1829,7 @@ fn feed_near(
         }
         lo = hi
     }
-    send_rows_of(feed, layout, hot, s, input, fields, mut out)
+    send_rows_of(gate, layout, hot, s, input, fields, mut out, mut parts)
 }
 
 fn check_page_columns(
@@ -1822,18 +1863,18 @@ fn check_page_columns(
 
 /// Counts the selected rows of a Parquet group by key, with an optional distinct count.
 pub fn feed_parquet_counts(
-    feed: FrequencyFeed,
+    mut feed: FrequencyFeed,
     g: parquet.ColumnGroup,
     keys: List[String],
     distinct: Option[String],
 ) -> Result[(), FrequencyError] {
-    feed_parquet_frequencies(feed, g, keys, distinct, [], [], [])
+    feed_parquet_frequencies(mut feed, g, keys, distinct, [], [], [])
 }
 
 /// Groups the selected rows of a Parquet group where they are. The names of its computed
 /// columns must be fresh.
 pub fn feed_parquet_frequencies(
-    feed: FrequencyFeed,
+    mut feed: FrequencyFeed,
     g: parquet.ColumnGroup,
     keys: List[String],
     distinct: Option[String],
@@ -1841,7 +1882,7 @@ pub fn feed_parquet_frequencies(
     mins: List[String],
     computed: List[PageColumn],
 ) -> Result[(), FrequencyError] {
-    if (feed.counts == DistinctRows) != option.is_some(distinct) {
+    if (feed.gate.counts == DistinctRows) != option.is_some(distinct) {
         return Error(DifferentLayout)
     }
     let rows = parquet.group_rows(g)
@@ -1857,43 +1898,103 @@ pub fn feed_parquet_frequencies(
         take found,
     ) = run_layout(whole, keys, distinct, sums, mins) ?=> |e| Frame(take e)
     let mut fields = take found
-    let s = row_shape(layout, true)
     // An empty selection can leave the columns undecoded. Still send the
     // layout so an incompatible or stopped lane reports its usual error.
     if n == 0 {
-        return send_none(feed, layout)
+        return send_none(feed.gate, layout)
     }
-    let plain = list.is_empty(s.sums) && list.is_empty(s.mins)
-    if plain && list.len(s.keys) == 1 && stored_field(g, fields.cells[0]) {
+    let mut desk = take_desk(mut feed, layout)
+    let plain = list.is_empty(desk.shape.sums) && list.is_empty(desk.shape.mins)
+    if plain && list.len(desk.shape.keys) == 1 && stored_field(g, fields.cells[0]) {
         let c = fields.cells[0].column
         if is_dict(g, c) && parquet.col_dict_entry_count(g, c) <= order.min(n, SEND_BYTES / 8) {
             let mut counts: List[u64] = []
             if !parquet.col_dict_counts(g, c, mut counts) {
                 fail("expected dictionary")
             }
-            if only_number(s) {
-                return feed_entries(feed, layout, g, c, s.keys[0].dtype, counts, n)
+            match desk.rows {
+                Numbers(mut out) => {
+                    feed_entries(
+                        feed.gate,
+                        layout,
+                        g,
+                        c,
+                        desk.shape.keys[0].dtype,
+                        counts,
+                        n,
+                        mut out,
+                    )?
+                },
+                Mixed(_, mut out, mut parts) => {
+                    feed_words(
+                        feed.gate,
+                        layout,
+                        desk.shape,
+                        whole,
+                        fields,
+                        g,
+                        counts,
+                        n,
+                        mut out,
+                        mut parts,
+                    )?
+                },
             }
-            return feed_words(feed, layout, s, whole, fields, g, counts, n)
+            feed.desk = Some(take desk)
+            return Ok(())
         }
     }
     let picks = selected_rows(g)
     let input = PageRows(view g, view picks, view computed)
-    feed_near(feed, layout, s, input, mut fields, n)
+    feed_rows_of(mut feed, take desk, input, mut fields, n)
+}
+
+/// Sends `n` rows with a desk for their layout, and puts that back.
+fn feed_rows_of(
+    mut feed: FrequencyFeed,
+    take desk: FeedDesk,
+    input: RowInput,
+    mut fields: RowFields,
+    n: u64,
+) -> Result[(), FrequencyError] {
+    let gate = view feed.gate
+    match desk.rows {
+        Numbers(mut out) => {
+            feed_number_rows(gate, desk.layout, input, fields.cells[0], n, mut desk.room, mut out)?
+        },
+        Mixed(mut near, mut out, mut parts) => {
+            feed_near(
+                gate,
+                desk.layout,
+                desk.shape,
+                input,
+                mut fields,
+                n,
+                desk.routes,
+                mut desk.hot,
+                mut desk.room,
+                mut near,
+                mut out,
+                mut parts,
+            )?
+        },
+    }
+    feed.desk = Some(take desk)
+    Ok(())
 }
 
 /// Adds the visible rows of a frame. The units that decode the input should call this. It
 /// waits while a lane is behind, and memory that the limit of the unit refuses ends the
 /// unit. After an error the table may hold part of the frame, so its counts are of no use.
 pub fn feed_frequencies(
-    feed: FrequencyFeed,
+    mut feed: FrequencyFeed,
     f: Frame,
     keys: List[String],
     distinct: Option[String],
     sums: List[String],
     mins: List[String],
 ) -> Result[(), FrequencyError] {
-    if (feed.counts == DistinctRows) != option.is_some(distinct) {
+    if (feed.gate.counts == DistinctRows) != option.is_some(distinct) {
         return Error(DifferentLayout)
     }
     let rows = live_rows(f)
@@ -1902,9 +2003,13 @@ pub fn feed_frequencies(
         take layout,
         take found,
     ) = run_layout(input, keys, distinct, sums, mins) ?=> |e| Frame(take e)
+    let n = row_total(rows)
+    if n == 0 {
+        return send_none(feed.gate, layout)
+    }
     let mut fields = take found
-    let s = row_shape(layout, true)
-    feed_near(feed, layout, s, input, mut fields, row_total(rows))
+    let desk = take_desk(mut feed, layout)
+    feed_rows_of(mut feed, take desk, input, mut fields, n)
 }
 
 fn same_layout(a: RunLayout, b: RunLayout) -> bool noalloc {

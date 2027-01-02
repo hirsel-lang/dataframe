@@ -10,22 +10,22 @@ let config = dataframe.FrequencyConfig(
     memory_bytes: 268435456, scratch_bytes: 1073741824, lanes: 4, counts: DistinctRows,
 )
 let t = result.unwrap(dataframe.frequencies(tasks, scratch, config))
-let feed = dataframe.frequency_feed(t)
+let mut feed = dataframe.frequency_feed(t)
 for part in frames {
     result.unwrap(dataframe.feed_frequencies(
-        feed, part, ["RegionID"], Some("UserID"), ["ResolutionWidth"], [],
+        mut feed, part, ["RegionID"], Some("UserID"), ["ResolutionWidth"], [],
     ))
 }
 let summary = result.unwrap(dataframe.finish_frequencies(take t, 10, MostDistinct))
 ```
 
-Inside a Parquet fold, `feed_parquet_counts(feed, g, ["key"], Some("id"))`
+Inside a Parquet fold, `feed_parquet_counts(mut feed, g, ["key"], Some("id"))`
 counts the selected rows by key and their distinct non-null IDs. Use `None`
 to count rows alone or pass several column names for a composite key. The
 result is the same as feeding the selected frame with no sums or minima.
 
 For sums, least strings or computed columns, call
-`feed_parquet_frequencies(feed, g, keys, distinct, sums, mins, columns)`. It groups the
+`feed_parquet_frequencies(mut feed, g, keys, distinct, sums, mins, columns)`. It groups the
 rows where the page holds them and copies only the strings that leave in a block. Each
 computed column needs a fresh name:
 
@@ -37,7 +37,7 @@ computed column needs a fresh name:
 
 ```hirsel
 dataframe.feed_parquet_frequencies(
-    feed, g, ["Host"], None, ["Bytes"], ["Referer"],
+    mut feed, g, ["Host"], None, ["Bytes"], ["Referer"],
     [Part("Host", "Referer", host_of), Size("Bytes", "Referer")],
 )?
 ```
@@ -75,7 +75,8 @@ send the same typed values, so lanes can combine groups across encodings and row
   `finish_frequencies` gives the cause and never returns a partial result.
 - A feed may move to another unit. Give each unit that decodes input its own, as the
   `context` of a Parquet scan can, and finish once they have all returned. Then a
-  decoded frame never waits for the unit that reads the answer.
+  decoded frame never waits for the unit that reads the answer. A feed keeps its working
+  memory from one call to the next, so use it for as much of the input as you can.
 
 ## When only the first keys are needed
 
@@ -108,9 +109,9 @@ values. A string is two, its length and first four bytes, then its other bytes o
 by the top hash bits a column at a time, and leave in blocks of about 1 MiB.
 Rows of one number that only count leave in blocks of 256 KiB. Those that stand for a single
 row travel as the number alone, as all do if the table counts `GroupsAlone`.
-If at least half the rows of another block hold one value of each number and no nulls, those
-rows travel packed: without a count, and with the 8, 16, 32 or 64 bits that each column
-needs in that block. Rows with strings never pack.
+If at least half the rows of another block hold one value of each number, no nulls and only
+empty strings, those rows travel packed: without a count or strings, and with the 8, 16, 32
+or 64 bits that each column of numbers needs in that block.
 `frequencies` starts `lanes` worker units that each own a range of hashes. Each lane
 passes an immutable block on to the next, then folds only its own records. No key
 reaches two lanes, so their groups add up and their winners merge without comparing
