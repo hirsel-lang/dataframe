@@ -825,11 +825,7 @@ fn append_group(
         return Ok(())
     }
     into.rows += kept
-    let picks = if all {
-        list.new()
-    } else {
-        valid_rows(mask_from_byte_flags(parquet.group_row_mask(g)))
-    }
+    let picks = selected_rows(g)
     for i in 0u64 .. list.len(types) {
         let c = match only {
             Some(index) => index,
@@ -958,7 +954,7 @@ pub fn from_parquet_group(g: parquet.ColumnGroup) -> Result[Frame, Fault] {
             if !hide {
                 return Ok(take f)
             }
-            let live = shared.new(mask_from_byte_flags(parquet.group_row_mask(g)))
+            let live = shared.new(mask_from_words(clone(parquet.group_row_bits(g)), n))
             Ok(Frame(cols: clone(f.cols), live: take live))
         },
     ))
@@ -977,6 +973,16 @@ fn append_to_target(g: parquet.ColumnGroup, to: Target) -> Result[(), Fault] {
     append_group(mut loaded, g, to.types, to.hints, to.rows, false, None, false)?
     cell.set(to.loaded, take loaded)
     Ok(())
+}
+
+/// The rows that the query's filter keeps, or none listed if it keeps all.
+fn selected_rows(g: parquet.ColumnGroup) -> List[u32] {
+    if parquet.group_all_pass(g) {
+        return []
+    }
+    let mut out: List[u32] = list.filled(parquet.group_surviving_rows(g), 0u32)
+    fill_valid_rows(parquet.group_row_bits(g), mut out)
+    take out
 }
 
 type OpenStep = NeedSpans(List[(u64, u64)]) | ReadyPlan(PreparedRead)

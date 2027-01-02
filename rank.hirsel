@@ -596,7 +596,6 @@ fn leading_counts(
     mut best: List[CountIndex],
     cmp: scoped fn(u64, u64) -> Order,
 ) {
-    let mask = parquet.group_row_mask(g)
     let raw = parquet.col_raw_bytes(g, c)
     let dict = parquet.col_dict_u64(g, c)
     let ids = parquet.col_dict_ids(g, c)
@@ -608,7 +607,7 @@ fn leading_counts(
     }
     let mut bound = int.U64_MAX
     for row in 0u64 .. parquet.group_rows(g) {
-        if !list.is_empty(mask) && mask[row] == 0 {
+        if !parquet.group_row_kept(g, row) {
             continue
         }
         let word = if list.is_empty(ids) {
@@ -663,7 +662,6 @@ pub fn first_parquet_counts(
     if k > 0 && parquet.group_surviving_rows(g) > 0 {
         list.try_reserve(mut best, order.min(k, parquet.group_surviving_rows(g)))
             ?=> |c| Capacity(c)
-        let mask = parquet.group_row_mask(g)
         let cmp = scoped fn(a: u64, b: u64) -> Order {
             page_key_order(g, columns, s, a, b)
         }
@@ -672,7 +670,7 @@ pub fn first_parquet_counts(
             leading_counts(g, columns[0], s.keys[0].dtype, k, mut best, cmp)
         } else {
             for row in 0u64 .. n {
-                if list.is_empty(mask) || mask[row] != 0 {
+                if parquet.group_row_kept(g, row) {
                     offer_count(mut best, k, row, cmp)
                 }
             }

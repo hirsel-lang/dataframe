@@ -43,11 +43,9 @@ fn bridge_group(g: parquet.ColumnGroup, run: BridgeRun) -> Result[BridgeTimes, S
     }
     let col = dataframe.frame_column(f, parquet.group_fields(g)[0].name) ?=> |_| "missing column"
     let physical = parquet.group_rows(g)
-    let all = parquet.group_all_pass(g)
-    let mask = parquet.group_row_mask(g)
     let mut out = 0u64
     for i in 0u64 .. physical {
-        if all || mask[i] != 0 {
+        if parquet.group_row_kept(g, i) {
             if !bridge_equal(parquet.col_cell(g, 0, i), dataframe.col_cell(col, out)) {
                 return Error("value mismatch at physical row \(i)")
             }
@@ -55,7 +53,7 @@ fn bridge_group(g: parquet.ColumnGroup, run: BridgeRun) -> Result[BridgeTimes, S
         }
     }
     if out != rows {
-        return Error("incorrect row mask")
+        return Error("incorrect selected rows")
     }
     let dictionary = rows != 0
         && match parquet.col_layout(g, 0) {

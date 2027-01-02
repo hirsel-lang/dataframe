@@ -1924,11 +1924,7 @@ pub fn feed_parquet_frequencies(
             return feed_words(feed, layout, s, whole, fields, g, counts, n)
         }
     }
-    let picks = if parquet.group_all_pass(g) {
-        []
-    } else {
-        valid_rows(mask_from_byte_flags(parquet.group_row_mask(g)))
-    }
+    let picks = selected_rows(g)
     let input = PageRows(view g, view picks, view computed)
     feed_near(feed, layout, s, input, mut fields, n)
 }
