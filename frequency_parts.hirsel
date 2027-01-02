@@ -334,8 +334,8 @@ fn note_unpackable(s: Shape, rows: OutRows, lo: u64, n: u64, mut rest: List[u64]
         note_unseen(list.slice(rows.columns[s.marks], lo, lo + n), seen_marks(s), mut rest)
     }
     for text in s.texts {
+        // This word is 0 for an empty string and for none, which has a mark.
         note_filled(list.slice(rows.columns[text.at], lo, lo + n), mut rest)
-        note_filled(list.slice(rows.columns[text.at + 1], lo, lo + n), mut rest)
     }
     for sum in s.sums {
         if sum.wide {

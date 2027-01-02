@@ -944,7 +944,39 @@ fn external_groups_find_the_most_frequent_of_many(_fixtures: Dir, scratch: Dir, 
     }
     let text = text_case(s, list.filled(n, 1u8), 0)
     let number = result.unwrap(col_i64("a", take a, None))
-    // The last of these have one key with too great a sum, which matters only in the answer.
+    // Few rows have a string beside their number, and a number without one, with an empty
+    // one and with another is three keys.
+    let beside = fn(key: u64) -> (u64, Option[String]) {
+        if key % 1000 == 248 {
+            (key - 1, Some("a string that is kept apart \(key)"))
+        } else if key % 8 == 3 {
+            (key - 1, Some("s\(key)"))
+        } else if key % 8 == 5 {
+            (key - 1, None)
+        } else {
+            (key, Some(""))
+        }
+    }
+    let mut near: List[i64] = []
+    let mut strings: List[String] = []
+    let mut some: List[u8] = []
+    for key in keys {
+        let (number, string) = beside(key)
+        list.push(mut near, int.narrow(number))
+        list.push(
+            mut some,
+            if option.is_some(string) {
+                1
+            } else {
+                0
+            },
+        )
+        list.push(mut strings, option.unwrap_or(take string, ""))
+    }
+    let b = result.unwrap(col_i64("b", take near, None))
+    let t = result
+        .unwrap(frame_rename(result.unwrap(frame_new([text_case(strings, some, 0)])), "s", "t"))
+    // One key of the last of these has too great a sum, which matters only in the answer.
     for (
         budget,
         lanes,
@@ -958,28 +990,55 @@ fn external_groups_find_the_most_frequent_of_many(_fixtures: Dir, scratch: Dir, 
         (2097152u64, 1u64, "s", 248u64),
         (2097152u64, 1u64, "s", 5998u64),
         (2097152u64, 1u64, "s", 1001u64),
+        (1048576u64, 2u64, "b", 6000u64),
+        (2097152u64, 1u64, "b", 6001u64),
+        (2097152u64, 1u64, "b", 5998u64),
     ] {
         let mut v: List[i64] = []
-        for key in keys {
+        let mut flags: List[u8] = []
+        let mut totals: List[i64] = list.filled(6000, 0i64)
+        for row in 0u64 .. n {
+            let key = keys[row]
+            let value: i64 = int.narrow::[u64, i64](key % 5) - 2
+            // One of the frequent keys has no value.
+            let seen = row % 7 != 3 && key != 748
             list.push(
                 mut v,
                 if key == bad {
                     int.I64_MAX
                 } else {
+                    value
+                },
+            )
+            list.push(
+                mut flags,
+                if seen {
+                    1
+                } else {
                     0
                 },
             )
+            if seen {
+                totals[key] += value
+            }
         }
         let f = result
             .unwrap(frame_new([
             clone(text),
             clone(number),
-            result.unwrap(col_i64("v", take v, None)),
+            clone(b),
+            share_column(t.cols[0]),
+            result.unwrap(col_i64("v", take v, Some(mask_from_byte_flags(flags)))),
         ]))
-        let sums: List[String] = if bad < 6000 {
+        let sums: List[String] = if bad != 6000 {
             ["v"]
         } else {
             []
+        }
+        let names: List[String] = if name == "b" {
+            ["b", "t"]
+        } else {
+            [clone(name)]
         }
         let limits: List[Option[u64]] = [None, Some(3), Some(90)]
         for wanted in limits {
@@ -997,7 +1056,7 @@ fn external_groups_find_the_most_frequent_of_many(_fixtures: Dir, scratch: Dir, 
                     list.push(mut rows, row)
                 }
                 let part = result.unwrap(frame_take(f, rows))
-                result.unwrap(feed_frequencies(feed, part, [clone(name)], None, sums, []))
+                result.unwrap(feed_frequencies(feed, part, clone(names), None, sums, []))
                 lo += 2048
             }
             drop(take feed)
@@ -1023,12 +1082,32 @@ fn external_groups_find_the_most_frequent_of_many(_fixtures: Dir, scratch: Dir, 
             assert(list.len(got.top) == k && got.io.splits > 0)
             for i in 0u64 .. k {
                 let key = first[i]
-                let cell: parquet.Cell = if name == "s" {
-                    Chars("k\(100000 + key)")
+                let (number, string) = beside(key)
+                let cells: List[parquet.Cell] = if name == "s" {
+                    [Chars("k\(100000 + key)")]
+                } else if name == "a" {
+                    [Signed(int.narrow(key))]
                 } else {
-                    Signed(int.narrow(key))
+                    [
+                        Signed(int.narrow(number)),
+                        match string {
+                            Some(text) => Chars(clone(text)),
+                            None => Missing,
+                        },
+                    ]
                 }
-                assert(same_cell(got.top[i].key[0], cell) && got.top[i].rows == rows_of(key))
+                for j in 0u64 .. list.len(cells) {
+                    assert(same_cell(got.top[i].key[j], cells[j]))
+                }
+                assert(got.top[i].rows == rows_of(key))
+                if !list.is_empty(sums) {
+                    let total: parquet.Cell = if key == 748 {
+                        Missing
+                    } else {
+                        Signed(totals[key])
+                    }
+                    assert(same_cell(got.top[i].sums[0], total))
+                }
             }
         }
     }
