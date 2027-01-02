@@ -856,34 +856,39 @@ fn note_moves(places: List[u32], mut steps: List[u64]) noalloc {
 }
 
 /// `note_moves` for strings that each have a place of their own. Their bytes matter only where
-/// nothing else differs, so lengths come first.
+/// nothing else differs, so lengths come first. `same` is room for the rows that leaves.
 fn note_others(
     chars: List[u8],
     offsets: List[u64],
     lead: u64,
     places: List[u32],
     mut steps: List[u64],
+    mut same: List[u64],
 ) noalloc {
-    let mut old = 0u64
     let mut size = 0u64
+    let mut count = 0u64
     for i in 0u64 .. list.len(places) {
-        let before = old
         let length = size
-        if places[i] == NONE {
-            old = 0
-            size = int.U64_MAX
+        size = if places[i] == NONE {
+            int.U64_MAX
         } else {
             let place: u64 = int.widen(places[i])
-            old = offsets[place] + lead
-            size = offsets[place + 1] - old
+            offsets[place + 1] - offsets[place] - lead
         }
-        if steps[i] | (size ^ length) != 0 {
-            steps[i] = 1
+        let step = steps[i] | (size ^ length)
+        steps[i] = step
+        same[count] = i
+        count += order.min(size, 1) & ~order.min(step, 1)
+    }
+    for k in 0u64 .. count {
+        let i = same[k]
+        if i == 0 || places[i] == NONE {
             continue
         }
-        if size != 0
-            && old != before
-            && list.slice(chars, old, old + size) != list.slice(chars, before, before + size) {
+        let old: u64 = int.widen(places[i - 1])
+        let new: u64 = int.widen(places[i])
+        let before = list.slice(chars, offsets[old] + lead, offsets[old + 1])
+        if list.slice(chars, offsets[new] + lead, offsets[new + 1]) != before {
             steps[i] = 1
         }
     }
@@ -963,6 +968,7 @@ fn combine_runs(
                 text_lead(input, c),
                 near.keys[f].places,
                 mut near.apart,
+                mut near.repeats,
             )
         }
     }
