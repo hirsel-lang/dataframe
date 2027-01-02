@@ -61,15 +61,17 @@ fn test_expr(mut s: std.prop.Source, depth: u64) -> Expr {
         return comparison(mut s, take a, take b)
     }
     if k == 2 {
-        let words: List[String] = ["", "ab", "nine byte", "zz"]
-        let w = std.prop.below(mut s, 5)
-        let b = if w == 4 {
+        let words: List[
+            String,
+        ] = ["", "ab", "nine byte", "é shared start, one", "é shared start, two"]
+        let w = std.prop.below(mut s, 6)
+        let b = if w == 5 {
             Col("s")
         } else {
             LitText(clone(words[w]))
         }
         if std.prop.weighted(mut s, 1, 3) {
-            return Contains(box.new(Col("s")), clone(string.as_bytes(words[w % 4])))
+            return Contains(box.new(Col("s")), clone(string.as_bytes(words[w % 5])))
         }
         return comparison(mut s, Col("s"), take b)
     }
