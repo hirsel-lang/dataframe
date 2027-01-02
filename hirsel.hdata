@@ -33,6 +33,8 @@ pkg_v1.Workspace(
             ("join.hirsel", "dataframe"),
             ("parallel_join.hirsel", "dataframe"),
             ("parquet_bridge.hirsel", "dataframe"),
+            ("rows.hirsel", "dataframe"),
+            ("stored.hirsel", "dataframe"),
         ],
         dependencies: [
             (
@@ -93,6 +95,7 @@ pkg_v1.Workspace(
                 ("laws/parallel_join_laws.hirsel", "dataframe"),
                 ("laws/parquet_laws.hirsel", "dataframe"),
                 ("laws/bound_laws.hirsel", "dataframe"),
+                ("laws/stored_laws.hirsel", "dataframe"),
             ],
             root_limit: Some(268435456),
             grants: [ReadOnlyDir("laws/fixtures"), Dir("."), Tasks, Cores(3)],

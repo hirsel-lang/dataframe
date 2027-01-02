@@ -202,3 +202,27 @@ pub fn frame_rename(f: Frame, name: String, to: String) -> Result[Frame, Fault] 
     }
     Ok(Frame(cols: take cols, live: shared.share(f.live)))
 }
+
+/// The same frame without the rows whose bit in `hidden` is set. Row r of the columns is bit
+/// r % 64 of word r / 64, and words past the list are zero. Copies no values.
+pub fn frame_hide(f: Frame, hidden: List[u64]) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let n = f.live.len
+            let mut words: List[u64] = list.with_capacity(word_count(n))
+            for w in 0u64 .. word_count(n) {
+                let gone = if w < list.len(hidden) {
+                    hidden[w]
+                } else {
+                    0u64
+                }
+                list.push(mut words, mask_word(f.live, w) & ~gone)
+            }
+            let mut cols: List[Column] = list.with_capacity(list.len(f.cols))
+            for c in f.cols {
+                list.push(mut cols, share_column(c))
+            }
+            Ok(Frame(cols: take cols, live: shared.new(mask_from_words(take words, n))))
+        },
+    ))
+}

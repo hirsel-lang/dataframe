@@ -1,0 +1,606 @@
+// Spec: the stored form of a column is a 24-byte head, its null words, then its values.
+//
+// head: form u8, dtype u8, width u8, nulls u8, zero u32, rows u64, base u64
+// Packed: each value is `base` plus a `width`-byte unsigned offset.
+// Raw: the values' own bits, `width` bytes each.
+// Spans: rows + 1 offsets of 4 bytes, then the characters.
+// Words: `base` is the byte length of the stored entries, which come before the codes.
+const PACKED: u8 = 0
+
+const RAW: u8 = 1
+
+const SPANS: u8 = 2
+
+const WORDS: u8 = 3
+
+const HEAD: u64 = 24
+
+fn dtype_code(t: DType) -> u8 noalloc {
+    match t {
+        Bool => 0,
+        I32 => 1,
+        I64 => 2,
+        U32 => 3,
+        U64 => 4,
+        F32 => 5,
+        F64 => 6,
+        Bytes => 7,
+        Text => 8,
+        Micros => 9,
+    }
+}
+
+fn dtype_of_code(c: u8) -> Option[DType] noalloc {
+    Some(
+        match c {
+            0 => Bool,
+            1 => I32,
+            2 => I64,
+            3 => U32,
+            4 => U64,
+            5 => F32,
+            6 => F64,
+            7 => Bytes,
+            8 => Text,
+            9 => Micros,
+            _ => return None,
+        },
+    )
+}
+
+fn put_head(mut out: Bytes, form: u8, b: Body, width: u64, base: u64) {
+    list.push(mut out, form)
+    list.push(mut out, dtype_code(b.dtype))
+    list.push(mut out, int.narrow(width))
+    list.push(
+        mut out,
+        if b.nulls.nulls == 0 {
+            0u8
+        } else {
+            1u8
+        },
+    )
+    list.put_word_le(mut out, 0u32)
+    list.put_word_le(mut out, b.len)
+    list.put_word_le(mut out, base)
+    if b.nulls.nulls != 0 {
+        for w in b.nulls.words {
+            list.put_word_le(mut out, w)
+        }
+    }
+}
+
+/// The bytes an offset up to `span` needs.
+fn offset_width(span: u64) -> u64 noalloc {
+    if span == 0 {
+        0
+    } else if span <= 0xff {
+        1
+    } else if span <= 0xffff {
+        2
+    } else if span <= 0xffffffff {
+        4
+    } else {
+        8
+    }
+}
+
+fn word_of_i32(x: i32) -> u64 noalloc {
+    let wide: i64 = int.widen(x)
+    int.truncate(wide)
+}
+
+fn word_of_i64(x: i64) -> u64 noalloc {
+    int.truncate(x)
+}
+
+fn word_of_u32(x: u32) -> u64 noalloc {
+    int.widen(x)
+}
+
+fn word_of_u64(x: u64) -> u64 noalloc {
+    x
+}
+
+fn put_packed[T: integer](mut out: Bytes, b: Body, xs: List[T], word: fn(T) -> u64 noalloc) {
+    let n = list.len(xs)
+    let mut lo = 0u64
+    let mut span = 0u64
+    if n != 0 {
+        let mut least = xs[0]
+        let mut most = xs[0]
+        for x in xs {
+            least = order.min(least, x)
+            most = order.max(most, x)
+        }
+        lo = word(least)
+        span = int.wrapping_sub(word(most), lo)
+    }
+    let width = offset_width(span)
+    put_head(mut out, PACKED, b, width, lo)
+    list.reserve(mut out, n * width)
+    match width {
+        0 => {},
+        1 => for x in xs {
+            list.push(mut out, int.truncate(int.wrapping_sub(word(x), lo)))
+        },
+        2 => for x in xs {
+            let d: u16 = int.truncate(int.wrapping_sub(word(x), lo))
+            list.put_word_le(mut out, d)
+        },
+        4 => for x in xs {
+            let d: u32 = int.truncate(int.wrapping_sub(word(x), lo))
+            list.put_word_le(mut out, d)
+        },
+        _ => for x in xs {
+            list.put_word_le(mut out, int.wrapping_sub(word(x), lo))
+        },
+    }
+}
+
+/// Strings repeat enough for a dictionary when a spread sample of them does.
+fn repeats(b: Body) -> bool {
+    let Vars(offsets, chars) = view b.data else {
+        return false
+    }
+    let take_rows = order.min(b.len, 256)
+    if take_rows < 16 {
+        return false
+    }
+    let step = b.len / take_rows
+    let mut seen: Map[Bytes, ()] = map.new()
+    for i in 0u64 .. take_rows {
+        let at = i * step
+        map.insert(mut seen, clone(list.slice(chars, offsets[at], offsets[at + 1])), ())
+    }
+    map.len(seen) * 4 <= take_rows
+}
+
+fn put_body(mut out: Bytes, b: Shared[Body]) {
+    match b.data {
+        Flags(xs) => {
+            put_head(mut out, RAW, b, 1, 0)
+            list.append(mut out, xs)
+        },
+        I32s(xs) => put_packed(mut out, b, xs, word_of_i32),
+        I64s(xs) => put_packed(mut out, b, xs, word_of_i64),
+        U32s(xs) => put_packed(mut out, b, xs, word_of_u32),
+        U64s(xs) => put_packed(mut out, b, xs, word_of_u64),
+        F32s(xs) => {
+            put_head(mut out, RAW, b, 4, 0)
+            list.reserve(mut out, b.len * 4)
+            for x in xs {
+                list.put_word_le(mut out, float.to_bits32(x))
+            }
+        },
+        F64s(xs) => {
+            put_head(mut out, RAW, b, 8, 0)
+            list.reserve(mut out, b.len * 8)
+            for x in xs {
+                list.put_word_le(mut out, float.to_bits64(x))
+            }
+        },
+        Vars(offsets, chars) => {
+            if repeats(b) {
+                let words = dictionary(shared.share(b))
+                if let Coded(codes, entries) = view words.data {
+                    if entries.len * 2 <= b.len {
+                        put_coded(mut out, words, codes, entries)
+                        return
+                    }
+                }
+            }
+            put_spans(mut out, b, offsets, chars)
+        },
+        Coded(codes, entries) => if entries.len * 2 <= b.len {
+            put_coded(mut out, b, codes, entries)
+        } else {
+            put_body(mut out, decoded(b))
+        },
+        Runs(..) => put_body(mut out, decoded(b)),
+    }
+}
+
+fn put_spans(mut out: Bytes, b: Body, offsets: List[u64], chars: List[u8]) {
+    let first = offsets[0]
+    put_head(mut out, SPANS, b, 4, 0)
+    list.reserve(mut out, (b.len + 1) * 4 + offsets[b.len] - first)
+    for at in offsets {
+        let rel: u32 = int.narrow(at - first)
+        list.put_word_le(mut out, rel)
+    }
+    list.append(mut out, list.slice(chars, first, offsets[b.len]))
+}
+
+fn put_coded(mut out: Bytes, b: Body, codes: Codes, entries: Shared[Body]) {
+    let mut inner: Bytes = list.new()
+    let plain = decoded(entries)
+    if let Vars(offsets, chars) = view plain.data {
+        put_spans(mut inner, plain, offsets, chars)
+    } else {
+        put_body(mut inner, plain)
+    }
+    match codes {
+        Codes8(xs) => {
+            put_head(mut out, WORDS, b, 1, list.len(inner))
+            list.append(mut out, inner)
+            list.append(mut out, xs)
+        },
+        Codes16(xs) => {
+            put_head(mut out, WORDS, b, 2, list.len(inner))
+            list.append(mut out, inner)
+            for x in xs {
+                list.put_word_le(mut out, x)
+            }
+        },
+        Codes32(xs) => {
+            put_head(mut out, WORDS, b, 4, list.len(inner))
+            list.append(mut out, inner)
+            for x in xs {
+                list.put_word_le(mut out, x)
+            }
+        },
+    }
+}
+
+/// The column's values as bytes that `column_from_bytes` reads. Integers take the fewest whole
+/// bytes their range allows, and strings that repeat keep or get a dictionary. The name and
+/// runs are not kept.
+pub fn column_bytes(c: Column) -> Result[Bytes, Fault] {
+    settle(isolate(
+        fn() -> Result[Bytes, Fault] {
+            let mut out: Bytes = list.new()
+            put_body(mut out, c.body)
+            Ok(take out)
+        },
+    ))
+}
+
+fn low8(v: Simd[u8, 16]) -> Simd[u16, 8] noalloc {
+    let zero: Simd[u8, 16] = simd.splat(0u8)
+    simd.cast(simd.shuffle(v, zero, [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]))
+}
+
+fn high8(v: Simd[u8, 16]) -> Simd[u16, 8] noalloc {
+    let zero: Simd[u8, 16] = simd.splat(0u8)
+    simd.cast(simd.shuffle(v, zero, [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31]))
+}
+
+fn low16(v: Simd[u16, 8]) -> Simd[u32, 4] noalloc {
+    let zero: Simd[u16, 8] = simd.splat(0u16)
+    simd.cast(simd.shuffle(v, zero, [0, 8, 1, 9, 2, 10, 3, 11]))
+}
+
+fn high16(v: Simd[u16, 8]) -> Simd[u32, 4] noalloc {
+    let zero: Simd[u16, 8] = simd.splat(0u16)
+    simd.cast(simd.shuffle(v, zero, [4, 12, 5, 13, 6, 14, 7, 15]))
+}
+
+fn low32(v: Simd[u32, 4]) -> Simd[u64, 2] noalloc {
+    let zero: Simd[u32, 4] = simd.splat(0u32)
+    simd.cast(simd.shuffle(v, zero, [0, 4, 1, 5]))
+}
+
+fn high32(v: Simd[u32, 4]) -> Simd[u64, 2] noalloc {
+    let zero: Simd[u32, 4] = simd.splat(0u32)
+    simd.cast(simd.shuffle(v, zero, [2, 6, 3, 7]))
+}
+
+fn put_four_u32(mut out: List[u32], v: Simd[u32, 4], by: Simd[u32, 4]) {
+    let w: Simd[u32, 4] = simd.wrapping_add(v, by)
+    list.put_lanes(mut out, w, 4)
+}
+
+fn unpack_u32(raw: Bytes, width: u64, base: u32, n: u64) -> List[u32] {
+    if width == 0 {
+        return list.filled(n, int.truncate(base))
+    }
+    let mut out: List[u32] = list.with_capacity(n)
+    let by: Simd[u32, 4] = simd.splat(base)
+    let mut i = 0u64
+    if width == 1 {
+        while n - i >= 16 {
+            let v: Simd[u8, 16] = list.lanes(raw, i)
+            let a = low8(v)
+            let b = high8(v)
+            put_four_u32(mut out, low16(a), by)
+            put_four_u32(mut out, high16(a), by)
+            put_four_u32(mut out, low16(b), by)
+            put_four_u32(mut out, high16(b), by)
+            i += 16
+        }
+    } else if width == 2 {
+        while n - i >= 8 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 2)
+            let w: Simd[u16, 8] = simd.cast(v)
+            put_four_u32(mut out, low16(w), by)
+            put_four_u32(mut out, high16(w), by)
+            i += 8
+        }
+    } else if width == 4 {
+        while n - i >= 4 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 4)
+            put_four_u32(mut out, simd.cast(v), by)
+            i += 4
+        }
+    }
+    for i in i .. n {
+        let d: u32 = int.truncate(offset_at(raw, width, i))
+        list.push(mut out, int.truncate(int.wrapping_add(base, d)))
+    }
+    take out
+}
+
+fn put_four_i32(mut out: List[i32], v: Simd[u32, 4], by: Simd[u32, 4]) {
+    let w: Simd[i32, 4] = simd.cast(simd.wrapping_add(v, by))
+    list.put_lanes(mut out, w, 4)
+}
+
+fn unpack_i32(raw: Bytes, width: u64, base: u32, n: u64) -> List[i32] {
+    if width == 0 {
+        return list.filled(n, int.truncate(base))
+    }
+    let mut out: List[i32] = list.with_capacity(n)
+    let by: Simd[u32, 4] = simd.splat(base)
+    let mut i = 0u64
+    if width == 1 {
+        while n - i >= 16 {
+            let v: Simd[u8, 16] = list.lanes(raw, i)
+            let a = low8(v)
+            let b = high8(v)
+            put_four_i32(mut out, low16(a), by)
+            put_four_i32(mut out, high16(a), by)
+            put_four_i32(mut out, low16(b), by)
+            put_four_i32(mut out, high16(b), by)
+            i += 16
+        }
+    } else if width == 2 {
+        while n - i >= 8 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 2)
+            let w: Simd[u16, 8] = simd.cast(v)
+            put_four_i32(mut out, low16(w), by)
+            put_four_i32(mut out, high16(w), by)
+            i += 8
+        }
+    } else if width == 4 {
+        while n - i >= 4 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 4)
+            put_four_i32(mut out, simd.cast(v), by)
+            i += 4
+        }
+    }
+    for i in i .. n {
+        let d: u32 = int.truncate(offset_at(raw, width, i))
+        list.push(mut out, int.truncate(int.wrapping_add(base, d)))
+    }
+    take out
+}
+
+fn put_four_u64(mut out: List[u64], v: Simd[u32, 4], by: Simd[u64, 2]) {
+    let a: Simd[u64, 2] = simd.wrapping_add(low32(v), by)
+    let b: Simd[u64, 2] = simd.wrapping_add(high32(v), by)
+    list.put_lanes(mut out, a, 2)
+    list.put_lanes(mut out, b, 2)
+}
+
+fn unpack_u64(raw: Bytes, width: u64, base: u64, n: u64) -> List[u64] {
+    if width == 0 {
+        return list.filled(n, int.truncate(base))
+    }
+    let mut out: List[u64] = list.with_capacity(n)
+    let by: Simd[u64, 2] = simd.splat(base)
+    let mut i = 0u64
+    if width == 1 {
+        while n - i >= 16 {
+            let v: Simd[u8, 16] = list.lanes(raw, i)
+            let a = low8(v)
+            let b = high8(v)
+            put_four_u64(mut out, low16(a), by)
+            put_four_u64(mut out, high16(a), by)
+            put_four_u64(mut out, low16(b), by)
+            put_four_u64(mut out, high16(b), by)
+            i += 16
+        }
+    } else if width == 2 {
+        while n - i >= 8 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 2)
+            let w: Simd[u16, 8] = simd.cast(v)
+            put_four_u64(mut out, low16(w), by)
+            put_four_u64(mut out, high16(w), by)
+            i += 8
+        }
+    } else if width == 4 {
+        while n - i >= 4 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 4)
+            put_four_u64(mut out, simd.cast(v), by)
+            i += 4
+        }
+    } else {
+        while n - i >= 2 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 8)
+            let d: Simd[u64, 2] = simd.cast(v)
+            let w: Simd[u64, 2] = simd.wrapping_add(d, by)
+            list.put_lanes(mut out, w, 2)
+            i += 2
+        }
+    }
+    for i in i .. n {
+        let d: u64 = offset_at(raw, width, i)
+        list.push(mut out, int.truncate(int.wrapping_add(base, d)))
+    }
+    take out
+}
+
+fn put_four_i64(mut out: List[i64], v: Simd[u32, 4], by: Simd[u64, 2]) {
+    let a: Simd[i64, 2] = simd.cast(simd.wrapping_add(low32(v), by))
+    let b: Simd[i64, 2] = simd.cast(simd.wrapping_add(high32(v), by))
+    list.put_lanes(mut out, a, 2)
+    list.put_lanes(mut out, b, 2)
+}
+
+fn unpack_i64(raw: Bytes, width: u64, base: u64, n: u64) -> List[i64] {
+    if width == 0 {
+        return list.filled(n, int.truncate(base))
+    }
+    let mut out: List[i64] = list.with_capacity(n)
+    let by: Simd[u64, 2] = simd.splat(base)
+    let mut i = 0u64
+    if width == 1 {
+        while n - i >= 16 {
+            let v: Simd[u8, 16] = list.lanes(raw, i)
+            let a = low8(v)
+            let b = high8(v)
+            put_four_i64(mut out, low16(a), by)
+            put_four_i64(mut out, high16(a), by)
+            put_four_i64(mut out, low16(b), by)
+            put_four_i64(mut out, high16(b), by)
+            i += 16
+        }
+    } else if width == 2 {
+        while n - i >= 8 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 2)
+            let w: Simd[u16, 8] = simd.cast(v)
+            put_four_i64(mut out, low16(w), by)
+            put_four_i64(mut out, high16(w), by)
+            i += 8
+        }
+    } else if width == 4 {
+        while n - i >= 4 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 4)
+            put_four_i64(mut out, simd.cast(v), by)
+            i += 4
+        }
+    } else {
+        while n - i >= 2 {
+            let v: Simd[u8, 16] = list.lanes(raw, i * 8)
+            let d: Simd[u64, 2] = simd.cast(v)
+            let w: Simd[i64, 2] = simd.cast(simd.wrapping_add(d, by))
+            list.put_lanes(mut out, w, 2)
+            i += 2
+        }
+    }
+    for i in i .. n {
+        let d: u64 = offset_at(raw, width, i)
+        list.push(mut out, int.truncate(int.wrapping_add(base, d)))
+    }
+    take out
+}
+
+fn offset_at(raw: Bytes, width: u64, i: u64) -> u64 noalloc {
+    match width {
+        1 => int.widen(raw[i]),
+        2 => int.widen(list.word_le::[u16](raw, i * 2)),
+        4 => int.widen(list.word_le::[u32](raw, i * 4)),
+        _ => list.word_le(raw, i * 8),
+    }
+}
+
+fn need(raw: Bytes, n: u64) -> Result[(), Fault] {
+    if list.len(raw) < n {
+        Error(LengthMismatch(list.len(raw), n))
+    } else {
+        Ok(())
+    }
+}
+
+fn read_body(raw: Bytes) -> Result[Body, Fault] {
+    need(raw, HEAD)?
+    let Some(dtype) = dtype_of_code(raw[1]) else {
+        return Error(InvalidBitmap)
+    }
+    let width: u64 = int.widen(raw[2])
+    let len: u64 = list.word_le(raw, 8)
+    let base: u64 = list.word_le(raw, 16)
+    if len > MAX_ROWS || width > 8 {
+        return Error(LengthMismatch(len, MAX_ROWS))
+    }
+    let mut at = HEAD
+    let nulls = if raw[3] == 0 {
+        mask_all_valid(len)
+    } else {
+        let n = word_count(len)
+        need(raw, at + n * 8)?
+        let words = unpack_u64(list.slice(raw, at, at + n * 8), 8, 0, n)
+        at += n * 8
+        mask_from_words(take words, len)
+    }
+    let rest = list.slice(raw, at, list.len(raw))
+    let form = raw[0]
+    if form == PACKED {
+        need(rest, len * width)?
+        let data = match dtype {
+            I32 => I32s(unpack_i32(rest, width, int.truncate(base), len)),
+            U32 => U32s(unpack_u32(rest, width, int.truncate(base), len)),
+            U64 => U64s(unpack_u64(rest, width, base, len)),
+            I64 | Micros => I64s(unpack_i64(rest, width, base, len)),
+            Bool | F32 | F64 | Bytes | Text => return Error(TypeMismatch(I64, dtype)),
+        }
+        return Ok(Body(dtype, len, nulls: take nulls, data: take data))
+    }
+    if form == RAW {
+        need(rest, len * width)?
+        let mut data = empty_data(dtype, len)
+        match dtype {
+            Bool => if let Flags(mut xs) = data {
+                list.append(mut xs, list.slice(rest, 0, len))
+            },
+            F32 => append_words32(mut data, list.slice(rest, 0, len * 4)),
+            F64 => append_words64(mut data, list.slice(rest, 0, len * 8)),
+            I32 | I64 | U32 | U64 | Bytes | Text | Micros => {
+                return Error(TypeMismatch(F64, dtype))
+            },
+        }
+        return Ok(Body(dtype, len, nulls: take nulls, data: take data))
+    }
+    if form == SPANS {
+        let from = (len + 1) * 4
+        need(rest, from)?
+        let offsets = unpack_u64(list.slice(rest, 0, from), 4, 0, len + 1)
+        let size = offsets[len]
+        need(rest, from + size)?
+        return Ok(Body(
+            dtype,
+            len,
+            nulls: take nulls,
+            data: Vars(take offsets, clone(list.slice(rest, from, from + size))),
+        ))
+    }
+    if form != WORDS {
+        return Error(InvalidBitmap)
+    }
+    need(rest, base)?
+    let entries = shared.new(read_body(list.slice(rest, 0, base))?)
+    let tail = list.slice(rest, base, list.len(rest))
+    need(tail, len * width)?
+    let codes = match width {
+        1 => Codes8(clone(list.slice(tail, 0, len))),
+        2 => Codes16(unpack_u16(tail, len)),
+        _ => Codes32(unpack_u32(tail, 4, 0, len)),
+    }
+    Ok(coded_with_nulls(take codes, take entries, take nulls))
+}
+
+fn unpack_u16(raw: Bytes, n: u64) -> List[u16] {
+    let mut out: List[u16] = list.with_capacity(n)
+    let mut i = 0u64
+    while n - i >= 8 {
+        let v: Simd[u8, 16] = list.lanes(raw, i * 2)
+        let w: Simd[u16, 8] = simd.cast(v)
+        list.put_lanes(mut out, w, 8)
+        i += 8
+    }
+    for i in i .. n {
+        list.push(mut out, list.word_le(raw, i * 2))
+    }
+    take out
+}
+
+/// The column `column_bytes` wrote, under `name`. Bytes that are cut short or name no form
+/// fail. Text is not checked again, so the bytes must be ones that `column_bytes` returned.
+pub fn column_from_bytes(name: String, raw: View[Bytes]) -> Result[Column, Fault] {
+    settle(isolate(
+        fn() -> Result[Column, Fault] {
+            Ok(column(string.from(name), read_body(raw)?))
+        },
+    ))
+}

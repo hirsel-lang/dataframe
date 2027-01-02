@@ -1,0 +1,177 @@
+// Which column type a field of a row becomes: an atom or an Option of one.
+fn field_dtype(d: description.Description, node: u32) -> Option[DType] {
+    let inner = if let OptionOf(item) = description.shape(d, node) {
+        item
+    } else {
+        node
+    }
+    if let Leaf(s) = description.shape(d, inner) {
+        scalar_dtype(s)
+    } else {
+        None
+    }
+}
+
+fn scalar_dtype(s: description.Scalar) -> Option[DType] {
+    Some(
+        match s {
+            Bool => Bool,
+            I8 | I16 | I32 => I32,
+            I64 => I64,
+            U8 | U16 | U32 => U32,
+            U64 => U64,
+            F32 => F32,
+            F64 => F64,
+            Str => Text,
+            Octets => Bytes,
+            Char | F16 | BF16 | F8E4M3 | F8E5M2 => return None,
+        },
+    )
+}
+
+fn push_value[T: readable](mut onto: Data, mut valid: List[u8], x: T) {
+    for s in structure.scalar::[T, i64]() {
+        if let I64s(mut xs) = onto {
+            list.push(mut xs, s.get(x))
+        }
+    }
+    for s in structure.scalar::[T, u64]() {
+        if let U64s(mut xs) = onto {
+            list.push(mut xs, s.get(x))
+        }
+    }
+    for s in structure.scalar::[T, f64]() {
+        if let F64s(mut xs) = onto {
+            list.push(mut xs, s.get(x))
+        }
+    }
+    for s in structure.scalar::[T, f32]() {
+        if let F32s(mut xs) = onto {
+            list.push(mut xs, s.get(x))
+        }
+    }
+    for s in structure.scalar::[T, bool]() {
+        if let Flags(mut xs) = onto {
+            list.push(
+                mut xs,
+                if s.get(x) {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+        }
+    }
+    for s in structure.scalar::[T, i32]() {
+        if let I32s(mut xs) = onto {
+            list.push(mut xs, s.get(x))
+        }
+    }
+    for s in structure.scalar::[T, i16]() {
+        if let I32s(mut xs) = onto {
+            list.push(mut xs, int.widen(s.get(x)))
+        }
+    }
+    for s in structure.scalar::[T, i8]() {
+        if let I32s(mut xs) = onto {
+            list.push(mut xs, int.widen(s.get(x)))
+        }
+    }
+    for s in structure.scalar::[T, u32]() {
+        if let U32s(mut xs) = onto {
+            list.push(mut xs, s.get(x))
+        }
+    }
+    for s in structure.scalar::[T, u16]() {
+        if let U32s(mut xs) = onto {
+            list.push(mut xs, int.widen(s.get(x)))
+        }
+    }
+    for s in structure.scalar::[T, u8]() {
+        if let U32s(mut xs) = onto {
+            list.push(mut xs, int.widen(s.get(x)))
+        }
+    }
+    for s in structure.scalar::[T, String]() {
+        if let Vars(mut offsets, mut chars) = onto {
+            list.append(mut chars, string.as_bytes(s.get(x)))
+            list.push(mut offsets, list.len(chars))
+        }
+    }
+    for s in structure.scalar::[T, Bytes]() {
+        if let Vars(mut offsets, mut chars) = onto {
+            list.append(mut chars, s.get(x))
+            list.push(mut offsets, list.len(chars))
+        }
+    }
+    for v in structure.cases::[T](x) {
+        if v.index == 0 {
+            list.push(mut valid, 0u8)
+            push_absent(mut onto)
+        }
+        for f in v.fields() {
+            list.push(mut valid, 1u8)
+            push_value::[f.Type](mut onto, mut valid, f.get(x))
+        }
+    }
+}
+
+/// A null repeats the value before it, which keeps the column's range as small as it was.
+fn push_absent(mut onto: Data) {
+    match onto {
+        Flags(mut xs) => list.push(mut xs, 0u8),
+        I32s(mut xs) => repeat_last(mut xs),
+        I64s(mut xs) => repeat_last(mut xs),
+        U32s(mut xs) => repeat_last(mut xs),
+        U64s(mut xs) => repeat_last(mut xs),
+        F32s(mut xs) => list.push(mut xs, 0.0f32),
+        F64s(mut xs) => list.push(mut xs, 0.0f64),
+        Vars(mut offsets, chars) => list.push(mut offsets, list.len(chars)),
+        Coded(..) | Runs(..) => fail("a row column is plain"),
+    }
+}
+
+fn repeat_last[T: integer](mut xs: List[T]) {
+    let n = list.len(xs)
+    let last: T = if n == 0 {
+        int.truncate(0u64)
+    } else {
+        xs[n - 1]
+    }
+    list.push(mut xs, last)
+}
+
+/// One column per field of R, in declared order and under the field's name. A field is a bool,
+/// an integer, an f32 or f64, a String, Bytes, or an Option of one, whose None is a null.
+/// Integers narrower than 32 bits widen to 32. Fails with `BadColumn(field)` for other types.
+pub fn frame_from_rows[R: readable](rows: List[R]) -> Result[Frame, Fault] {
+    settle(isolate(
+        fn() -> Result[Frame, Fault] {
+            let d = description.of::[R]()
+            let Record(named) = description.shape(d, 0) else {
+                return Error(BadColumn(description.name(d, 0)))
+            }
+            let n = list.len(rows)
+            let mut cols: List[Column] = list.with_capacity(int.widen(named.len))
+            for f in structure.fields::[R]() {
+                let field = description.field(d, named.start + int.narrow(list.len(cols)))
+                let Some(t) = field_dtype(d, field.node) else {
+                    return Error(BadColumn(clone(field.name)))
+                }
+                let mut data = empty_data(t, n)
+                let mut valid: List[u8] = list.new()
+                for r in rows {
+                    push_value::[f.Type](mut data, mut valid, f.get(r))
+                }
+                let nulls = if list.is_empty(valid) {
+                    mask_all_valid(n)
+                } else {
+                    mask_from_byte_flags(valid)
+                }
+                let body = Body(dtype: t, len: n, nulls: take nulls, data: take data)
+                list.push(mut cols, column(clone(field.name), take body))
+            }
+            frame_new(take cols)
+        },
+    ))
+}

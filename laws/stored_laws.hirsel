@@ -1,0 +1,147 @@
+type StoredRow: readable {
+    flag: bool,
+    small: Option[i16],
+    signed: i32,
+    far: i64,
+    count: u16,
+    wide: Option[u32],
+    id: u64,
+    half: f32,
+    real: Option[f64],
+    word: String,
+    note: Option[String],
+    raw: Bytes,
+}
+
+/// Values spread over `bits` bits around a far base, so every stored width and its wraparound
+/// turns up.
+fn stored_row(mut seed: u64, bits: u64, kinds: u64) -> StoredRow {
+    let spread = next(mut seed)
+        & if bits == 64 {
+            int.U64_MAX
+        } else {
+            (1u64 << bits) - 1
+        }
+    let skip = next(mut seed) % 5 == 0
+    let word = "word \(next(mut seed) % kinds) é"
+    StoredRow(
+        flag: spread % 2 == 1,
+        small: if skip {
+            None
+        } else {
+            Some(int.truncate(spread))
+        },
+        signed: int.truncate(int.wrapping_add(0xffffff80, spread)),
+        far: int.truncate(int.wrapping_add(0x7fffffffffffff80, spread)),
+        count: int.truncate(spread),
+        wide: if skip {
+            None
+        } else {
+            Some(int.truncate(int.wrapping_sub(5, spread)))
+        },
+        id: int.wrapping_sub(3, spread),
+        half: float.from_bits32(int.truncate(next(mut seed) & 0x7f7fffff)),
+        real: if skip {
+            None
+        } else {
+            Some(-0.0)
+        },
+        note: if skip {
+            None
+        } else {
+            Some(clone(word))
+        },
+        raw: clone(string.as_bytes("\(spread)")),
+        word: take word,
+    )
+}
+
+fn opt[T](x: Option[T], cell: fn(T) -> parquet.Cell) -> parquet.Cell {
+    match x {
+        None => Missing,
+        Some(v) => cell(v),
+    }
+}
+
+fn stored_cells(r: StoredRow) -> List[parquet.Cell] {
+    [
+        Flag(r.flag),
+        opt(
+            r.small,
+            fn(v) {
+                Signed(int.widen(v))
+            },
+        ),
+        Signed(int.widen(r.signed)),
+        Signed(r.far),
+        Unsigned(int.widen(r.count)),
+        opt(
+            r.wide,
+            fn(v) {
+                Unsigned(int.widen(v))
+            },
+        ),
+        Unsigned(r.id),
+        Real(float.widen(r.half)),
+        opt(
+            r.real,
+            fn(v) {
+                Real(v)
+            },
+        ),
+        Chars(clone(r.word)),
+        opt(
+            r.note,
+            fn(v) {
+                Chars(clone(v))
+            },
+        ),
+        Octets(clone(r.raw)),
+    ]
+}
+
+/// Catches a stored width that is too narrow for its range, a base added with the wrong sign,
+/// a dictionary or null word read at the wrong offset and a field read as its neighbour.
+@test
+fn stored_columns_hold_the_rows_they_came_from() -> Result[(), String] {
+    let mut seed = 20270102u64
+    let spreads: List[u64] = [0, 1, 8, 9, 16, 17, 32, 33, 64]
+    let sizes: List[u64] = [0, 1, 15, 16, 17, 64, 65, 700, 3000]
+    for bits in spreads {
+        for n in sizes {
+            let kinds = if n % 2 == 0 {
+                7u64
+            } else {
+                1000000
+            }
+            let mut rows: List[StoredRow] = list.new()
+            for _ in 0u64 .. n {
+                list.push(mut rows, stored_row(mut seed, bits, kinds))
+            }
+            let frame = result.unwrap(frame_from_rows(rows))
+            let names = frame_names(frame)
+            for c in 0u64 .. list.len(names) {
+                let made = result.unwrap(frame_column(frame, names[c]))
+                for how in 0u64 .. 3 {
+                    let raw = result.unwrap(column_bytes(encoded(share_column(made), how)))
+                    let back = result.unwrap(column_from_bytes(names[c], raw))
+                    if col_len(back) != n || col_dtype(back) != col_dtype(made) {
+                        return Error("\(names[c]): shape at \(bits) bits, \(n) rows")
+                    }
+                    for i in 0u64 .. n {
+                        if !same_cell(col_cell(back, i), stored_cells(rows[i])[c]) {
+                            return Error("\(names[c]): row \(i) at \(bits) bits, \(n) rows")
+                        }
+                    }
+                    if list.len(raw) > 0 {
+                        let cut = list.slice(raw, 0, list.len(raw) - 1)
+                        if option.is_some(result.ok(column_from_bytes(names[c], cut))) {
+                            return Error("\(names[c]): a cut column was read")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

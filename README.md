@@ -26,6 +26,7 @@ The [consumer example](examples/consumer/main.hirsel) is the whole program.
 | Stream sorted rows or inner-join results | [Ordered runs](ORDERED.md) | Input batch, sort workspace and caller-retained output |
 | Select the first K rows or compute a window | [Ranking and windows](RANK.md) | Selected rows for top K, ordered rows for windows |
 | Compute a column, filter substrings, transform bytes or group by time | [Column expressions](EXPRESSIONS.md) | Visible rows or encoded entries |
+| Keep columns in a Store table or another byte store | [column_bytes and column_from_bytes](#columns-and-frames) | The column and its bytes |
 
 Each guide includes executable tests and a benchmark mode. The same [benchmark driver](bench/main.hirsel)
 accepts a Parquet input and a repeat count so a profile can cover several identical operations.
@@ -41,7 +42,11 @@ aggregates over dictionary and run-length columns work on the entries where they
 
 `frame_new` makes a `Frame` from columns of one length with distinct names. `frame_select` and
 `frame_filter` share the columns and copy no values, and `frame_materialize` drops the rows that
-a filter hid. A frame has at most 4294967294 rows.
+a filter hid. `frame_hide` also hides rows, by a bit per row. A frame has at most 4294967294 rows.
+
+`frame_from_rows` builds a frame from a list of records, one column per field. `column_bytes`
+writes a column's values as compact bytes and `column_from_bytes` reads them back. The reader
+does not check text again, so give it only bytes that `column_bytes` returned.
 
 ## Rules for null, zero and NaN
 
