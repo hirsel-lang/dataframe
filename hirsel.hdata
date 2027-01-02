@@ -21,6 +21,7 @@ pkg_v1.Workspace(
             ("partial.hirsel", "dataframe"),
             ("external.hirsel", "dataframe"),
             ("frequency_rows.hirsel", "dataframe"),
+            ("frequency_parts.hirsel", "dataframe"),
             ("frequency_sieve.hirsel", "dataframe"),
             ("frequency_numbers.hirsel", "dataframe"),
             ("frequency_spill.hirsel", "dataframe"),

@@ -82,6 +82,7 @@ type Block: plain {
 /// bounds[d * (parts + 1) + p] .. bounds[d * (parts + 1) + p + 1] of part p.
 type Kept {
     packing: Packing,
+    packed: PackedShape,
     rows: RowSet,
     bounds: List[u64],
 }
@@ -250,7 +251,10 @@ fn kept_for(
     let mut room = new_rows()
     list.try_reserve(mut room.words, words * times) ?=> |c| Allocation(c)
     list.try_reserve(mut room.chars, chars * times) ?=> |c| Allocation(c)
-    list.push(mut p.kept, Kept(packing: packing, rows: take room, bounds: []))
+    list.push(
+        mut p.kept,
+        Kept(packing: packing, packed: stored_shape(s, packing), rows: take room, bounds: []),
+    )
     p.memory -= size
     p.held += size
     Ok(Some(count))
@@ -282,10 +286,7 @@ fn keep_rows(s: Shape, mut p: Split, rows: RunRows, stop: u64) -> Result[bool, s
     }
     let start = rows.texts[first]
     let end = rows.texts[stop]
-    let width = match rows.packing {
-        Whole => s.width,
-        Packed(plan, counted) => packed_shape(s, plan, counted).width,
-    }
+    let width = stored_shape(s, rows.packing).width
     let Some(at) = kept_for(s, mut p, rows.packing, (to - from) * width, end - start)? else {
         return Ok(false)
     }

@@ -387,15 +387,14 @@ const UNPACKED: u64 = PROBE * 2
 fn feed_rows(
     s: Shape,
     mut l: LaneTable,
-    packing: Packing,
+    packed: PackedShape,
     words: List[u64],
     chars: Bytes,
     from: u64,
     to: u64,
 ) -> Result[(), spill.Fault] {
-    let packed = match packing {
-        Whole => return feed_lane(s, mut l, words, chars, from, to),
-        Packed(plan, counted) => packed_shape(s, plan, counted),
+    if list.is_empty(packed.fields) {
+        return feed_lane(s, mut l, words, chars, from, to)
     }
     let mut whole = replace(mut l.whole, [])
     let mut at = from
@@ -436,7 +435,7 @@ fn feed_block(
             }
         }
     }
-    feed_rows(s, mut l, rows.packing, rows.set.words, rows.set.chars, from, to)
+    feed_rows(s, mut l, stored_shape(s, rows.packing), rows.set.words, rows.set.chars, from, to)
 }
 
 /// Finishes the blocks under way and takes the split out of the lane.
@@ -563,22 +562,18 @@ fn weigh_run(
     b: Bar,
     mut hashes: List[u64],
     mut v: Sieve,
-    packing: Packing,
+    packed: PackedShape,
     words: List[u64],
     from: u64,
     to: u64,
     at: u64,
 ) {
-    let packed = match packing {
-        Whole => None,
-        Packed(plan, counted) => Some(packed_shape(s, plan, counted)),
-    }
     let mut lo = from
     while lo < to {
         let n = order.min(to - lo, PROBE)
         let mark = at + lo - from
-        if let Some(shape) = view packed {
-            unpack_keys(s, shape, words, lo, n, mut v.keys)
+        if !list.is_empty(packed.fields) {
+            unpack_keys(s, packed, words, lo, n, mut v.keys)
             hash_rows(s, v.keys, 0, n, mut hashes)
             weigh_rows(b, v.keys, 0, s.width, hashes, n, mut v.counts, mut v.marks, mark)
         } else {
@@ -622,18 +617,19 @@ fn sift_part(
     list.clear(mut v.counts)
     list.fill(mut v.counts, sieve_counts(total, bar.least), 0u8)
     let mut at = 0u64
+    let whole = stored_shape(s, Whole)
     for run in runs {
         match run {
             Stored(b) => {
                 load_part_block(mut p, b, mut l.io)?
                 let n = list.len(p.loaded.words) / s.width
-                weigh_run(s, bar, mut l.table.hashes, mut v, Whole, p.loaded.words, 0, n, at)
+                weigh_run(s, bar, mut l.table.hashes, mut v, whole, p.loaded.words, 0, n, at)
                 at += n
             },
             Held(i, from, to) => {
-                let packing = p.kept[i].packing
+                let packed = view p.kept[i].packed
                 let words = view p.kept[i].rows.words
-                weigh_run(s, bar, mut l.table.hashes, mut v, packing, words, from, to, at)
+                weigh_run(s, bar, mut l.table.hashes, mut v, packed, words, from, to, at)
                 at += to - from
             },
         }
@@ -655,7 +651,7 @@ fn feed_sifted(
     s: Shape,
     mut l: LaneTable,
     mut v: Sieve,
-    packing: Packing,
+    packed: PackedShape,
     words: List[u64],
     chars: Bytes,
     from: u64,
@@ -664,10 +660,7 @@ fn feed_sifted(
     found: u64,
     next: u64,
 ) -> Result[u64, spill.Fault] {
-    let width = match packing {
-        Whole => s.width,
-        Packed(plan, counted) => packed_shape(s, plan, counted).width,
-    }
+    let width = packed.width
     let end = at + to - from
     let mut done = next
     while done < found && int.widen(v.marks[done]) < end {
@@ -678,7 +671,7 @@ fn feed_sifted(
         list.clear(mut v.picked)
         list.fill(mut v.picked, n * width, 0u64)
         pick_rows(words, from * width, width, v.marks, done, n, at, mut v.picked)
-        feed_rows(s, mut l, packing, v.picked, chars, 0, n)?
+        feed_rows(s, mut l, packed, v.picked, chars, 0, n)?
         done += n
     }
     Ok(done)
@@ -695,6 +688,7 @@ fn feed_part(
 ) -> Result[(), spill.Fault] {
     let mut at = 0u64
     let mut next = 0u64
+    let whole = stored_shape(s, Whole)
     for run in runs {
         match run {
             Stored(b) => {
@@ -703,14 +697,14 @@ fn feed_part(
                 let words = view p.loaded.words
                 let chars = view p.loaded.chars
                 if let Some(found) = sifted {
-                    next = feed_sifted(s, mut l, mut v, Whole, words, chars, 0, n, at, found, next)?
+                    next = feed_sifted(s, mut l, mut v, whole, words, chars, 0, n, at, found, next)?
                 } else {
                     feed_lane(s, mut l, words, chars, 0, n)?
                 }
                 at += n
             },
             Held(i, from, to) => {
-                let packing = p.kept[i].packing
+                let packed = view p.kept[i].packed
                 let words = view p.kept[i].rows.words
                 let chars = view p.kept[i].rows.chars
                 if let Some(found) = sifted {
@@ -718,7 +712,7 @@ fn feed_part(
                         s,
                         mut l,
                         mut v,
-                        packing,
+                        packed,
                         words,
                         chars,
                         from,
@@ -728,7 +722,7 @@ fn feed_part(
                         next,
                     )?
                 } else {
-                    feed_rows(s, mut l, packing, words, chars, from, to)?
+                    feed_rows(s, mut l, packed, words, chars, from, to)?
                 }
                 at += to - from
             },
@@ -772,10 +766,7 @@ fn fill_set(
                 add_to_set(mut t, p.loaded.words, 2, 0, list.len(p.loaded.words) / 2)
             },
             Held(i, from, to) => {
-                let width: u64 = match p.kept[i].packing {
-                    Whole => 2,
-                    Packed(_, _) => 1,
-                }
+                let width = p.kept[i].packed.width
                 add_to_set(mut t, p.kept[i].rows.words, width, from, to)
             },
         }
@@ -878,9 +869,7 @@ type Emitter {
 }
 
 fn send_rows(out: Emitter, set: RowSet) -> Result[(), LaneFault] {
-    let n = list.len(set.words) / out.shape.width
-    let text_bytes = long_bytes(out.shape, set.words, 0, n)
-    for take part in partition_words(out.shape, set.words, text_bytes) {
+    for take part in partition_rows(out.shape, rows_by_column(out.shape, set)) {
         let mut rows = take part
         own_partitions(out.shape, mut rows, set.chars)
         let block = RowBlock(layout: clone(out.layout), hot: None, rows: shared.new(take rows))

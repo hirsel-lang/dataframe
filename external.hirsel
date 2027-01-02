@@ -784,13 +784,6 @@ fn forget_rows(mut slots: List[u64]) noalloc {
     }
 }
 
-/// Rows for a block. Their long strings stay in their columns until it leaves, and
-/// take `texts` bytes there.
-type OutRows {
-    words: List[u64],
-    texts: u64,
-}
-
 /// Notes in `steps` which of `n` rows differ from the one before.
 fn note_steps(words: List[u64], n: u64, mut steps: List[u64]) noalloc {
     let mut i = 1u64
@@ -1013,14 +1006,13 @@ fn join_hashes(leads: List[u64], mut hashes: List[u64]) noalloc {
     }
 }
 
-/// Writes where each row goes if those with new hashes move together from word `at`, lists
+/// Writes where each row goes if those with new hashes move together from row `at`, lists
 /// them in `fresh` and the others in `repeats`. Returns how many are new. Repeats follow no
 /// pattern, so nothing here branches on one.
 fn find_recent(
     hashes: List[u64],
     n: u64,
     at: u64,
-    width: u64,
     mut slots: List[u64],
     mut to: List[u64],
     mut fresh: List[u64],
@@ -1032,7 +1024,7 @@ fn find_recent(
         let slot = hash % NEAR_SLOTS * 2
         let change = order.min(slots[slot] ^ hash, 1)
         let old = slots[slot + 1]
-        let place = old ^ (old ^ at + count * width) * change
+        let place = old ^ (old ^ at + count) * change
         slots[slot] = hash
         slots[slot + 1] = place
         to[i] = place
@@ -1043,76 +1035,66 @@ fn find_recent(
     count
 }
 
-/// Writes the keys of `n` new rows after the last one.
-fn write_fresh(s: Shape, near: NearRows, n: u64, mut out: OutRows) {
-    let at = list.len(out.words)
-    list.fill(mut out.words, n * s.width, 0u64)
+/// Adds the words of `n` rows, or of the first ones, to a column.
+fn put_column(words: List[u64], rows: List[u64], n: u64, first: bool, mut out: List[u64]) {
+    if first {
+        list.append(mut out, list.slice(words, 0, n))
+        return
+    }
+    let at = list.len(out)
+    list.fill(mut out, n, 0u64)
+    pick_column(words, rows, n, mut out, at)
+}
+
+fn pick_column(words: List[u64], rows: List[u64], n: u64, mut out: List[u64], at: u64) noalloc {
+    for i in 0u64 .. n {
+        out[at + i] = words[rows[i]]
+    }
+}
+
+fn long_texts(words: List[u64]) -> u64 noalloc {
+    let mut total = 0u64
+    for i in 0u64 .. list.len(words) {
+        total += long_length(words[i])
+    }
+    total
+}
+
+/// Writes the keys of the `n` rows in `near.fresh`, or of the first ones, after the last one.
+fn write_fresh(s: Shape, near: NearRows, n: u64, first: bool, mut out: OutRows) {
+    let at = out.rows
     if s.hashed {
-        write_words(near.hashes, 0, 1, near.fresh, n, int.U64_MAX, mut out.words, at, s.width)
+        put_column(near.hashes, near.fresh, n, first, mut out.columns[0])
     }
     for f in 0u64 .. list.len(s.keys) {
         let key = s.keys[f]
         let column = view near.keys[f]
-        write_words(
-            column.first,
-            0,
-            1,
-            near.fresh,
-            n,
-            int.U64_MAX,
-            mut out.words,
-            at + key.at,
-            s.width,
-        )
+        put_column(column.first, near.fresh, n, first, mut out.columns[key.at])
         if key.text {
-            write_words(
-                column.second,
-                0,
-                1,
-                near.fresh,
-                n,
-                int.U64_MAX,
-                mut out.words,
-                at + key.at + 1,
-                s.width,
-            )
+            put_column(column.second, near.fresh, n, first, mut out.columns[key.at + 1])
+            out.texts += long_texts(list.slice(out.columns[key.at], at, at + n))
         }
         if f >= HEAD_FLAGS {
-            write_words(
-                column.marks,
-                0,
-                1,
-                near.fresh,
-                n,
-                int.U64_MAX,
-                mut out.words,
-                at + key.mark,
-                s.width,
-            )
+            put_column(column.marks, near.fresh, n, first, mut out.columns[key.mark])
         }
     }
-    write_words(near.heads, 0, 1, near.fresh, n, int.U64_MAX, mut out.words, at + s.head, s.width)
-    out.texts += long_bytes(s, out.words, at, n)
+    put_column(near.heads, near.fresh, n, first, mut out.columns[s.head])
+    for w in s.head + 1 .. s.width {
+        list.fill(mut out.columns[w], n, 0u64)
+    }
+    out.rows += n
 }
 
-/// Counts the repeats in their rows. One that only shares a hash with its row goes to the
-/// end of `out` and to `fresh`. Returns how many of those there are.
-fn count_repeats(
-    mut near: NearRows,
-    n: u64,
-    mut out: List[u64],
-    head: u64,
-    width: u64,
-) -> u64 noalloc {
-    let end = list.len(out)
+/// Counts the repeats in their rows. One that only shares a hash with its row goes after row
+/// `end` and to `fresh`. Returns how many of those there are.
+fn count_repeats(mut near: NearRows, n: u64, mut heads: List[u64], end: u64) -> u64 noalloc {
     let mut count = 0u64
     for i in 0u64 .. n {
         let row = near.repeats[i]
         if near.apart[i] == 0 {
-            let at = near.to[row] + head
-            out[at] += near.heads[row] & COUNT_MASK
+            heads[near.to[row]] += near.heads[row] & COUNT_MASK
         } else {
-            near.to[row] = end + count * width
+            near.to[row] = end + count
             near.fresh[count] = row
             count += 1
         }
@@ -1165,21 +1147,20 @@ fn add_numbers(
     missing: List[u64],
     to: List[u64],
     n: u64,
-    mut out: List[u64],
-    field: u64,
-    mark: u64,
+    mut sums: List[u64],
+    mut marks: List[u64],
     seen: u64,
 ) noalloc {
     for i in 0u64 .. n {
         if missing[i] == 0 {
             let at = to[i]
-            let x = out[at + field]
+            let x = sums[at]
             let y = words[i] ^ SIGN
             let low = int.wrapping_add(x, y)
-            out[at + field] = low
-            out[at + mark] = out[at + mark] | seen
+            sums[at] = low
+            marks[at] = marks[at] | seen
             if (x ^ low) & (y ^ low) & SIGN != 0 {
-                out[at + mark] = out[at + mark] | seen << 1
+                marks[at] = marks[at] | seen << 1
             }
         }
     }
@@ -1192,9 +1173,9 @@ fn add_wide_numbers(
     lasts: List[u64],
     to: List[u64],
     runs: u64,
-    mut out: List[u64],
-    field: u64,
-    mark: u64,
+    mut lows: List[u64],
+    mut highs: List[u64],
+    mut marks: List[u64],
     seen: u64,
 ) noalloc {
     let mut from = 0u64
@@ -1204,16 +1185,16 @@ fn add_wide_numbers(
         for i in from .. end {
             if missing[i] == 0 {
                 let word = words[i] ^ SIGN
-                let low = int.wrapping_add(out[at + field], word)
+                let low = int.wrapping_add(lows[at], word)
                 let carry: u64 = if low < word {
                     1
                 } else {
                     0
                 }
                 let high = int.wrapping_add(bits_of(signed_of(word) >> 63), carry)
-                out[at + field] = low
-                out[at + field + 1] = int.wrapping_add(out[at + field + 1], high)
-                out[at + mark] = out[at + mark] | seen
+                lows[at] = low
+                highs[at] = int.wrapping_add(highs[at], high)
+                marks[at] = marks[at] | seen
             }
         }
         from = end
@@ -1228,47 +1209,27 @@ fn take_least(
     lasts: List[u64],
     to: List[u64],
     runs: u64,
-    mut words: List[u64],
-    field: u64,
+    mut least: List[u64],
+    mut places: List[u64],
     mut texts: u64,
 ) noalloc {
     let mut from = 0u64
     for r in 0u64 .. runs {
-        let at = to[r] + field
+        let at = to[r]
         let end = lasts[r] + 1
         for i in from .. end {
-            let x = words[at]
-            let y = words[at + 1]
+            let x = least[at]
+            let y = places[at]
             if first[i] | second[i] == 0 || (first[i] == x && second[i] == y) {
                 continue
             }
             if x | y == 0 || text_order(first[i], second[i], chars, x, y, chars) == Less {
-                words[at] = first[i]
-                words[at + 1] = second[i]
+                least[at] = first[i]
+                places[at] = second[i]
                 texts = texts + long_length(first[i]) - long_length(x)
             }
         }
         from = end
-    }
-}
-
-/// Writes `n` rows of one or two numbers from word `at`.
-fn write_numbers(
-    first: List[u64],
-    second: List[u64],
-    heads: List[u64],
-    n: u64,
-    mut out: List[u64],
-    at: u64,
-    head: u64,
-    width: u64,
-) noalloc {
-    let mut to = at
-    for i in 0u64 .. n {
-        out[to + head - 1] = second[i]
-        out[to] = first[i]
-        out[to + head] = heads[i]
-        to += width
     }
 }
 
@@ -1284,14 +1245,13 @@ fn place_keys(
     let fresh = find_recent(
         near.hashes,
         n,
-        list.len(out.words),
-        s.width,
+        out.rows,
         mut near.slots,
         mut near.to,
         mut near.fresh,
         mut near.repeats,
     )
-    write_fresh(s, near, fresh, mut out)
+    write_fresh(s, near, fresh, fresh == n, mut out)
     let found = n - fresh
     if found == 0 {
         return
@@ -1305,8 +1265,8 @@ fn place_keys(
         near.repeats,
         found,
         near.to,
-        out.words,
-        s.head,
+        out.columns[s.head],
+        0,
         ~COUNT_MASK,
         mut near.apart,
     )
@@ -1319,8 +1279,8 @@ fn place_keys(
             near.repeats,
             found,
             near.to,
-            out.words,
-            key.at,
+            out.columns[key.at],
+            0,
             all,
             mut near.apart,
         )
@@ -1332,8 +1292,8 @@ fn place_keys(
                 near.repeats,
                 found,
                 near.to,
-                out.words,
-                key.mark,
+                out.columns[key.mark],
+                0,
                 all,
                 mut near.apart,
             )
@@ -1350,15 +1310,16 @@ fn place_keys(
                 near.repeats,
                 found,
                 near.to,
-                out.words,
-                key.at + 1,
+                out.columns[key.at + 1],
+                0,
                 chars,
                 mut near.apart,
             )
         }
     }
-    let parted = count_repeats(mut near, found, mut out.words, s.head, s.width)
-    write_fresh(s, near, parted, mut out)
+    let end = out.rows
+    let parted = count_repeats(mut near, found, mut out.columns[s.head], end)
+    write_fresh(s, near, parted, false, mut out)
 }
 
 // Blocks this small keep the memory on its way to the lanes apart from the size of a
@@ -1367,9 +1328,11 @@ const SEND_BYTES: u64 = 1048576
 
 /// Rows for a block, of which `left` at most are still to come.
 fn open_block(s: Shape, left: u64) -> OutRows {
-    let mut out = OutRows(words: [], texts: 0)
-    list.reserve(mut out.words, order.min(left * s.width, SEND_BYTES / 8 + BLOCK * s.width))
-    take out
+    open_rows(s, order.min(left, SEND_BYTES / 8 / s.width + BLOCK))
+}
+
+fn block_full(s: Shape, out: OutRows) -> bool noalloc {
+    out.rows * s.width * 8 + out.texts >= SEND_BYTES
 }
 
 fn send_block(
@@ -1408,7 +1371,7 @@ fn send_rows_of(
     fields: RowFields,
     mut out: OutRows,
 ) -> Result[(), FrequencyError] {
-    for take part in partition_words(s, out.words, out.texts) {
+    for take part in partition_rows(s, out) {
         let mut rows = take part
         if rows.packing != Whole {
             send_block(feed, layout, hot, take rows)?
@@ -1425,8 +1388,7 @@ fn send_rows_of(
         }
         send_block(feed, layout, hot, take rows)?
     }
-    list.clear(mut out.words)
-    out.texts = 0
+    clear_out(mut out)
     Ok(())
 }
 
@@ -1484,7 +1446,7 @@ fn feed_words(
         if text_length(first) > TEXT_INLINE {
             out.texts += text_length(first)
         }
-        if list.len(out.words) * 8 + out.texts >= SEND_BYTES {
+        if block_full(s, out) {
             send_rows_of(feed, layout, None, s, input, fields, mut out)?
         }
     }
@@ -1495,10 +1457,11 @@ fn feed_words(
 }
 
 fn put_word(mut out: OutRows, first: u64, second: u64, hash: u64, head: u64) {
-    list.push(mut out.words, mix_pair(hash, 0))
-    list.push(mut out.words, first)
-    list.push(mut out.words, second)
-    list.push(mut out.words, head)
+    list.push(mut out.columns[0], mix_pair(hash, 0))
+    list.push(mut out.columns[1], first)
+    list.push(mut out.columns[2], second)
+    list.push(mut out.columns[3], head)
+    out.rows += 1
 }
 
 fn low_words(
@@ -1753,7 +1716,7 @@ fn feed_near(
     while lo < n {
         let hi = order.min(lo + BLOCK, n)
         let count = hi - lo
-        if list.len(out.words) * 8 + out.texts >= SEND_BYTES {
+        if block_full(s, out) {
             send_rows_of(feed, layout, hot, s, input, fields, mut out)?
             forget_rows(mut near.slots)
         }
@@ -1767,21 +1730,10 @@ fn feed_near(
             }
         }
         if list.is_empty(near.slots) {
-            let end = list.len(out.words)
-            list.fill(mut out.words, runs * s.width, 0u64)
-            write_numbers(
-                near.keys[0].first,
-                near.keys[s.head - 1].first,
-                near.heads,
-                runs,
-                mut out.words,
-                end,
-                s.head,
-                s.width,
-            )
             for i in 0u64 .. runs {
-                near.to[i] = end + i * s.width
+                near.to[i] = out.rows + i
             }
+            write_fresh(s, near, runs, true, mut out)
         } else {
             place_keys(s, input, fields, mut near, mut out, runs)
         }
@@ -1791,6 +1743,8 @@ fn feed_near(
             let seen = 1u64 << (j % SUM_MARKS * 2)
             list.fill_slice(mut near.marks, 0, count, 0u64)
             load_numbers(input, fields.sums[j], lo, hi, mut room, mut near.first, mut near.marks, 1)
+            let mut marks = replace(mut out.columns[mark], [])
+            let mut lows = replace(mut out.columns[sum.at], [])
             if sum.wide {
                 add_wide_numbers(
                     near.first,
@@ -1798,26 +1752,19 @@ fn feed_near(
                     near.lasts,
                     near.to,
                     runs,
-                    mut out.words,
-                    sum.at,
-                    mark,
+                    mut lows,
+                    mut out.columns[sum.at + 1],
+                    mut marks,
                     seen,
                 )
             } else {
                 if runs < count {
                     fold_numbers(near.lasts, runs, count, mut near.first, mut near.marks)
                 }
-                add_numbers(
-                    near.first,
-                    near.marks,
-                    near.to,
-                    runs,
-                    mut out.words,
-                    sum.at,
-                    mark,
-                    seen,
-                )
+                add_numbers(near.first, near.marks, near.to, runs, mut lows, mut marks, seen)
             }
+            out.columns[sum.at] = take lows
+            out.columns[mark] = take marks
         }
         for text in s.mins {
             let field = view fields.cells[text.source]
@@ -1825,6 +1772,7 @@ fn feed_near(
             list.clear(mut near.first)
             list.fill(mut near.first, BLOCK, 0u64)
             load_least(input, field, room.places, mut near.first, mut near.second)
+            let mut least = replace(mut out.columns[text.at], [])
             take_least(
                 near.first,
                 near.second,
@@ -1832,10 +1780,11 @@ fn feed_near(
                 near.lasts,
                 near.to,
                 runs,
-                mut out.words,
-                text.at,
+                mut least,
+                mut out.columns[text.at + 1],
                 mut out.texts,
             )
+            out.columns[text.at] = take least
         }
         lo = hi
     }

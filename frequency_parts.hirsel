@@ -1,0 +1,658 @@
+/// Rows for a block by column: column w has word w of every row. Their long strings stay
+/// where they are until the block leaves, and take `texts` bytes there.
+type OutRows {
+    columns: List[List[u64]],
+    rows: u64,
+    texts: u64,
+}
+
+/// Room for `rows` rows.
+fn open_rows(s: Shape, rows: u64) -> OutRows {
+    let mut columns: List[List[u64]] = []
+    for _ in 0u64 .. s.width {
+        list.push(mut columns, list.with_capacity(rows))
+    }
+    OutRows(columns: take columns, rows: 0, texts: 0)
+}
+
+fn clear_out(mut out: OutRows) {
+    for w in 0u64 .. list.len(out.columns) {
+        list.clear(mut out.columns[w])
+    }
+    out.rows = 0
+    out.texts = 0
+}
+
+fn take_column(words: List[u64], at: u64, width: u64, mut out: List[u64]) noalloc {
+    for i in 0u64 .. list.len(out) {
+        out[i] = words[at + i * width]
+    }
+}
+
+fn rows_by_column(s: Shape, set: RowSet) -> OutRows {
+    let n = list.len(set.words) / s.width
+    let mut out = open_rows(s, n)
+    for w in 0u64 .. s.width {
+        list.fill(mut out.columns[w], n, 0u64)
+        take_column(set.words, w, s.width, mut out.columns[w])
+    }
+    out.rows = n
+    out.texts = long_bytes(s, set.words, 0, n)
+    take out
+}
+
+/// One number of a packed row. It is the value of word `at` of a whole row, where a key
+/// has its sign turned over, in the bits of `mask` from `shift` up.
+type PackedField: plain {
+    at: u64,
+    flip: u64,
+    wide: bool,
+    word: u64,
+    shift: u64,
+    mask: u64,
+    sign: u64,
+}
+
+/// How a row without nulls, strings or sums that saw no value is stored. Its strings are
+/// empty, so it needs no marks and no hash. Each number has the 8, 16, 32 or 64 bits that
+/// hold all of its column, and the last one is the count if there are others than 1.
+type PackedShape {
+    fields: List[PackedField],
+    counted: bool,
+    width: u64,
+}
+
+/// Rows are whole, or packed by a plan of two bits for each number, with or without a count.
+type Packing: plain + key + cross = Whole | Packed(u64, bool)
+
+const PACKED_FIELDS: u64 = 32
+
+/// The numbers of a row in order, the count last.
+fn packed_fields(s: Shape, counted: bool) -> List[PackedField] {
+    let mut out: List[PackedField] = []
+    let mut field = PackedField(at: 0, flip: SIGN, wide: false, word: 0, shift: 0, mask: 0, sign: 0)
+    for key in s.keys {
+        if !key.text {
+            field.at = key.at
+            list.push(mut out, field)
+        }
+    }
+    field.flip = 0
+    for sum in s.sums {
+        field.at = sum.at
+        field.wide = sum.wide
+        list.push(mut out, field)
+    }
+    if counted {
+        field.at = s.head
+        field.wide = false
+        list.push(mut out, field)
+    }
+    out
+}
+
+/// Wider numbers come first, so none crosses a word.
+fn packed_shape(s: Shape, plan: u64, counted: bool) -> PackedShape {
+    let mut fields = packed_fields(s, counted)
+    let mut at = 0u64
+    for k in 0u64 .. 4 {
+        let size = 64 >> k
+        for j in 0u64 .. list.len(fields) {
+            if plan >> (j * 2) & 3 == 3 - k {
+                fields[j].word = at / 64
+                fields[j].shift = at % 64
+                fields[j].mask = int.U64_MAX >> (64 - size)
+                fields[j].sign = 1 << (size - 1)
+                at += size
+            }
+        }
+    }
+    PackedShape(fields: take fields, counted: counted, width: (at + 63) / 64)
+}
+
+/// How rows of a packing are stored. Whole ones have no fields.
+fn stored_shape(s: Shape, packing: Packing) -> PackedShape {
+    match packing {
+        Whole => PackedShape(fields: [], counted: true, width: s.width),
+        Packed(plan, counted) => packed_shape(s, plan, counted),
+    }
+}
+
+/// The marks of a row that saw one value for each sum.
+fn seen_marks(s: Shape) -> u64 noalloc {
+    let mut marks = 0u64
+    for j in 0u64 .. list.len(s.sums) {
+        marks |= 1 << (j * 2)
+    }
+    marks
+}
+
+/// The plan for numbers with such a spread.
+fn packed_plan(spreads: List[u64]) -> u64 noalloc {
+    let mut plan = 0u64
+    for j in 0u64 .. list.len(spreads) {
+        let code: u64 = if spreads[j] >> 32 != 0 {
+            3
+        } else if spreads[j] >> 16 != 0 {
+            2
+        } else if spreads[j] >> 8 != 0 {
+            1
+        } else {
+            0
+        }
+        plan |= code << (j * 2)
+    }
+    plan
+}
+
+/// The bits in which any of these signed numbers differs from the bit below. Numbers whose
+/// spread is below 1 << k fit k bits.
+fn number_spread(column: List[u64], flip: u64) -> u64 noalloc {
+    let mut spread = 0u64
+    for i in 0u64 .. list.len(column) {
+        let v = column[i] ^ flip
+        spread |= v ^ v << 1
+    }
+    spread
+}
+
+/// `number_spread` of `n` of the numbers.
+fn picked_spread(column: List[u64], from: List[u64], n: u64, flip: u64) -> u64 noalloc {
+    let mut spread = 0u64
+    for i in 0u64 .. n {
+        let v = column[from[i]] ^ flip
+        spread |= v ^ v << 1
+    }
+    spread
+}
+
+fn pack_field(
+    column: List[u64],
+    from: List[u64],
+    to: List[u64],
+    n: u64,
+    flip: u64,
+    mask: u64,
+    shift: u64,
+    word: u64,
+    mut out: List[u64],
+) noalloc {
+    for i in 0u64 .. n {
+        let v = column[from[i]] ^ flip
+        out[to[i] + word] = out[to[i] + word] | (v & mask) << shift
+    }
+}
+
+fn unpack_field(
+    words: List[u64],
+    first: u64,
+    step: u64,
+    n: u64,
+    shift: u64,
+    mask: u64,
+    sign: u64,
+    flip: u64,
+    mut out: List[u64],
+    at: u64,
+    width: u64,
+) noalloc {
+    for i in 0u64 .. n {
+        let v = words[first + i * step] >> shift & mask
+        out[at + i * width] = int.wrapping_sub(v ^ sign, sign) ^ flip
+    }
+}
+
+fn fill_carries(mut out: List[u64], at: u64, width: u64, n: u64) noalloc {
+    for i in 0u64 .. n {
+        out[at + i * width + 1] = bits_of(signed_of(out[at + i * width]) >> 63)
+    }
+}
+
+/// Makes `n` packed rows from row `first` whole.
+fn unpack_rows(
+    s: Shape,
+    packed: PackedShape,
+    words: List[u64],
+    first: u64,
+    n: u64,
+    mut out: List[u64],
+) {
+    list.clear(mut out)
+    list.fill(mut out, n * s.width, 0u64)
+    if !list.is_empty(s.sums) {
+        put_all(mut out, s.marks, s.width, seen_marks(s), n)
+    }
+    for f in packed.fields {
+        unpack_number(s, packed, f, words, first, n, mut out)
+    }
+    complete_keys(s, packed, n, mut out)
+}
+
+/// Writes the keys and counts of `n` packed rows from row `first` to whole rows, whose
+/// strings are empty.
+fn unpack_keys(
+    s: Shape,
+    packed: PackedShape,
+    words: List[u64],
+    first: u64,
+    n: u64,
+    mut out: List[u64],
+) noalloc {
+    let keys = list.len(s.keys) - list.len(s.texts)
+    for j in 0u64 .. keys {
+        unpack_number(s, packed, packed.fields[j], words, first, n, mut out)
+    }
+    if packed.counted {
+        let count = packed.fields[list.len(packed.fields) - 1]
+        unpack_number(s, packed, count, words, first, n, mut out)
+    }
+    complete_keys(s, packed, n, mut out)
+}
+
+/// Gives unpacked rows the count and the hash that packed ones lack.
+fn complete_keys(s: Shape, packed: PackedShape, n: u64, mut out: List[u64]) noalloc {
+    if !packed.counted {
+        put_all(mut out, s.head, s.width, 1, n)
+    }
+    if !s.hashed {
+        return
+    }
+    put_all(mut out, 0, s.width, 0, n)
+    for key in s.keys {
+        if key.text {
+            mix_empty(mut out, s.width, n)
+        } else {
+            mix_number(mut out, key.at, s.width, n)
+        }
+    }
+}
+
+/// Adds the hash of an empty string to the hashes that rows begin with.
+fn mix_empty(mut words: List[u64], width: u64, n: u64) noalloc {
+    let empty = text_hash(0, 0, [])
+    for i in 0u64 .. n {
+        words[i * width] = mix_pair(empty, words[i * width])
+    }
+}
+
+fn mix_number(mut words: List[u64], at: u64, width: u64, n: u64) noalloc {
+    for i in 0u64 .. n {
+        words[i * width] = mix_pair(words[i * width + at], words[i * width])
+    }
+}
+
+fn unpack_number(
+    s: Shape,
+    packed: PackedShape,
+    f: PackedField,
+    words: List[u64],
+    first: u64,
+    n: u64,
+    mut out: List[u64],
+) noalloc {
+    unpack_field(
+        words,
+        first * packed.width + f.word,
+        packed.width,
+        n,
+        f.shift,
+        f.mask,
+        f.sign,
+        f.flip,
+        mut out,
+        f.at,
+        s.width,
+    )
+    if f.wide {
+        fill_carries(mut out, f.at, s.width, n)
+    }
+}
+
+/// Rows by partition. Partition p holds rows bounds[p] .. bounds[p + 1], whose long
+/// strings are bytes texts[p] .. texts[p + 1].
+type RunRows: shareable + cross {
+    packing: Packing,
+    set: RowSet,
+    bounds: List[u64],
+    texts: List[u64],
+}
+
+// What a code adds to the partition of a row that does not count 1, and of one that no
+// packed row can hold.
+const COUNTED: u64 = PARTITIONS
+
+const UNPACKABLE: u64 = PARTITIONS * 2
+
+/// Leaves 0 for each of rows `lo .. lo + n` that a packed one can hold.
+fn note_unpackable(s: Shape, rows: OutRows, lo: u64, n: u64, mut rest: List[u64]) noalloc {
+    if !s.packs {
+        list.fill_slice(mut rest, 0, n, 1u64)
+        return
+    }
+    note_marks(list.slice(rows.columns[s.head], lo, lo + n), mut rest)
+    if !list.is_empty(s.sums) {
+        note_unseen(list.slice(rows.columns[s.marks], lo, lo + n), seen_marks(s), mut rest)
+    }
+    for text in s.texts {
+        note_filled(list.slice(rows.columns[text.at], lo, lo + n), mut rest)
+        note_filled(list.slice(rows.columns[text.at + 1], lo, lo + n), mut rest)
+    }
+    for sum in s.sums {
+        if sum.wide {
+            let low = list.slice(rows.columns[sum.at], lo, lo + n)
+            note_carries(low, list.slice(rows.columns[sum.at + 1], lo, lo + n), mut rest)
+        }
+    }
+}
+
+fn note_marks(heads: List[u64], mut rest: List[u64]) noalloc {
+    for i in 0u64 .. list.len(heads) {
+        rest[i] = heads[i] >> COUNT_BITS
+    }
+}
+
+fn note_unseen(marks: List[u64], seen: u64, mut rest: List[u64]) noalloc {
+    for i in 0u64 .. list.len(marks) {
+        rest[i] = rest[i] | marks[i] ^ seen
+    }
+}
+
+fn note_filled(words: List[u64], mut rest: List[u64]) noalloc {
+    for i in 0u64 .. list.len(words) {
+        rest[i] = rest[i] | words[i]
+    }
+}
+
+fn note_carries(low: List[u64], high: List[u64], mut rest: List[u64]) noalloc {
+    for i in 0u64 .. list.len(low) {
+        rest[i] = rest[i] | bits_of(signed_of(low[i]) >> 63) ^ high[i]
+    }
+}
+
+/// Writes the code of each row, of which the first is row `at`, to `codes` and lists those
+/// that count 1 in `ones` and the other packable ones in `counted`. Returns how many it
+/// listed in each.
+fn code_rows(
+    heads: List[u64],
+    hashes: List[u64],
+    rest: List[u64],
+    at: u64,
+    mut codes: List[u16],
+    mut counts: List[u64],
+    mut ones: List[u64],
+    mut counted: List[u64],
+) -> (u64, u64) noalloc {
+    let mut single = 0u64
+    let mut more = 0u64
+    for i in 0u64 .. list.len(heads) {
+        // Without branches, as such rows follow no pattern.
+        let whole = order.min(rest[i], 1)
+        let many = order.min(heads[i] ^ 1 | whole, 1)
+        let code = (hashes[i] >> PARTITION_SHIFT) + many * COUNTED + whole * UNPACKABLE
+        codes[at + i] = int.truncate(code)
+        counts[code] = counts[code] + 1
+        ones[single] = at + i
+        single += 1 - many
+        counted[more] = at + i
+        more += many - whole
+    }
+    (single, more)
+}
+
+/// Lists where the rows with codes that `mask` turns into `want` are and where they go.
+fn place_rows(
+    codes: List[u16],
+    lo: u64,
+    n: u64,
+    mask: u64,
+    want: u64,
+    step: u64,
+    mut next: List[u64],
+    mut from: List[u64],
+    mut to: List[u64],
+) -> u64 noalloc {
+    let mut count = 0u64
+    for i in lo .. lo + n {
+        let code: u64 = int.widen(codes[i])
+        let kept = 1 - order.min((code & mask) ^ want, 1)
+        let p = code % PARTITIONS
+        from[count] = i
+        to[count] = next[p]
+        next[p] = next[p] + step * kept
+        count += kept
+    }
+    count
+}
+
+fn place_words(
+    column: List[u64],
+    from: List[u64],
+    to: List[u64],
+    n: u64,
+    at: u64,
+    mut out: List[u64],
+) noalloc {
+    for i in 0u64 .. n {
+        out[to[i] + at] = column[from[i]]
+    }
+}
+
+type PartitionRoom {
+    hashes: List[u64],
+    rest: List[u64],
+    from: List[u64],
+    to: List[u64],
+    codes: List[u16],
+    counts: List[u64],
+}
+
+/// The rows with codes that `mask` turns into `want`, in the order of their partitions.
+fn gather_rows(
+    s: Shape,
+    rows: OutRows,
+    mut room: PartitionRoom,
+    mask: u64,
+    want: u64,
+    packing: Packing,
+) -> RunRows {
+    let packed = stored_shape(s, packing)
+    let mut bounds: List[u64] = list.filled(PARTITIONS + 1, 0u64)
+    for code in 0u64 .. PARTITIONS * 4 {
+        if (code & mask) == want {
+            let p = code % PARTITIONS + 1
+            bounds[p] = bounds[p] + room.counts[code]
+        }
+    }
+    let mut next: List[u64] = list.with_capacity(PARTITIONS)
+    for p in 0u64 .. PARTITIONS {
+        list.push(mut next, bounds[p] * packed.width)
+        bounds[p + 1] += bounds[p]
+    }
+    let mut out = new_rows()
+    list.fill(mut out.words, bounds[PARTITIONS] * packed.width, 0u64)
+    let n = list.len(room.codes)
+    let mut lo = 0u64
+    while lo < n {
+        let wanted = order.min(PROBE, n - lo)
+        let count = place_rows(
+            room.codes,
+            lo,
+            wanted,
+            mask,
+            want,
+            packed.width,
+            mut next,
+            mut room.from,
+            mut room.to,
+        )
+        if packing == Whole {
+            for w in 0u64 .. s.width {
+                place_words(rows.columns[w], room.from, room.to, count, w, mut out.words)
+            }
+        }
+        for f in packed.fields {
+            pack_field(
+                rows.columns[f.at],
+                room.from,
+                room.to,
+                count,
+                f.flip,
+                f.mask,
+                f.shift,
+                f.word,
+                mut out.words,
+            )
+        }
+        lo += wanted
+    }
+    RunRows(
+        packing: packing,
+        set: take out,
+        bounds: take bounds,
+        texts: list.filled(PARTITIONS + 1, 0u64),
+    )
+}
+
+/// The plan that leaves the least words of `n` rows, and the bit of a code that tells the
+/// rows it packs from others. `ones` rows count 1 and need `single` bits, and `more` others
+/// need `counted` ones too.
+fn choose_packing(
+    s: Shape,
+    n: u64,
+    ones: u64,
+    more: u64,
+    single: List[u64],
+    mut counted: List[u64],
+) -> (Packing, u64) {
+    let mut best = n * s.width
+    let mut choice: (Packing, u64) = (Whole, 0)
+    // Rows are not worth two deliveries if only a few of them pack.
+    if ones * 2 >= n {
+        let plan = packed_plan(single)
+        let width = packed_shape(s, plan, false).width
+        let size = ones * width + (n - ones) * s.width
+        if width > 0 && size < best {
+            best = size
+            choice = (Packed(plan, false), COUNTED)
+        }
+    }
+    if more > 0 && (ones + more) * 2 >= n {
+        for j in 0u64 .. list.len(single) {
+            counted[j] = counted[j] | single[j]
+        }
+        let plan = packed_plan(counted)
+        let size = (ones + more) * packed_shape(s, plan, true).width + (n - ones - more) * s.width
+        if size < best {
+            choice = (Packed(plan, true), UNPACKABLE)
+        }
+    }
+    choice
+}
+
+/// The hashes of rows `lo .. lo + n`.
+fn hash_columns(s: Shape, rows: OutRows, lo: u64, n: u64, mut hashes: List[u64]) {
+    if s.hashed {
+        list.copy_from_slice(mut hashes, 0, list.slice(rows.columns[0], lo, lo + n))
+        return
+    }
+    list.fill_slice(mut hashes, 0, n, 0u64)
+    for key in s.keys {
+        mix_column(rows.columns[key.at], lo, 1, n, mut hashes)
+    }
+}
+
+/// Puts rows in the order of their partitions, packed ones apart if most are. Their long
+/// strings stay where they are until `own_partitions` or a loop like it copies them.
+fn partition_rows(s: Shape, rows: OutRows) -> List[RunRows] {
+    let n = rows.rows
+    let mut room = PartitionRoom(
+        hashes: list.filled(PROBE, 0u64),
+        rest: list.filled(PROBE, 0u64),
+        from: list.filled(PROBE, 0u64),
+        to: list.filled(PROBE, 0u64),
+        codes: list.filled(n, 0u16),
+        counts: list.filled(PARTITIONS * 4, 0u64),
+    )
+    let mut fields: List[PackedField] = []
+    if s.packs {
+        fields = packed_fields(s, true)
+    }
+    let mut single: List[u64] = list.filled(list.len(fields), 0u64)
+    let mut counted: List[u64] = list.filled(list.len(fields), 0u64)
+    let mut ones = 0u64
+    let mut more = 0u64
+    let mut lo = 0u64
+    while lo < n {
+        let count = order.min(PROBE, n - lo)
+        hash_columns(s, rows, lo, count, mut room.hashes)
+        note_unpackable(s, rows, lo, count, mut room.rest)
+        let (
+            some,
+            others,
+        ) = code_rows(
+            list.slice(rows.columns[s.head], lo, lo + count),
+            room.hashes,
+            room.rest,
+            lo,
+            mut room.codes,
+            mut room.counts,
+            mut room.from,
+            mut room.to,
+        )
+        for j in 0u64 .. list.len(fields) {
+            let column = view rows.columns[fields[j].at]
+            let flip = fields[j].flip
+            single[j] = single[j]
+                | if some == count {
+                    number_spread(list.slice(column, lo, lo + count), flip)
+                } else {
+                    picked_spread(column, room.from, some, flip)
+                }
+            if others > 0 {
+                counted[j] = counted[j] | picked_spread(column, room.to, others, flip)
+            }
+        }
+        ones += some
+        more += others
+        lo += count
+    }
+    let (packing, bit) = choose_packing(s, n, ones, more, single, mut counted)
+    let mut out: List[RunRows] = []
+    if packing != Whole {
+        list.push(mut out, gather_rows(s, rows, mut room, bit, 0, packing))
+        if out[0].bounds[PARTITIONS] == n {
+            return out
+        }
+    }
+    let mut others = gather_rows(s, rows, mut room, bit, bit, Whole)
+    list.reserve(mut others.set.chars, rows.texts)
+    list.push(mut out, take others)
+    out
+}
+
+/// Copies the long strings of `n` rows from word `at` out of `chars`.
+fn take_spans(chars: Bytes, width: u64, field: u64, mut out: RowSet, at: u64, n: u64) {
+    for i in 0u64 .. n {
+        let row = at + i * width + field
+        let size = text_length(out.words[row])
+        if size > TEXT_INLINE {
+            let start = out.words[row + 1]
+            out.words[row + 1] = list.len(out.chars)
+            list.append(mut out.chars, list.slice(chars, start, start + size))
+        }
+    }
+}
+
+/// Copies every long string out of `chars`.
+fn own_partitions(s: Shape, mut rows: RunRows, chars: Bytes) {
+    if rows.packing != Whole {
+        return
+    }
+    for p in 0u64 .. PARTITIONS {
+        let at = rows.bounds[p]
+        for text in s.texts {
+            take_spans(chars, s.width, text.at, mut rows.set, at * s.width, rows.bounds[p + 1] - at)
+        }
+        rows.texts[p + 1] = list.len(rows.set.chars)
+    }
+}
