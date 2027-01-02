@@ -134,7 +134,7 @@ fn row_shape(layout: RunLayout, pairs: bool) -> Shape {
         width: at,
         // The hash of a pair with strings depends on where the pair goes.
         packs: !counted
-            && !(pairs && hashed)
+            && !(hashed && option.is_some(layout.distinct))
             && list.is_empty(layout.mins)
             && list.len(dtypes) <= HEAD_FLAGS
             && list.len(dtypes) + list.len(totals) < PACKED_FIELDS,
