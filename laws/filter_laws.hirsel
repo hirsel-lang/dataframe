@@ -254,7 +254,7 @@ fn filter_gen() -> std.prop.Gen[FilterCase] {
     )
 }
 
-/// Catches a predicate decided wrongly for an encoded column, a null taken as false, a lost run
+/// Catches a predicate decided wrongly for an encoded column, bounds that leave out a value, a null taken as false, a lost run
 /// or block boundary, and an overflow reported for a row that an earlier filter removed. The same
 /// holds for a new column computed from the rows that are left.
 @test
@@ -277,6 +277,7 @@ fn filters_agree_with_rows_under_every_encoding() -> Result[(), String] {
                 }
                 let mut kept = 0u64
                 let mut over = false
+                let bounds = result.unwrap(frame_bounds(frame_materialize(f)))
                 for i in 0u64 .. list.len(rows) {
                     if same_cell(row_value(e, rows[i], mut over), Flag(true)) {
                         list.swap(mut rows, kept, i)
@@ -284,6 +285,9 @@ fn filters_agree_with_rows_under_every_encoding() -> Result[(), String] {
                     }
                 }
                 list.truncate(mut rows, kept)
+                if (kept != 0 || over) && !could_match(frame_names(f), bounds, e) {
+                    return Error("the bounds ruled out a row")
+                }
                 match frame_filter(f, e) {
                     Ok(take g) => {
                         if over {
@@ -434,4 +438,68 @@ fn arithmetic_refuses_exactly_what_overflows() -> Result[(), String] {
         }
     }
     Ok(())
+}
+
+/// Catches bounds that rule nothing out, which would answer every filter correctly and slowly:
+/// an end kept in the wrong order, a cut text end, nulls taken as values and a comparison that
+/// reads the wrong end. Expected answers are worked out by hand.
+@test
+fn bounds_rule_out_what_cannot_match() -> Result[(), String] {
+    let rows: List[
+        BoundRow,
+    ] = [
+        BoundRow(n: -3, u: 5, x: -1.5, s: "a text longer than sixteen bytes", m: None),
+        BoundRow(n: 20, u: 9, x: 2.5, s: "melon", m: None),
+    ]
+    let f = result.unwrap(frame_from_rows(rows))
+    let bounds = result.unwrap(frame_bounds(f))
+    let cases: List[
+        (Expr, bool),
+    ] = [
+        (Lt(box.new(Col("n")), box.new(LitI64(-3))), false),
+        (Le(box.new(Col("n")), box.new(LitI64(-3))), true),
+        (Lt(box.new(LitI64(20)), box.new(Col("n"))), false),
+        (Eq(box.new(Col("n")), box.new(LitI64(21))), false),
+        (Eq(box.new(Col("n")), box.new(LitI64(0))), true),
+        (Eq(box.new(Col("u")), box.new(LitI64(10))), false),
+        (Lt(box.new(Col("x")), box.new(LitF64(-1.5))), false),
+        (Lt(box.new(LitF64(2.0)), box.new(Col("x"))), true),
+        (Lt(box.new(Col("s")), box.new(LitText("a text longer th"))), false),
+        (Lt(box.new(LitText("melon")), box.new(Col("s"))), false),
+        (Eq(box.new(Col("m")), box.new(LitI64(1))), false),
+        (IsNull(box.new(Col("n"))), false),
+        (IsNull(box.new(Col("m"))), true),
+        (Not(box.new(Le(box.new(Col("n")), box.new(LitI64(20))))), false),
+        (Lt(box.new(LitI64(400)), box.new(Mul(box.new(Col("n")), box.new(Col("n"))))), false),
+        (
+            And(
+                box.new(Lt(box.new(Col("n")), box.new(LitI64(0)))),
+                box.new(Lt(box.new(LitI64(9)), box.new(Col("u")))),
+            ),
+            false,
+        ),
+        (
+            Or(
+                box.new(Lt(box.new(Col("n")), box.new(LitI64(0)))),
+                box.new(Lt(box.new(LitI64(9)), box.new(Col("u")))),
+            ),
+            true,
+        ),
+    ]
+    for (pred, expected) in cases {
+        if could_match(frame_names(f), bounds, pred) != expected {
+            let mut text = ""
+            show_expr(pred, mut text)
+            return Error("\(text): expected \(expected)")
+        }
+    }
+    Ok(())
+}
+
+type BoundRow: readable {
+    n: i64,
+    u: u64,
+    x: f64,
+    s: String,
+    m: Option[i64],
 }

@@ -300,7 +300,7 @@ fn load(b: Body, rows: Rows, lo: u64, hi: u64, mut w: List[u64], mut known: List
 }
 
 /// Columns of one family can be compared and joined.
-type Family: key = Truth | Signed | Unsigned64 | Real | Chars
+type Family: key + codec = Truth | Signed | Unsigned64 | Real | Chars
 
 fn family(t: DType) -> Family noalloc {
     match t {

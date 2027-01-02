@@ -1,0 +1,410 @@
+/// What the values of one column lie between, and whether any is null.
+pub opaque type Bounds: codec + shareable {
+    /// None for the null literal, which fits every family.
+    family: Option[Family],
+    null: bool,
+    /// None when no value is known.
+    values: Option[Between],
+}
+
+/// Ends in byte order: numbers as 8-byte words in the order of `order_words`, text as its own
+/// bytes. `high` is None when no end is known.
+type Between: codec + shareable {
+    low: Bytes,
+    high: Option[Bytes],
+}
+
+/// Longer text is bounded by its first bytes.
+const BOUND_BYTES: u64 = 16
+
+fn end_bytes(word: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_be(mut out, word)
+    take out
+}
+
+/// The least text above all text that starts with `prefix`.
+fn above(prefix: View[Bytes]) -> Option[Bytes] {
+    let mut out = clone(prefix)
+    while let Some(last) = list.pop(mut out) {
+        if last != 0xff {
+            list.push(mut out, last + 1)
+            return Some(take out)
+        }
+    }
+    None
+}
+
+fn text_between(low: View[Bytes], high: View[Bytes]) -> Between {
+    Between(
+        low: clone(list.slice(low, 0, order.min(list.len(low), BOUND_BYTES))),
+        high: if list.len(high) <= BOUND_BYTES {
+            Some(clone(high))
+        } else {
+            above(list.slice(high, 0, BOUND_BYTES))
+        },
+    )
+}
+
+/// The rows that hold the least and the greatest text among `rows`.
+fn text_ends(b: Body, rows: List[u32]) -> Option[Between] {
+    if list.is_empty(rows) {
+        return None
+    }
+    let (mut least, mut most) = (rows[0], rows[0])
+    for r in rows {
+        let text = string_at(b, int.widen(r))
+        if list.compare_bytes(text, string_at(b, int.widen(least))) == Less {
+            least = r
+        } else if list.compare_bytes(text, string_at(b, int.widen(most))) == Greater {
+            most = r
+        }
+    }
+    Some(text_between(string_at(b, int.widen(least)), string_at(b, int.widen(most))))
+}
+
+fn used_entries(codes: Codes, rows: u64, entries: u64) -> List[u32] {
+    let mut used: List[bool] = list.filled(entries, false)
+    let mut out: List[u32] = list.new()
+    for r in 0u64 .. rows {
+        let c = code_at(codes, r)
+        if c != NONE && !used[int.widen(c)] {
+            used[int.widen(c)] = true
+            list.push(mut out, c)
+        }
+    }
+    take out
+}
+
+fn number_ends(b: Body, f: Family) -> Option[Between] {
+    let (mut least, mut most, mut some) = (int.U64_MAX, 0u64, false)
+    let mut w: List[u64] = list.with_capacity(BLOCK)
+    let mut known: List[u64] = list.with_capacity(BLOCK / 64)
+    let mut lo = 0u64
+    while lo < b.len {
+        let hi = order.min(lo + BLOCK, b.len)
+        load(b, All(b.len), lo, hi, mut w, mut known)
+        order_words(f, mut w)
+        for i in 0u64 .. hi - lo {
+            if is_known(known, i) {
+                least = order.min(least, w[i])
+                most = order.max(most, w[i])
+                some = true
+            }
+        }
+        lo = hi
+    }
+    if some {
+        Some(Between(low: end_bytes(least), high: Some(end_bytes(most))))
+    } else {
+        None
+    }
+}
+
+fn body_bounds(b: Body) -> Bounds {
+    let f = family(b.dtype)
+    Bounds(
+        family: Some(f),
+        null: b.nulls.nulls != 0
+            || match b.data {
+                Runs(_, inner) => inner.nulls.nulls != 0,
+                Flags(..)
+                    | I32s(..)
+                    | I64s(..)
+                    | U32s(..)
+                    | U64s(..)
+                    | F32s(..)
+                    | F64s(..)
+                    | Vars(..)
+                    | Coded(..) => false,
+            },
+        values: if f != Chars {
+            number_ends(b, f)
+        } else {
+            match b.data {
+                Coded(
+                    codes,
+                    entries,
+                ) => text_ends(entries, used_entries(codes, b.len, entries.len)),
+                Runs(_, inner) => text_ends(inner, valid_rows(inner.nulls)),
+                Flags(..)
+                    | I32s(..)
+                    | I64s(..)
+                    | U32s(..)
+                    | U64s(..)
+                    | F32s(..)
+                    | F64s(..)
+                    | Vars(..) => text_ends(b, valid_rows(b.nulls)),
+            }
+        },
+    )
+}
+
+/// The bounds of every column in order, for `could_match`. Rows that a filter hid count too.
+pub fn frame_bounds(f: Frame) -> Result[List[Bounds], Fault] {
+    settle(isolate(
+        fn() -> Result[List[Bounds], Fault] {
+            let mut out: List[Bounds] = list.with_capacity(list.len(f.cols))
+            for c in f.cols {
+                list.push(mut out, body_bounds(c.body))
+            }
+            Ok(take out)
+        },
+    ))
+}
+
+/// Whether `frame_filter` by `pred` could keep a row of a frame whose columns `names` have
+/// `bounds`. False only when it would keep none and report no fault, so the frame need not be
+/// read at all.
+pub fn could_match(names: List[String], bounds: List[Bounds], pred: Expr) -> bool {
+    match test_bounds(names, bounds, pred) {
+        Ok(b) => can_be(b, true),
+        Error(()) => true,
+    }
+}
+
+fn truth_word(x: bool) -> Bytes {
+    end_bytes(
+        if x {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+fn can_be(b: Bounds, x: bool) -> bool {
+    match b.values {
+        None => false,
+        Some(v) => {
+            let w = truth_word(x)
+            list.compare_bytes(v.low, w) != Greater && reaches(w, v.high, true)
+        },
+    }
+}
+
+/// Whether `low` is below `high`, or at it when `at` holds.
+fn reaches(low: Bytes, high: Option[Bytes], at: bool) -> bool {
+    let Some(h) = view high else {
+        return true
+    }
+    match list.compare_bytes(low, h) {
+        Less => true,
+        Equal => at,
+        Greater => false,
+    }
+}
+
+fn truth_bounds(yes: bool, no: bool, null: bool) -> Bounds {
+    Bounds(
+        family: Some(Truth),
+        null,
+        values: if yes || no {
+            Some(Between(low: truth_word(!no), high: Some(truth_word(yes))))
+        } else {
+            None
+        },
+    )
+}
+
+fn exactly(f: Family, take end: Bytes) -> Bounds {
+    Bounds(
+        family: Some(f),
+        null: false,
+        values: Some(Between(low: clone(end), high: Some(take end))),
+    )
+}
+
+fn only_null() -> Bounds {
+    Bounds(family: None, null: true, values: None)
+}
+
+/// What `e` can come to. Fails where the filter may report a fault.
+fn expr_bounds(names: List[String], bounds: List[Bounds], e: Expr) -> Result[Bounds, ()] {
+    match e {
+        Col(name) => {
+            for i in 0u64 .. list.len(names) {
+                if names[i] == name {
+                    return Ok(clone(bounds[i]))
+                }
+            }
+            Error(())
+        },
+        LitI64(x) => Ok(exactly(Signed, end_bytes(bits_of(x) ^ SIGN))),
+        LitF64(x) => Ok(exactly(Real, end_bytes(float_key(word_f64(x))))),
+        LitBool(x) => Ok(exactly(Truth, truth_word(x))),
+        LitText(x) => Ok(exactly(Chars, clone(string.as_bytes(x)))),
+        LitNull => Ok(only_null()),
+        Contains(a, _) => {
+            let x = expr_bounds(names, bounds, a)?
+            if let Some(f) = x.family {
+                if f != Chars {
+                    return Error(())
+                }
+            }
+            let some = option.is_some(x.values)
+            Ok(truth_bounds(some, some, x.null))
+        },
+        Eq(a, b) => compare_bounds(names, bounds, Equal, a, b),
+        Lt(a, b) => compare_bounds(names, bounds, Less, a, b),
+        Le(a, b) => compare_bounds(names, bounds, AtMost, a, b),
+        And(a, b) => {
+            let x = test_bounds(names, bounds, a)?
+            let y = test_bounds(names, bounds, b)?
+            Ok(truth_bounds(
+                can_be(x, true) && can_be(y, true),
+                can_be(x, false) || can_be(y, false),
+                x.null || y.null,
+            ))
+        },
+        Or(a, b) => {
+            let x = test_bounds(names, bounds, a)?
+            let y = test_bounds(names, bounds, b)?
+            Ok(truth_bounds(
+                can_be(x, true) || can_be(y, true),
+                can_be(x, false) && can_be(y, false),
+                x.null || y.null,
+            ))
+        },
+        Not(a) => {
+            let x = test_bounds(names, bounds, a)?
+            Ok(truth_bounds(can_be(x, false), can_be(x, true), x.null))
+        },
+        IsNull(a) => {
+            let x = expr_bounds(names, bounds, a)?
+            Ok(truth_bounds(x.null, option.is_some(x.values), false))
+        },
+        Add(a, b) => math_bounds(names, bounds, Plus, a, b),
+        Sub(a, b) => math_bounds(names, bounds, Minus, a, b),
+        Mul(a, b) => math_bounds(names, bounds, Times, a, b),
+    }
+}
+
+fn test_bounds(names: List[String], bounds: List[Bounds], e: Expr) -> Result[Bounds, ()] {
+    let b = expr_bounds(names, bounds, e)?
+    match b.family {
+        None | Some(Truth) => Ok(take b),
+        Some(Signed | Unsigned64 | Real | Chars) => Error(()),
+    }
+}
+
+/// Both operands in one family, with the literals `bind_pair` converts converted.
+fn pair_bounds(
+    names: List[String],
+    bounds: List[Bounds],
+    a: Expr,
+    b: Expr,
+) -> Result[(Bounds, Bounds), ()] {
+    let x = expr_bounds(names, bounds, a)?
+    let y = expr_bounds(names, bounds, b)?
+    let x = if y.family == Some(Unsigned64) {
+        unsigned_literal(a, take x)
+    } else {
+        take x
+    }
+    let y = if x.family == Some(Unsigned64) {
+        unsigned_literal(b, take y)
+    } else {
+        take y
+    }
+    if let (Some(f), Some(g)) = (x.family, y.family) {
+        if f != g {
+            return Error(())
+        }
+    }
+    Ok((take x, take y))
+}
+
+fn unsigned_literal(e: Expr, take x: Bounds) -> Bounds {
+    if let LitI64(n) = e {
+        if n >= 0 {
+            return exactly(Unsigned64, end_bytes(bits_of(n)))
+        }
+    }
+    take x
+}
+
+fn compare_bounds(
+    names: List[String],
+    bounds: List[Bounds],
+    op: Compare,
+    a: Expr,
+    b: Expr,
+) -> Result[Bounds, ()] {
+    let (x, y) = pair_bounds(names, bounds, a, b)?
+    let null = x.null || y.null
+    let (Some(p), Some(q)) = (view x.values, view y.values) else {
+        return Ok(truth_bounds(false, false, null))
+    }
+    let (yes, no) = match op {
+        Equal => (
+            reaches(p.low, q.high, true) && reaches(q.low, p.high, true),
+            reaches(p.low, q.high, false) || reaches(q.low, p.high, false),
+        ),
+        Less => (reaches(p.low, q.high, false), reaches(q.low, p.high, true)),
+        AtMost => (reaches(p.low, q.high, true), reaches(q.low, p.high, false)),
+    }
+    Ok(truth_bounds(yes, no, null))
+}
+
+/// The ends of `a op b`, which its corners hold. None when one overflows.
+fn corners[T: integer](op: Math, a: (T, T), b: (T, T)) -> Option[(T, T)] {
+    let (
+        Some(w),
+        Some(x),
+        Some(y),
+        Some(z),
+    ) = (work(op, a.0, b.0), work(op, a.0, b.1), work(op, a.1, b.0), work(op, a.1, b.1)) else {
+        return None
+    }
+    Some((order.min(order.min(w, x), order.min(y, z)), order.max(order.max(w, x), order.max(y, z))))
+}
+
+fn math_bounds(
+    names: List[String],
+    bounds: List[Bounds],
+    op: Math,
+    a: Expr,
+    b: Expr,
+) -> Result[Bounds, ()] {
+    let (x, y) = pair_bounds(names, bounds, a, b)?
+    let (Some(f), Some(_)) = (x.family, y.family) else {
+        return Ok(only_null())
+    }
+    if f == Truth || f == Chars {
+        return Error(())
+    }
+    let null = x.null || y.null
+    let (Some(p), Some(q)) = (view x.values, view y.values) else {
+        return Ok(Bounds(family: Some(f), null, values: None))
+    }
+    let (Some(p_high), Some(q_high)) = (view p.high, view q.high) else {
+        return Ok(Bounds(family: Some(f), null, values: Some(any_number())))
+    }
+    let (a0, a1) = (list.word_be::[u64](p.low, 0), list.word_be::[u64](p_high, 0))
+    let (b0, b1) = (list.word_be::[u64](q.low, 0), list.word_be::[u64](q_high, 0))
+    let ends = match f {
+        Real => return Ok(Bounds(family: Some(f), null, values: Some(any_number()))),
+        Signed => match corners(
+            op,
+            (signed_of(a0 ^ SIGN), signed_of(a1 ^ SIGN)),
+            (signed_of(b0 ^ SIGN), signed_of(b1 ^ SIGN)),
+        ) {
+            Some((lo, hi)) => (bits_of(lo) ^ SIGN, bits_of(hi) ^ SIGN),
+            None => return Error(()),
+        },
+        Unsigned64 | Truth | Chars => match corners(op, (a0, a1), (b0, b1)) {
+            Some(ends) => ends,
+            None => return Error(()),
+        },
+    }
+    Ok(Bounds(
+        family: Some(f),
+        null,
+        values: Some(Between(low: end_bytes(ends.0), high: Some(end_bytes(ends.1)))),
+    ))
+}
+
+fn any_number() -> Between {
+    Between(low: end_bytes(0), high: None)
+}
