@@ -1463,7 +1463,7 @@ fn ordered_sum(t: DType) -> Option[(u64, u64)] noalloc {
     }
 }
 
-/// Sends the strings in a dictionary that `counts` of `n` rows have.
+/// Sends the strings in a dictionary that `counts` rows have, and then the nulls.
 fn feed_words(
     gate: FeedGate,
     layout: RunLayout,
@@ -1472,20 +1472,18 @@ fn feed_words(
     fields: RowFields,
     g: parquet.ColumnGroup,
     counts: List[u64],
-    n: u64,
     mut out: OutRows,
     mut parts: PartitionRoom,
 ) -> Result[(), FrequencyError] {
     let c = fields.cells[0].column
     let data = parquet.col_raw_bytes(g, c)
     let offsets = parquet.col_var_offsets(g, c)
-    let mut missing = n
-    for i in 0u64 .. list.len(counts) {
+    let entries = list.len(counts) - 1
+    for i in 0u64 .. entries {
         let count = counts[i]
         if count == 0 {
             continue
         }
-        missing -= count
         let (first, second) = placed_text(data, offsets[i] + 4, offsets[i + 1])
         put_word(mut out, first, second, text_hash(first, second, data), count)
         if text_length(first) > TEXT_INLINE {
@@ -1495,6 +1493,7 @@ fn feed_words(
             send_rows_of(gate, layout, None, s, input, fields, mut out, mut parts)?
         }
     }
+    let missing = counts[entries]
     if missing > 0 {
         put_word(mut out, 0, 1, text_hash(0, 1, data), missing | (1u64 << COUNT_BITS))
     }
@@ -1657,14 +1656,6 @@ fn page_words(
         }
     }
     other_words(g, c, t, places, n, mut words, mut marks, bit)
-}
-
-/// Whether a field is a stored column as it is.
-fn stored_field(g: parquet.ColumnGroup, field: RowField) -> bool {
-    match field.reads {
-        Whole => field.column < parquet.group_column_count(g),
-        Span(_) | Width => false,
-    }
 }
 
 /// Whether pairs of this shape can go to lanes by their key.
@@ -1871,6 +1862,37 @@ pub fn feed_parquet_counts(
     feed_parquet_frequencies(mut feed, g, keys, distinct, [], [], [])
 }
 
+/// Counts the rows that have each value which `parquet.each_value` reads of a column. The column
+/// is the only key.
+pub fn feed_parquet_values(
+    mut feed: FrequencyFeed,
+    g: parquet.ColumnGroup,
+    counts: List[u64],
+) -> Result[(), FrequencyError] {
+    let keys: List[String] = [clone(parquet.group_fields(g)[0].name)]
+    if list.is_empty(counts) {
+        return feed_parquet_counts(mut feed, g, keys, None)
+    }
+    if feed.gate.counts == DistinctRows {
+        return Error(DifferentLayout)
+    }
+    let every: List[u32] = []
+    let computed: List[PageColumn] = []
+    let input = PageRows(view g, view every, view computed)
+    let (layout, fields) = run_layout(input, keys, None, [], []) ?=> |e| Frame(take e)
+    let mut desk = take_desk(mut feed, layout)
+    match desk.rows {
+        Numbers(mut out) => {
+            feed_entries(feed.gate, layout, g, desk.shape.keys[0].dtype, counts, mut out)?
+        },
+        Mixed(_, mut out, mut parts) => {
+            feed_words(feed.gate, layout, desk.shape, input, fields, g, counts, mut out, mut parts)?
+        },
+    }
+    feed.desk = Some(take desk)
+    Ok(())
+}
+
 /// Groups the selected rows of a Parquet group where they are. The names of its computed
 /// columns must be fresh.
 pub fn feed_parquet_frequencies(
@@ -1903,47 +1925,7 @@ pub fn feed_parquet_frequencies(
     if n == 0 {
         return send_none(feed.gate, layout)
     }
-    let mut desk = take_desk(mut feed, layout)
-    let plain = list.is_empty(desk.shape.sums) && list.is_empty(desk.shape.mins)
-    if plain && list.len(desk.shape.keys) == 1 && stored_field(g, fields.cells[0]) {
-        let c = fields.cells[0].column
-        if is_dict(g, c) && parquet.col_dict_entry_count(g, c) <= order.min(n, SEND_BYTES / 8) {
-            let mut counts: List[u64] = []
-            if !parquet.col_dict_counts(g, c, mut counts) {
-                fail("expected dictionary")
-            }
-            match desk.rows {
-                Numbers(mut out) => {
-                    feed_entries(
-                        feed.gate,
-                        layout,
-                        g,
-                        c,
-                        desk.shape.keys[0].dtype,
-                        counts,
-                        n,
-                        mut out,
-                    )?
-                },
-                Mixed(_, mut out, mut parts) => {
-                    feed_words(
-                        feed.gate,
-                        layout,
-                        desk.shape,
-                        whole,
-                        fields,
-                        g,
-                        counts,
-                        n,
-                        mut out,
-                        mut parts,
-                    )?
-                },
-            }
-            feed.desk = Some(take desk)
-            return Ok(())
-        }
-    }
+    let desk = take_desk(mut feed, layout)
     let picks = selected_rows(g)
     let input = PageRows(view g, view picks, view computed)
     feed_rows_of(mut feed, take desk, input, mut fields, n)

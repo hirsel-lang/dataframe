@@ -214,14 +214,6 @@ fn load_dictionary(
     }
 }
 
-fn total_count(counts: List[u64]) -> u64 noalloc {
-    let mut total = 0u64
-    for count in counts {
-        total += count
-    }
-    total
-}
-
 /// Writes the partition of each of `n` rows to `codes` and counts them one place further.
 fn code_number_rows(
     words: List[u64],
@@ -336,20 +328,18 @@ fn feed_number_rows(
     send_number_rows(gate, layout, mut t, 1)
 }
 
-/// Sends the numbers in a dictionary that `counts` of `n` rows have.
+/// Sends the numbers in a dictionary that `counts` rows have, and then the nulls.
 fn feed_entries(
     gate: FeedGate,
     layout: RunLayout,
     g: parquet.ColumnGroup,
-    c: u64,
     t: DType,
     counts: List[u64],
-    n: u64,
     mut out: NumberRows,
 ) -> Result[(), FrequencyError] {
-    let low = parquet.col_dict_u32(g, c)
-    let high = parquet.col_dict_u64(g, c)
-    let size = list.len(counts)
+    let low = parquet.col_dict_u32(g, 0)
+    let high = parquet.col_dict_u64(g, 0)
+    let size = list.len(counts) - 1
     let mut lo = 0u64
     while lo < size {
         let count = order.min(BLOCK, size - lo)
@@ -360,7 +350,7 @@ fn feed_entries(
         send_number_rows(gate, layout, mut out, NUMBER_BYTES)?
         lo += count
     }
-    let missing = n - total_count(counts)
+    let missing = counts[size]
     if missing > 0 {
         put_missing(mut out, missing)
     }

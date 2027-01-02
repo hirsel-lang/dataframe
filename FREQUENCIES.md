@@ -42,12 +42,19 @@ dataframe.feed_parquet_frequencies(
 )?
 ```
 
-A single stored key without sums uses a histogram when the dictionary fits
-in 1 MiB of counters and has at most as many entries as selected rows.
-Only observed values leave the page. A null count comes from the remaining
-selected rows. Dictionary IDs are local to the page and never reach a lane.
+To count the rows by one stored column and nothing else, query that column alone and read it
+with `parquet.each_value`:
 
-Every other layout is folded before it travels, as [below](#memory-and-io). All paths
+```hirsel
+parquet.each_value(mut rows, scoped fn(g, counts) {
+    dataframe.feed_parquet_values(mut feed, g, counts) ?=> |_| Shape("cannot count")
+})
+```
+
+It counts the dictionary of a row group once, from the stored ids, and no row is read. A
+filter on the column tests each entry instead of each row. Dictionary ids never reach a lane.
+
+Other rows are folded before it travels, as [below](#memory-and-io). All paths
 send the same typed values, so lanes can combine groups across encodings and row groups.
 
 - `count_frequencies(take t)` ends the table and returns the number of groups instead,

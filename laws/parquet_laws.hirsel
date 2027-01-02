@@ -1516,13 +1516,19 @@ fn count_pages() -> Bytes {
             list.put_word_le(mut raw, k)
             parquet.push_bytes(mut w, raw)
         }
+        // The second group's dictionary has more entries than are counted at once.
+        let id = if i < 4096 {
+            i
+        } else {
+            i * 7919 % 1500
+        }
         // A real word with the null hash still has to form its own group.
         match i % 17 {
             0 => parquet.push_null(mut w),
             1 => parquet.push_i64(mut w, signed_of(NULL_WORD ^ SIGN)),
             2 => parquet.push_i64(mut w, int.I64_MIN),
             3 => parquet.push_i64(mut w, int.I64_MAX),
-            _ => parquet.push_i64(mut w, int.narrow(k)),
+            _ => parquet.push_i64(mut w, int.narrow(id)),
         }
         if i % 7 == 0 {
             parquet.push_null(mut w)
@@ -1606,6 +1612,101 @@ fn page_pairs_match_frame_keys_through_spill(_fixtures: Dir, scratch: Dir, tasks
             }
         }
     }
+}
+
+fn fold_page_values(
+    mut rows: parquet.GroupReader[Shared[Bytes]],
+    mut scan: PageScan[(FrequencyFeed, FrequencyFeed)],
+) -> Result[(), parquet.Fault] {
+    parquet.each_value(
+        mut rows,
+        scoped fn(g: parquet.ColumnGroup, counts: List[u64]) -> Result[(), parquet.Fault] {
+            result.unwrap(feed_parquet_values(mut scan.feeds.0, g, counts))
+            result.unwrap(feed_parquet_values(mut scan.feeds.1, g, counts))
+            Ok(())
+        },
+    )
+}
+
+@test
+fn page_values_match_frame_rows(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
+    let data = shared.new(count_pages())
+    let filters: List[
+        Option[parquet.Pred],
+    ] = [None, Some(Eq("bucket", Signed(0))), Some(IsNull("key")), Some(Gt("id", Signed(5)))]
+    for name in ["key", "id", "u", "bucket", "flag"] {
+        for filter in filters {
+            let query = parquet.Query(
+                columns: Some([clone(name)]),
+                groups: None,
+                filter: clone(filter),
+            )
+            let scan = scoped fn(
+                feeds: scoped fn() -> (FrequencyFeed, FrequencyFeed),
+                fold: fn(
+                    mut parquet.GroupReader[Shared[Bytes]],
+                    mut PageScan[(FrequencyFeed, FrequencyFeed)],
+                ) -> Result[(), parquet.Fault],
+            ) {
+                let _ = result
+                    .unwrap(parquet.scan_files_parallel(
+                    tasks,
+                    2,
+                    SCAN_TIMES,
+                    query,
+                    parquet.limits(),
+                    scoped fn() -> PageScan[(FrequencyFeed, FrequencyFeed)] {
+                        PageScan(data: shared.share(data), feeds: feeds(), fold: feed_two_frames)
+                    },
+                    open_pages,
+                    load_pages,
+                    fold,
+                    scoped fn(
+                        _file: u64,
+                        _group: u64,
+                        take _done: (),
+                    ) -> Result[(), parquet.Fault] {
+                        Ok(())
+                    },
+                ))
+            }
+            let count = scoped fn(
+                budget: u64,
+                fold: fn(
+                    mut parquet.GroupReader[Shared[Bytes]],
+                    mut PageScan[(FrequencyFeed, FrequencyFeed)],
+                ) -> Result[(), parquet.Fault],
+            ) -> (Frequencies, u64) {
+                let rows = frequency_input(tasks, scratch, budget, 2, GroupRows)
+                let alone = frequency_input(tasks, scratch, budget, 2, GroupsAlone)
+                scan(
+                    scoped fn() -> (FrequencyFeed, FrequencyFeed) {
+                        (frequency_feed(rows), frequency_feed(alone))
+                    },
+                    fold,
+                )
+                let (groups, _) = result.unwrap(count_frequencies(take alone))
+                (result.unwrap(finish_frequencies(take rows, 8192, ByKey)), groups)
+            }
+            let (actual, groups) = count(65536, fold_page_values)
+            let (expected, _) = count(4194304, fold_pages)
+            assert(groups == list.len(expected.top) && list.len(actual.top) == groups && groups > 0)
+            for i in 0u64 .. groups {
+                assert(same_cell(actual.top[i].key[0], expected.top[i].key[0]))
+                assert(actual.top[i].rows == expected.top[i].rows)
+            }
+        }
+    }
+}
+
+/// Feeds the rows as a frame that has no page.
+fn feed_two_frames(
+    g: parquet.ColumnGroup,
+    mut feeds: (FrequencyFeed, FrequencyFeed),
+) -> Result[(), FrequencyError] {
+    let f = from_parquet_group(g) ?=> |e| Frame(take e)
+    feed_frequencies(mut feeds.0, f, frame_names(f), None, [], [])?
+    feed_frequencies(mut feeds.1, f, frame_names(f), None, [], [])
 }
 
 fn check_count_prefix(
@@ -1785,7 +1886,7 @@ fn compare_computed_page(
 fn computed_page_counts_match_selected_frames(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
     let data = shared.new(count_pages())
     let page = frequency_input(tasks, scratch, 32768, 2, GroupRows)
-    let frame = frequency_input(tasks, scratch, 16777216, 1, GroupRows)
+    let frame = frequency_input(tasks, scratch, 33554432, 1, GroupRows)
     let filters: List[
         Option[parquet.Pred],
     ] = [None, Some(Eq("bucket", Signed(0))), Some(Eq("bucket", Signed(1)))]
