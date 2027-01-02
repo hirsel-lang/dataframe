@@ -1620,9 +1620,9 @@ fn fold_page_values(
 ) -> Result[(), parquet.Fault] {
     parquet.each_value(
         mut rows,
-        scoped fn(g: parquet.ColumnGroup, counts: List[u64]) -> Result[(), parquet.Fault] {
-            result.unwrap(feed_parquet_values(mut scan.feeds.0, g, counts))
-            result.unwrap(feed_parquet_values(mut scan.feeds.1, g, counts))
+        scoped fn(g: parquet.ColumnGroup, c: u64) -> Result[(), parquet.Fault] {
+            result.unwrap(feed_parquet_values(mut scan.feeds.0, g, c))
+            result.unwrap(feed_parquet_values(mut scan.feeds.1, g, c))
             Ok(())
         },
     )

@@ -1469,7 +1469,7 @@ fn ordered_sum(t: DType) -> Option[(u64, u64)] noalloc {
     }
 }
 
-/// Sends the strings in a dictionary that `counts` rows have, and then the nulls.
+/// Sends the strings in a dictionary that selected rows have, and then the nulls.
 fn feed_words(
     gate: FeedGate,
     layout: RunLayout,
@@ -1477,10 +1477,10 @@ fn feed_words(
     input: RowInput,
     fields: RowFields,
     g: parquet.ColumnGroup,
-    counts: List[u64],
     mut out: OutRows,
     mut parts: PartitionRoom,
 ) -> Result[(), FrequencyError] {
+    let counts = parquet.value_counts(g)
     let c = fields.cells[0].column
     let data = parquet.col_raw_bytes(g, c)
     let offsets = parquet.col_var_offsets(g, c)
@@ -1868,15 +1868,15 @@ pub fn feed_parquet_counts(
     feed_parquet_frequencies(mut feed, g, keys, distinct, [], [], [])
 }
 
-/// Counts the rows that have each value which `parquet.each_value` reads of a column. The column
-/// is the only key.
+/// Counts the rows that have each value which `parquet.each_value` reads of column `c`. That
+/// column is the only key.
 pub fn feed_parquet_values(
     mut feed: FrequencyFeed,
     g: parquet.ColumnGroup,
-    counts: List[u64],
+    c: u64,
 ) -> Result[(), FrequencyError] {
-    let keys: List[String] = [clone(parquet.group_fields(g)[0].name)]
-    if list.is_empty(counts) {
+    let keys: List[String] = [clone(parquet.group_fields(g)[c].name)]
+    if list.is_empty(parquet.value_counts(g)) {
         return feed_parquet_counts(mut feed, g, keys, None)
     }
     if feed.gate.counts == DistinctRows {
@@ -1889,10 +1889,10 @@ pub fn feed_parquet_values(
     let mut desk = take_desk(mut feed, layout)
     match desk.rows {
         Numbers(mut out) => {
-            feed_entries(feed.gate, layout, g, desk.shape.keys[0].dtype, counts, mut out)?
+            feed_entries(feed.gate, layout, g, c, desk.shape.keys[0].dtype, mut out)?
         },
         Mixed(_, mut out, mut parts) => {
-            feed_words(feed.gate, layout, desk.shape, input, fields, g, counts, mut out, mut parts)?
+            feed_words(feed.gate, layout, desk.shape, input, fields, g, mut out, mut parts)?
         },
     }
     feed.desk = Some(take desk)

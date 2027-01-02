@@ -328,17 +328,18 @@ fn feed_number_rows(
     send_number_rows(gate, layout, mut t, 1)
 }
 
-/// Sends the numbers in a dictionary that `counts` rows have, and then the nulls.
+/// Sends the numbers in the dictionary of column `c` that selected rows have, and then the nulls.
 fn feed_entries(
     gate: FeedGate,
     layout: RunLayout,
     g: parquet.ColumnGroup,
+    c: u64,
     t: DType,
-    counts: List[u64],
     mut out: NumberRows,
 ) -> Result[(), FrequencyError] {
-    let low = parquet.col_dict_u32(g, 0)
-    let high = parquet.col_dict_u64(g, 0)
+    let counts = parquet.value_counts(g)
+    let low = parquet.col_dict_u32(g, c)
+    let high = parquet.col_dict_u64(g, c)
     let size = list.len(counts) - 1
     let mut lo = 0u64
     while lo < size {

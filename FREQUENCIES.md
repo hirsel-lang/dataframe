@@ -42,17 +42,17 @@ dataframe.feed_parquet_frequencies(
 )?
 ```
 
-To count the rows by one stored column and nothing else, query that column alone and read it
-with `parquet.each_value`:
+To count the rows by one stored column and nothing else, read it with `parquet.each_value`:
 
 ```hirsel
-parquet.each_value(mut rows, scoped fn(g, counts) {
-    dataframe.feed_parquet_values(mut feed, g, counts) ?=> |_| Shape("cannot count")
+parquet.each_value(mut rows, scoped fn(g, c) {
+    dataframe.feed_parquet_values(mut feed, g, c) ?=> |_| Shape("cannot count")
 })
 ```
 
-It counts the dictionary of a row group once, from the stored ids, and no row is read. A
-filter on the column tests each entry instead of each row. Dictionary ids never reach a lane.
+It counts the dictionary of a row group once, from the stored ids, and no row is read. Without
+a filter that also holds for several columns, each with a feed of its own. A filter on the only
+column tests each entry instead of each row. Dictionary ids never reach a lane.
 
 Other rows are folded before it travels, as [below](#memory-and-io). All paths
 send the same typed values, so lanes can combine groups across encodings and row groups.
