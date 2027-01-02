@@ -1362,7 +1362,7 @@ fn scan_pages[C: cross](
         open_pages,
         load_pages,
         fold_pages,
-        scoped fn(_file: u64, _group: u64, take _done: ()) -> Result[(), parquet.Fault] {
+        scoped fn(_place: parquet.ScanPlace, take _done: ()) -> Result[(), parquet.Fault] {
             Ok(())
         },
     ))
@@ -1662,8 +1662,7 @@ fn page_values_match_frame_rows(_fixtures: Dir, scratch: Dir, tasks: Tasks) {
                     load_pages,
                     fold,
                     scoped fn(
-                        _file: u64,
-                        _group: u64,
+                        _place: parquet.ScanPlace,
                         take _done: (),
                     ) -> Result[(), parquet.Fault] {
                         Ok(())
